@@ -1,0 +1,300 @@
+# C++ API 参考（C++ API Reference）
+
+Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
+
+> 本文是 `C++_API_Reference_en.md` 的中文版本，两文件内容一一对应。代码块保持原文。
+
+模块名：**`VoxelTerrain`** · 导出宏：**`VOXELTERRAIN_API`** · 在你的游戏模块中添加：
+
+```csharp
+PublicDependencyModuleNames.AddRange(new string[] { "VoxelTerrain" });
+```
+
+头文件（全部位于 `Source/VoxelTerrain/Public/`）：
+
+| 头文件 | 内容 |
+|---|---|
+| `VoxelTerrain.h` | 模块类 `VoxelTerrainModule`，日志类别 `LogVoxelTerrain` |
+| `VoxelTerrainComponent.h` | `FVoxelNoiseLayerInfo`、`FVoxelNoiseLayer3DInfo`、`FVoxelVegetationConfig`、`UVoxelTerrainComponent` |
+| `VoxelInteractionActor.h` | `AVoxelInteractionActor` |
+| `VoxelGenerator.h` | `FVoxelGeneratorSettings`、`UVoxelGenerator`、`VOXEL_USE_NOISE_TEXTURE` |
+| `VoxelSceneProxy.h` | `FVoxelSceneProxy` |
+| `VoxelMeshData.h` | `FVoxelMeshData` |
+| `VoxelChunkData.h` | `FVoxelChunkData` |
+| `VoxelTypes.h` | `VoxelConfig`、`FChunkKey`、`FVoxel`、`FVoxelWeight`、`FVoxelEditTask`、`FVegetationInstanceData`、`FVoxelModificationMap` |
+| `TransvoxelMesher.h` | `FTransvoxelMesher` |
+| `ThirdParty/Transvoxel/Transvoxel.h` | MIT 查表数据（不属于插件 API） |
+
+```cpp
+#include "VoxelTerrainComponent.h"     // component + config structs
+#include "VoxelInteractionActor.h"     // mouse editing actor
+#include "VoxelGenerator.h"            // custom generators
+#include "VoxelTypes.h"                // chunk key, voxel, constants
+```
+
+---
+
+## 1. 线程约定（先读这一节）
+
+| 工作 | 线程 |
+|---|---|
+| `ApplyEdit`、`StreamTick`、`OnChunkGenerated`、碰撞池调用、所有 `TMap`/`TSet` 成员 | **游戏线程** |
+| `UVoxelGenerator::GenerateChunk`、`FTransvoxelMesher::*`、`CalculateVegetationForChunk` | **线程池**（`Async(EAsyncExecution::ThreadPool, …)`） |
+| `FVoxelSceneProxy::*_RenderThread`、顶点工厂初始化、`GetDynamicMeshElements` | **渲染线程** |
+
+实现中强制遵守的规则：
+
+* 异步任务只捕获**弱指针**（`TWeakObjectPtr<UVoxelTerrainComponent>`、
+  `TWeakObjectPtr<UVoxelGenerator>`）以及**按值 / `TSharedPtr<…, ESPMode::ThreadSafe>`** 的载荷。
+  如果组件先被销毁，在途的任务会变成空操作。
+* 结果先通过 `AsyncTask(ENamedThreads::GameThread, …)` 回到游戏线程，然后才会触碰
+  `ChunkMeshes`、`ChunkVoxelData`、`ChunkVersions` 或场景代理。
+* 每个区块都带一个版本号（`ChunkVersions`）；完成时版本已不再匹配的结果会被丢弃，因此在生成过程中
+  发生的编辑总是优先。
+* **不要**在后台线程里遍历 `ChunkMeshes` 等容器。
+
+---
+
+## 2. `UVoxelTerrainComponent`
+
+```cpp
+UCLASS(ClassGroup = Voxel, Blueprintable, meta = (BlueprintSpawnableComponent))
+class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
+```
+
+### 公有函数
+
+| 签名 | 线程 | 说明 |
+|---|---|---|
+| `UVoxelTerrainComponent()` | 任意（构造） | 设置 `PrimaryComponentTick.bCanEverTick = false`、`CastShadow = true`、`bUseAsOccluder = false`、`VoxelGeneratorClass = UVoxelGenerator::StaticClass()`。 |
+| `void ApplyEdit(const FVector& WorldPos, float Radius, bool bIsAdd)` | 游戏 | 球形笔刷。`BlueprintCallable`。把由 SDF 得到的权重写入所有重叠区块的体素缓存，**并对 26 个邻居区块写入 1 体素厚的 halo**，递增它们的版本号，同步重新生成网格（`FTransvoxelMesher::GenerateRegularPartial`），推送到场景代理，并刷新它们的碰撞分段。未加载的区块会被跳过。 |
+| `void StreamTick()` | 游戏 | `UFUNCTION(BlueprintNativeEvent)`。流送心跳，由重复的 `FTSTicker` 每 **0.16 秒**调用一次（`TickHandle`）。支持在 Blueprint 里覆写（*Call Parent Function*）。 |
+| `FIntVector WorldToBaseChunk(const FVector& WorldPos) const` | 任意 | 每轴执行 `FMath::FloorToInt(WorldPos.轴 / (ChunkSize · VoxelSize))`（即 `/ 6400`）；负坐标也正确。 |
+| `void OnChunkGenerated(FChunkKey Key, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe> Mesh, TSharedPtr<FVoxelChunkData> VoxelData, int32 Version)` | 游戏 | 完成回调。丢弃过期版本，保存网格/体素，扩展 `LocalBounds`，转发给场景代理。 |
+| `void SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion)` | 游戏 | 把「生成 → 网格化 → 世界偏移/UV/包围盒」派发到线程池。 |
+| `void PrewarmCollisionPool(int32 PoolSize)` | 游戏 | 预创建 N 个隐藏 `UProceduralMeshComponent`（`BeginPlay` 默认 256）。 |
+| `UProceduralMeshComponent* AcquireCollisionComponent()` | 游戏 | 从池中取一个，启用 `COLLISION_QUERY \| COLLISION_PHYSICS`。池空时返回 `nullptr`。 |
+| `void ReturnCollisionComponent(UProceduralMeshComponent* PMC)` | 游戏 | `ClearAllMeshSections()`、关闭碰撞、归还到池。 |
+| `void LoadNoiseTextureData()` | 游戏 | 把 `NoiseLayers` / `NoiseLayers3D` 读成 float 数组，并发布到 `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D`。 |
+| `virtual FPrimitiveSceneProxy* CreateSceneProxy() override` | 渲染 | 总是返回 `new FVoxelSceneProxy(this, TerrainMaterial)` —— 当前发布的代码里没有预览世界或 `bDisableRender` 的特殊分支。 |
+| `virtual FBoxSphereBounds CalcBounds(const FTransform& LocalToWorld) const override` | 渲染/游戏 | 返回 `LocalBounds`；尚未加载任何区块时返回 `FBoxSphereBounds(FBox(FVector(-100000), FVector(100000)))`，避免早期剔除把地形隐藏掉。 |
+| `virtual void GetUsedMaterials(TArray<UMaterialInterface*>&, bool bGetDebugMaterials = false) const override` | 游戏/渲染 | 上报 `TerrainMaterial`；未设置时上报引擎默认表面材质 —— 这是让 Cooker 把材质保留在包里所必需的。 |
+| `virtual void BeginPlay() override` | 游戏 | 创建生成器、加载噪声/生态贴图、预热两个池（碰撞 256、HISM 256）、安装两个 ticker。 |
+| `virtual void EndPlay(const EEndPlayReason::Type) override` | 游戏 | 对两个句柄执行 `FTSTicker::GetCoreTicker().RemoveTicker(...)`，并 `ClearAllCollisions()`。 |
+
+### 公有数据成员（仅游戏线程）
+
+| 成员 | 类型 | 说明 |
+|---|---|---|
+| `ChunkMeshes` | `TMap<FChunkKey, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe>>` | 已生成网格的 CPU 侧副本，为编辑而保留。 |
+| `ChunkVoxelData` | `TMap<FChunkKey, TSharedPtr<FVoxelChunkData>>` | `ApplyEdit` 读取并重写的密度缓存。 |
+| `ChunkLastActiveTime` | `TMap<FChunkKey, double>` | `FPlatformTime::Seconds`，驱动 `UnloadDelay`。 |
+| `ChunkVersions` | `TMap<FChunkKey, int32>` | 过期结果防护。 |
+| `RequestedChunks` | `TSet<FChunkKey>` | 防止重复的异步请求。 |
+| `LocalBounds` | `FBox` | 所有常驻区块包围盒的并集。 |
+| `TickHandle`、`CollisionTickHandle` | `FTSTicker::FDelegateHandle` | 0.16 秒流送 / 0.33 秒碰撞两个 ticker。 |
+
+### 仅编辑器 / 仅打包 的行为差异
+
+`WITH_EDITORONLY_DATA` 切换噪声与生态贴图的读取方式：
+
+* 编辑器：`UTexture2D::Source.GetMipImage(FImage&, 0)`。
+* 打包：`UTexture2D::GetPlatformData()->Mips[0].BulkData`（锁定只读，
+  `ForceBulkDataResident()`），仅支持 `PF_G8` / `PF_B8G8R8A8` / `PF_R8G8B8A8`。
+
+保证打包读取可用的导入设置见 `Configuration_Reference_ch.md` §4。
+
+---
+
+## 3. `FVoxelSceneProxy`
+
+```cpp
+class VOXELTERRAIN_API FVoxelSceneProxy : public FPrimitiveSceneProxy
+```
+
+每个区块对应一个 `FChunkRender`（`FPositionVertexBuffer`、`FStaticMeshVertexBuffer`、
+`FColorVertexBuffer`、`FRawStaticIndexBuffer`、`FLocalVertexFactory "FVoxelChunkVF"`、`FBox Bounds`、
+`bool bReady`）。
+
+| 函数 | 说明 |
+|---|---|
+| `FVoxelSceneProxy(const UVoxelTerrainComponent*, UMaterialInterface*)` | 设置 `bWillEverBeLit`、`bCastDynamicShadow`、`bCastShadowAsTwoSided`、`bCastStaticShadow = false`；材质为空时回退到 `UMaterial::GetDefaultMaterial(MD_Surface)`；构建材质渲染代理。 |
+| `void CreateRenderThreadResources(FRHICommandListBase& RHICmdList) override` | 在 UE 5.8 中刻意留空：区块资源是在 `AddChunk_RenderThread` 里增量创建的。UE 5.8 要求该函数带 `FRHICommandListBase&` 参数。 |
+| `void DestroyRenderThreadResources() override` | 释放所有区块的缓冲区（`ReleaseChunkResources_RenderThread`）。 |
+| `void GetDynamicMeshElements(const TArray<const FSceneView*>&, const FSceneViewFamily&, uint32 VisibilityMap, FMeshElementCollector&) const override` | 每个可见视角下、每个就绪区块产生一个 `FMeshBatch`（一个 element，`PT_TriangleList`，`SDPG_World`）；有 `View->GetDynamicMeshElementsShadowCullFrustum()` 时用它做包围盒剔除，否则用 `View->ViewFrustum`；`Element.PrimitiveUniformBuffer = GetUniformBuffer()`。 |
+| `FPrimitiveViewRelevance GetViewRelevance(const FSceneView*) const override` | `bDrawRelevance`、`bShadowRelevance`、`bDynamicRelevance`、`bRenderInMainPass`、`bOpaque` 为 true；`bStaticRelevance`、`bUsesLightingChannels`、`bEditorPrimitiveRelevance` 为 false。 |
+| `SIZE_T GetTypeHash() const override` | UE 5.8 中 `FPrimitiveSceneProxy` 必需的纯虚函数。 |
+| `uint32 GetMemoryFootprint() const override` | `sizeof(*this)` 加上每个常驻区块的缓冲大小逐块累加：位置顶点 12 B + 静态 VB 顶点 32 B + 索引 4 B（颜色顶点缓冲不计入）。 |
+| `void AddChunk_RenderThread(FRHICommandListBase&, const FChunkKey&, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe>)` | **仅渲染线程。** 通过 `ENQUEUE_RENDER_COMMAND(AddVoxelChunk)` 调用。 |
+| `void RemoveChunk_RenderThread(FRHICommandListBase&, const FChunkKey&)` | **仅渲染线程。** |
+
+---
+
+## 4. `UVoxelGenerator`
+
+```cpp
+UCLASS(Blueprintable, BlueprintType)
+class VOXELTERRAIN_API UVoxelGenerator : public UObject
+```
+
+| 成员 | 签名 | 说明 |
+|---|---|---|
+| `Settings` | `FVoxelGeneratorSettings`（`UPROPERTY(EditAnywhere, BlueprintReadWrite)`） | 地形形状参数，见 `Configuration_Reference_ch.md` §3。 |
+| `GenerateChunk` | `void GenerateChunk(int32 ChunkX, int32 ChunkY, int32 ChunkZ, int32 LOD, FVoxelChunkData& OutChunk) const` | 从**线程池**调用。填充带 halo 的 67³ 密度网格以及 67² 的 `SurfaceGrid`。 |
+| `SampleDensityWithSurface` | `virtual float SampleDensityWithSurface(const FVector& WorldPos, float SurfaceZ) const` | 某世界点的密度；在 C++ 中覆写它来设计你自己的地形（沙丘、洞穴、地层……）。实心侧返回 `> 0`。不是 `BlueprintNativeEvent`（每个体素都会调用）。 |
+| `Fbm` / `Fbm2D` | `float Fbm(const FVector&) const`、`float Fbm2D(const FVector2D&) const` | 分形 Perlin（`FMath::PerlinNoise3D/2D`），按振幅总和归一化。 |
+| `TexFbm2D` / `TexFbm3D` | `float TexFbm2D(const FVector2D&) const`、`float TexFbm3D(const FVector&) const` | 贴图层采样；没有加载任何层时回退到 `Fbm2D`/`Fbm`。 |
+| `GlobalNoiseLayers`、`GlobalNoiseLayers3D` | `static TSharedPtr<TArray<FNoiseLayerData>>`、`static TSharedPtr<TArray<FNoiseLayer3DData>>` | 由 `LoadNoiseTextureData()` 按组件发布一次；所有区块共享。 |
+| `FNoiseLayerData`、`FNoiseLayer3DData` | 内部展平的 float 数组 + `Size` | 由组件填充。 |
+
+### 自定义生成器示例
+
+```cpp
+// MyDuneGenerator.h
+#pragma once
+#include "VoxelGenerator.h"
+#include "MyDuneGenerator.generated.h"
+
+UCLASS()
+class UMyDuneGenerator : public UVoxelGenerator
+{
+    GENERATED_BODY()
+public:
+    UMyDuneGenerator() { Settings.HillHeight = 900.f; Settings.NoiseFreq = 0.0006f; }
+
+    virtual float SampleDensityWithSurface(const FVector& WorldPos, float SurfaceZ) const override
+    {
+        // Dunes: ridged noise instead of the built-in cave erosion.
+        const float N = FMath::Abs(Fbm2D(FVector2D(WorldPos.X, WorldPos.Y) * Settings.NoiseFreq * 3.f));
+        return (SurfaceZ + N * Settings.HillHeight) - WorldPos.Z;
+    }
+};
+```
+
+在组件上设置 `VoxelGeneratorClass = MyDuneGenerator`。`Settings` 是公开的
+`UPROPERTY(EditAnywhere)`，所以子类可以通过自己的属性或默认值把它暴露出来。
+
+---
+
+## 5. 网格 / 体素数据类型
+
+### `FVoxelMeshData`
+
+```cpp
+struct FVoxelMeshData
+{
+    TArray<FVector3f> Positions;   // already in world space
+    TArray<FVector3f> Normals;
+    TArray<FVector2f> UVs;         // planar UV, world XY / 400
+    TArray<FColor>    Colors;      // vertex colours written by the mesher (biome / depth blend)
+    TArray<uint32>    Indices;     // triangles, 3 indices each
+    FBox              Bounds;      // computed on the worker thread
+    void Reset();
+    int32 NumTriangles() const;    // Indices.Num() / 3
+};
+```
+
+字段含义：`Positions` 已经是世界空间坐标；`UVs` 是平面 UV（世界 XY / 400）；`Colors` 是网格化器写入的
+顶点色（生态 / 深度混合）；`Bounds` 在工作线程上计算。
+
+### `FVoxelChunkData`
+
+```cpp
+struct FVoxelChunkData
+{
+    TArray<FVoxel> Voxels;         // PaddedStride^3 = 67^3
+    TArray<float>  SurfaceGrid;    // PaddedStride^2 surface Z per column
+
+    int32   Index(int32 x, int32 y, int32 z) const;  // chunk-local coords, range -1..65
+    FVoxel& At(int32 x, int32 y, int32 z);
+    const FVoxel& At(int32 x, int32 y, int32 z) const;
+    float&  SurfaceAt(int32 ix, int32 iy);            // 0..66
+};
+```
+
+### `VoxelTypes.h`
+
+```cpp
+namespace VoxelConfig { ChunkSize 64; ChunkStride 65; PaddedStride 67; PaddedOffset 1; VoxelSize 100.f; }
+
+struct FChunkKey { int32 X, Y, Z, LOD;            // LOD0 integer position + LOD
+                   FChunkKey(int32 X, int32 Y, int32 Z, int32 LOD = 0);
+                   bool operator==(const FChunkKey&) const; };
+FORCEINLINE uint32 GetTypeHash(const FChunkKey&);  // HashCombine chain, so TMap/TSet<FChunkKey> work
+
+using FVoxelWeight = int8;
+struct FVoxel { FVoxelWeight Weight = 0; uint8 Material = 0;
+                bool IsSolid() const; };          // Weight < 0 -> solid
+
+struct FVoxelEditTask { FVector WorldPos; float Radius; bool bIsAdd; };   // + GetTypeHash
+
+struct FVegetationInstanceData { FVector Location; FRotator Rotation; FVector Scale; int32 PlantId; };
+
+using FVoxelModificationMap = TMap<FIntVector, FVoxelWeight>;  // chunk-local coord -> new weight
+                                 // helper type kept for extension; the shipped edit path works on
+                                 // voxel ranges and cell ranges instead of a recorded map
+```
+
+### `FTransvoxelMesher`
+
+```cpp
+class VOXELTERRAIN_API FTransvoxelMesher
+{
+public:
+    // Full chunk (sweep over every regular cell of the padded grid) - used by streaming
+    static void GenerateRegular(const FVoxelChunkData& Chunk, float VoxelSize, int32 LOD,
+                               const FVector3f& ChunkWorldOrigin, FVoxelMeshData& Out);
+
+    // Only the cells inside [CellMin, CellMax] (chunk-local cell coordinates) - used after an edit.
+    // Rebuilds InOut in place, so untouched triangles of the chunk are regenerated from the same
+    // voxel cache rather than being merged from a partial buffer.
+    static void GenerateRegularPartial(const FVoxelChunkData& Chunk, float VoxelSize,
+                                      const FVector3f& ChunkWorldOrigin,
+                                      const FIntVector& CellMin, const FIntVector& CellMax,
+                                      FVoxelMeshData& InOut);
+};
+```
+
+两者都只使用 Transvoxel 的 **regular** 单元表。**不会**网格化 transition 单元（见
+`Troubleshooting_and_Limitations_ch.md`），因此只有相同 LOD 的相邻区块保证无缝衔接。
+
+---
+
+## 6. `AVoxelInteractionActor`
+
+```cpp
+UCLASS(ClassGroup = Voxel, Blueprintable)
+class VOXELTERRAIN_API AVoxelInteractionActor : public AActor
+```
+
+| 成员 | 签名 | 说明 |
+|---|---|---|
+| — | | 该 Actor **不持有**任何组件引用：`HandleMouseClick()` 从玩家视点做射线检测，并编辑**被命中 actor** 上的 `UVoxelTerrainComponent`（`Hit.GetActor()->FindComponentByClass<UVoxelTerrainComponent>()`）。射线通道是 `ECC_Visibility`，忽略受控 pawn，编辑点会沿视线再推进 `max(EditRadius·0.5, 50)` cm。 |
+| `MaxTraceDistance` / `EditRadius` / `EditCooldown` | `float`（`EditAnywhere`、`BlueprintReadWrite`） | `1000` / `150` / `0.1` |
+| 鼠标轮询 | `Tick()` 内的局部 `FKey` 值 | `"LeftMouseButton"` 挖、`"RightMouseButton"` 填，用 `APlayerController::IsInputKeyDown` 轮询（不需要输入映射） |
+| `CachedPC` | `TObjectPtr<APlayerController>`（私有） | 在 `BeginPlay()` 中用 `UGameplayStatics::GetPlayerController(this, 0)` 填充 |
+| `virtual void Tick(float DeltaTime) override` | | `PrimaryActorTick.bCanEverTick = true` |
+
+想由别的东西驱动编辑（武器命中、法术、采矿机器人），直接调用组件即可：
+
+```cpp
+TerrainComponent->ApplyEdit(HitLocation, 250.f, /*bIsAdd=*/false);
+```
+
+---
+
+## 7. 本插件用到的引擎 API（已对照 UE 5.8 源码树核实）
+
+| API | 引擎头文件（UE 5.8） | 用途 |
+|---|---|---|
+| `UPrimitiveComponent::CreateSceneProxy` | `Runtime/Engine/Classes/Components/PrimitiveComponent.h` | 自定义渲染路径 |
+| `FPrimitiveSceneProxy`（`GetTypeHash`、`CreateRenderThreadResources(FRHICommandListBase&)`、`DestroyRenderThreadResources`、`GetDynamicMeshElements`、`GetViewRelevance`、`GetMemoryFootprint`） | `Runtime/Engine/Public/PrimitiveSceneProxy.h` | 渲染线程上的区块存储 |
+| `FLocalVertexFactory`（`FDataType`、`BindPositionVertexBuffer`、`BindTangentVertexBuffer`、`BindPackedTexCoordVertexBuffer`、`BindColorVertexBuffer`、`SetData`、`InitResource`、`ReleaseResource`）、`FPositionVertexBuffer::Init(NumVerts)`、`FStaticMeshVertexBuffer::Init(NumVerts, 1)`（`SetVertexTangents`、`SetVertexUV`）、`FColorVertexBuffer::Init(NumVerts)`、`FRawStaticIndexBuffer::SetIndices(TArray<uint32>, EIndexBufferStride::Force32Bit)` | `Runtime/Engine/Public/LocalVertexFactory.h`、`Runtime/Engine/Public/Rendering/*.h`、`Runtime/Engine/Public/RawIndexBuffer.h` | 区块几何数据上传 |
+| `UMaterial::GetDefaultMaterial(MD_Surface)` | `Runtime/Engine/Public/Materials/Material.h` | 材质回退 |
+| `UTexture::GetMipImage`、`FTexturePlatformData`、`FTexture2DMipMap::BulkData` | `Runtime/Engine/Classes/Engine/Texture.h`、`VolumeTexture.h` | CPU 噪声读取 |
+| `UProceduralMeshComponent::CreateMeshSection_LinearColor(int32, const TArray<FVector>&, const TArray<int32>&, const TArray<FVector>& Normals, const TArray<FVector2D>& UV0, const TArray<FLinearColor>&, const TArray<FProcMeshTangent>&, bool bCreateCollision, bool bSRGBConversion)`、`ClearAllMeshSections` | `Engine/Plugins/Runtime/ProceduralMeshComponent/Source/ProceduralMeshComponent/Public/ProceduralMeshComponent.h` | 碰撞 |
+| `UInstancedStaticMeshComponent::AddInstance(const FTransform&, bool bWorldSpace)`、`ClearInstances`、`UHierarchicalInstancedStaticMeshComponent` | `Runtime/Engine/Classes/Components/InstancedStaticMeshComponent.h`、`HierarchicalInstancedStaticMeshComponent.h` | 植被 |
+| `FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate, float)`、`RemoveTicker(FDelegateHandle)` | `Runtime/Core/Public/Containers/Ticker.h` | 流送 / 碰撞 tick |
+| `Async(EAsyncExecution::ThreadPool, lambda)`、`AsyncTask(ENamedThreads::GameThread, lambda)` | `Runtime/Core/Public/Async/Async.h` | 区块生成 |
+| `FMath::PerlinNoise1D/2D/3D`、`FMath::Clamp/Lerp/SmoothStep/IsNearlyEqual`、`HashCombine`、`FPlatformTime::Seconds` | `Runtime/Core/Public/Math/*.h`、`Runtime/Core/Public/HAL/PlatformTime.h` | 噪声、确定性散布、卸载计时 |
+| `APlayerController::IsInputKeyDown(FKey)`、`FKey`、`FCollisionQueryParams`、`FHitResult` | `Runtime/Engine/Classes/GameFramework/PlayerController.h`、`Runtime/InputCore/…`、`Runtime/Engine/Public/CollisionQueryParams.h` | 编辑 |

@@ -23,6 +23,7 @@ public class World : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[] {    "Slate",
             "SlateCore"});
         PublicDependencyModuleNames.Add("Core");
+        PublicDependencyModuleNames.AddRange(new string[] { "VoxelTerrain" });
 
         // PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "Library"));
 

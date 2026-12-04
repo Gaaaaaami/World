@@ -16,7 +16,7 @@ class UVoxelTerrainComponent;
 class VOXELTERRAIN_API FVoxelSceneProxy : public FPrimitiveSceneProxy
 {
 public:
-    /** 单个 chunk 的渲染资源 —— 每个 chunk 有一份独立的 VB/IB/VF */
+    /** Render resources of one chunk: every chunk owns its own vertex/index buffers and factory. */
     struct FChunkRender
     {
         FPositionVertexBuffer   PositionVB;
@@ -47,7 +47,7 @@ public:
     virtual FPrimitiveViewRelevance GetViewRelevance(const FSceneView* View) const override;
     virtual uint32 GetMemoryFootprint() const override;
 
-    /** ⭐ 增量接口：加/删一个 chunk（只能在 RT 调用） */
+    /** Incremental interface: add or remove one chunk (render thread only) */
     void AddChunk_RenderThread(
         FRHICommandListBase& RHICmdList,
         const FChunkKey& Key,
@@ -62,7 +62,7 @@ private:
 
     const FMaterialRenderProxy* MaterialProxy = nullptr;
 
-    // Key → chunk 的 GPU 资源
-    // 只在 RT 上访问，不需要线程安全
+    // Key -> GPU resources of a chunk.
+    // Accessed on the render thread only, so no synchronisation is needed.
     TMap<FChunkKey, TSharedPtr<FChunkRender>> ChunkRenders;
 };

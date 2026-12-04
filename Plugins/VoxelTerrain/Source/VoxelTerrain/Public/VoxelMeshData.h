@@ -11,7 +11,7 @@ struct FVoxelMeshData
     TArray<FColor>    Colors;
     TArray<uint32>    Indices;
     //TArray<float> SurfaceHeights;  
-    // ⭐ Async 线程预算好的 world-space bounds，主线程只做 O(1) 合并
+    // World-space bounds already computed on the worker thread; the game thread only merges them
     FBox              Bounds = FBox(ForceInit);
 
     void Reset()

@@ -3,8 +3,10 @@
 #pragma once
 #include "CoreMinimal.h"
 
+/** Density weight: negative means solid, see FVoxel::IsSolid(). */
 using FVoxelWeight = int8;
 
+/** One voxel sample: density weight plus the material id reserved for future use. */
 struct FVoxel
 {
     FVoxelWeight Weight = 0;
@@ -15,13 +17,14 @@ struct FVoxel
 
 namespace VoxelConfig
 {
-    static constexpr int32 ChunkSize = 64;
-    static constexpr int32 ChunkStride = ChunkSize + 1;         // 33：chunk 内部采样点
-    static constexpr int32 PaddedStride = ChunkStride + 2;       // 35：加 ±1 的 halo
-    static constexpr int32 PaddedOffset = 1;                      // padded 数组的索引偏移
-    static constexpr float VoxelSize = 100.f;
+    static constexpr int32 ChunkSize = 64;                       // voxels per chunk edge (LOD0)
+    static constexpr int32 ChunkStride = ChunkSize + 1;          // 65: sampling points of a chunk (corners included)
+    static constexpr int32 PaddedStride = ChunkStride + 2;       // 67: ChunkStride plus a 1-voxel halo on each side
+    static constexpr int32 PaddedOffset = 1;                     // index offset of the halo inside the padded array
+    static constexpr float VoxelSize = 100.f;                    // cm per LOD0 voxel
 }
 
+/** Identifies one chunk: integer world position at LOD 0 plus the LOD (voxel size = VoxelSize << LOD). */
 struct FChunkKey
 {
     int32 X = 0, Y = 0, Z = 0;
@@ -46,6 +49,7 @@ FORCEINLINE uint32 GetTypeHash(const FChunkKey& K)
     return H;
 }
 
+/** A single spherical edit brush: centre in world space, radius in cm, add (true) or carve (false). */
 struct FVoxelEditTask
 {
     FVector WorldPos = FVector::ZeroVector;
@@ -67,14 +71,14 @@ FORCEINLINE uint32 GetTypeHash(const FVoxelEditTask& T)
     return H;
 }
 
-// 植被系统专用结构体（纯数据，供后台计算和主线程接收使用）
+/** One vegetation instance produced by the scatter pass (pure data, computed on the thread pool). */
 struct FVegetationInstanceData
 {
     FVector Location;
     FRotator Rotation;
     FVector Scale;
-    int32 PlantId; // 用作 VegetationConfigs 数组的索引，0是树，1是草等
+    int32 PlantId; // index into the component's VegetationConfigs array (0 = first species, 1 = second, ...)
 };
 
-// 修改记录：坐标 -> 新的密度权重
+/** Recorded modifications of one chunk: voxel coordinate -> new density weight. */
 using FVoxelModificationMap = TMap<FIntVector, FVoxelWeight>;

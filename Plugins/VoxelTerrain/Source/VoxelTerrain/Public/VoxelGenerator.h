@@ -6,7 +6,7 @@
 #include "VoxelTypes.h"
 #include "VoxelGenerator.generated.h"
 #ifndef VOXEL_USE_NOISE_TEXTURE
-#define VOXEL_USE_NOISE_TEXTURE 1   // 1 = 开启贴图，0 = 退回原版
+#define VOXEL_USE_NOISE_TEXTURE 1   // 1 = sample the texture noise layers, 0 = pure Perlin fBm
 #endif
 
 
@@ -35,7 +35,7 @@ struct VOXELTERRAIN_API  FVoxelGeneratorSettings
     float CaveThreshold = 0.15f;
 };
 
-UCLASS()
+UCLASS(Blueprintable, BlueprintType)
 class VOXELTERRAIN_API UVoxelGenerator:public UObject
 {
     GENERATED_BODY()

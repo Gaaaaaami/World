@@ -1,0 +1,212 @@
+# Configuration Reference
+
+Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
+
+All defaults below are taken from the plugin source (UE 5.8). Every value can be changed in the
+Details panel; `BlueprintReadWrite` is noted where available.
+
+Units: **Unreal centimetres (cm)** everywhere unless stated otherwise.
+
+---
+
+## 1. Fixed world constants — `VoxelConfig` (`Source/VoxelTerrain/Public/VoxelTypes.h`)
+
+```cpp
+namespace VoxelConfig
+{
+    static constexpr int32 ChunkSize   = 64;      // voxels per chunk edge
+    static constexpr int32 ChunkStride = 65;      // sampling points inside a chunk (ChunkSize + 1)
+    static constexpr int32 PaddedStride= 67;      // ChunkStride + 2  (one voxel halo on each side)
+    static constexpr int32 PaddedOffset= 1;       // index offset of the halo
+    static constexpr float VoxelSize   = 100.f;   // cm per LOD0 voxel
+}
+```
+
+Derived sizes (LOD 0):
+
+| Quantity | Value |
+|---|---|
+| Voxel edge | 100 cm |
+| Chunk edge | 64 × 100 cm = **6400 cm** (64 m) |
+| Sampling points per chunk (with halo) | 67 × 67 × 67 |
+| Chunk world origin of chunk `(x,y,z)` | `(x·6400, y·6400, z·6400)` cm |
+| Voxel edge at LOD *n* | `100 · 2ⁿ` cm |
+
+These are compile-time constants: changing them requires a recompile.
+
+---
+
+## 2. `UVoxelTerrainComponent` — component properties
+
+| Property | Type | Default | Valid / recommended | Notes |
+|---|---|---|---|---|
+| `TerrainMaterial` | `UMaterialInterface` | `nullptr` | any surface material | Used by every chunk. If unset, `UMaterial::GetDefaultMaterial(MD_Surface)` is used. Report your material through `GetUsedMaterials()`. |
+| `LOD0RadiusChunksXY` | `int32` | `8` | 2 … 16 | Load radius around the pawn in **chunks** (square footprint, X and Y). |
+| `LOD0RadiusChunksZ` | `int32` | `2` | 1 … 6 | Vertical load radius in chunks. |
+| `UnloadDelay` | `float` | `2.0` | 0.5 … 10 s | Grace period a chunk must stay outside the unload radius before it is evicted. |
+| `bGenerateCollision` | `bool` | `true` | — | Master switch of the collision pool. Turning it off releases all collision proxies. |
+| `CollisionRadius` | `FIntVector` | `(1,1,1)` | (0,0,0) … (3,3,3) | Half-extent, in chunks, of the box around the pawn that stays collidable. |
+| `NoiseLayers` | `TArray<FVoxelNoiseLayerInfo>` | empty | 1 … 4 layers | 2D height noise (section 4). |
+| `NoiseLayers3D` | `TArray<FVoxelNoiseLayer3DInfo>` | empty | 0 … 2 layers | 3D volume noise, used by the cave system (section 4). |
+| `BiomeTexture` | `UTexture2D` | `nullptr` | square, R channel = biome id | Vegetation biome map (experimental, see limitations). |
+| `VegetationConfigs` | `TArray<FVoxelVegetationConfig>` | empty | — | Vegetation rules (experimental). |
+| `VoxelGeneratorClass` | `TSubclassOf<UVoxelGenerator>` | `UVoxelGenerator` | any subclass | Class instantiated in `BeginPlay()`; swap it to plug in your own generator. `EditAnywhere`, `BlueprintReadWrite`, `AllowPrivateAccess`. |
+
+Streaming cost grows with the volume of the load box: the candidate scan visits
+`(2·XY + 1)² · (2·Z + 1)` chunks — `8/2` → `17·17·5 = 1445`, `14/4` → `29·29·9 = 7599`.
+The per-tick request budget is fixed (8 / 16 / 24 requests, see
+`Architecture_and_Performance_en.md` §2), so a larger radius mainly means a longer warm-up and more
+resident chunks, not a bigger frame spike.
+
+---
+
+## 3. `FVoxelGeneratorSettings` — `VoxelGenerator.Settings` on the component
+
+Access: the generator instance (`VoxelGenerator`) is private and created in `BeginPlay()` from
+`VoxelGeneratorClass`, so `Settings` is edited through the **class defaults of the generator class**:
+
+1. Create a subclass of `UVoxelGenerator` (it is `Blueprintable`, `BlueprintType`).
+2. Set the values in the subclass's **Class Defaults** (Blueprint) or constructor (C++).
+3. Set `VoxelGeneratorClass` on the terrain component to that subclass.
+
+A Blueprint subclass can only change `Settings`; the noise functions
+(`SampleDensityWithSurface`, `Fbm`, `Fbm2D`, `TexFbm2D`, `TexFbm3D`) are plain C++ `virtual`
+methods and must be overridden in a C++ subclass (they are called per voxel, which is why they are
+not `BlueprintNativeEvent`).
+
+| Property | Type | Default | Meaning |
+|---|---|---|---|
+| `BaseWorldZ` | `float` | `1600` | World Z of the mean terrain surface, cm. |
+| `HillHeight` | `float` | `2000` | Amplitude of the 2D surface noise, cm. Surface ranges `BaseWorldZ ± HillHeight`. |
+| `NoiseFreq` | `float` | `0.00035` | Base frequency in 1/cm. Feature size ≈ `1 / NoiseFreq` ≈ 2857 cm. Also scales the cave noise (`NoiseFreq · 0.7`) and cave mask (`NoiseFreq · 0.25`). |
+| `Octaves` | `int32` | `5` | Number of fractal Brownian motion octaves (fallback path and cave noise). |
+| `Lacunarity` | `float` | `2.0` | Frequency multiplier per octave. |
+| `Persistence` | `float` | `0.5` | Amplitude multiplier per octave. |
+| `Seed` | `int32` | `1337` | Integer seed; converted to a Perlin offset `(Seed·13.37, Seed·7.77, Seed·3.21)`. |
+| `CaveStrength` | `float` | `600` | Vertical offset applied to the cave erosion term (how deep caves may cut). |
+| `CaveThreshold` | `float` | `0.15` | Cave mask threshold, in noise units `[-1, 1]`. Lower = more cave volume; `1.0` disables caves. |
+
+### How density is computed (`UVoxelGenerator::GenerateChunk`)
+
+```
+SurfaceNoise(X,Y) = TexFbm2D(X,Y)                       // in [-1, 1]
+SurfaceZ(X,Y)     = BaseWorldZ + SurfaceNoise * HillHeight
+
+density(P)        = SurfaceZ - P.Z                       // > 0 below the surface
+caveMask(P)       = smoothstep(CaveThreshold, ±0.1, PerlinNoise3D(P * NoiseFreq * 0.25))
+caveDensity(P)    = smoothMax(|A| - r, |B| - r, 0.05) * (1 / (NoiseFreq*0.7)) * 1.2
+                    A = TexFbm3D(P * NoiseFreq*0.7), B = TexFbm3D(A + (317,173,97))
+                    r = 0.15 * caveMask(P)
+density(P)        = min(density(P), caveDensity(P))      // caves erode, only where the mask is on
+
+weight(P)         = clamp(-(density(P)) / 150, -1, 1) * 127   -> int8
+```
+
+* `weight < 0`  → **solid** voxel (`FVoxel::IsSolid()`).
+* `weight >= 0` → air.
+* 150 cm is the fixed distance over which the density ramps from surface to fully solid.
+
+The 2D surface noise is evaluated **once per (x, y) column**, the 3D cave noise twice per voxel
+only where the mask is active — that is what keeps a 67³ chunk cheap.
+
+---
+
+## 4. Noise layers
+
+### `FVoxelNoiseLayerInfo` (2D)
+
+| Property | Type | Default | Notes |
+|---|---|---|---|
+| `Texture` | `TObjectPtr<UTexture2D>` | `nullptr` | Must be **square** and **at least 4×4**. Demo asset: `/VoxelTerrain/Textures/T_Perlin_Mask`. |
+| `Frequency` | `float` | `1.0` | Multiplier of the layer's sampling frequency. |
+| `Amplitude` | `float` | `1.0` | Weight of the layer in the average. |
+| `Offset` | `FVector2D` | `(0,0)` | Texel offset before sampling; use it to de-correlate two layers of the same texture. |
+
+Sampling (per layer): `UV = WorldXY · NoiseFreq · 0.015 · Frequency · Size + Offset`, bilinear with
+tiling wrap, result remapped `0..1 → -1..1`, then averaged over all layers by their amplitudes.
+
+### `FVoxelNoiseLayer3DInfo` (volume)
+
+| Property | Type | Default | Notes |
+|---|---|---|---|
+| `Texture` | `TObjectPtr<UVolumeTexture>` | `nullptr` | Must be **cubic** (`SizeX == SizeY == SizeZ`) and at least 4³. Demo asset: `/VoxelTerrain/Textures/VT_PerlinWorley_Balanced`. |
+| `Frequency` | `float` | `1.0` | Sampling frequency multiplier (note: the 3D path uses the fixed base scale `0.015`, not `NoiseFreq`). |
+| `Amplitude` | `float` | `1.0` | Layer weight. |
+| `Offset` | `FVector` | `(0,0,0)` | Texel offset. |
+
+### Texture import requirements (important for packaged builds)
+
+The plugin reads the noise texture on the **CPU**:
+
+* Editor build: `UTexture2D::Source.GetMipImage()` (`ERawImageFormat::G8`, `BGRA8`, or a
+  `CopyTo(BGRA8, Linear)` fallback).
+* Packaged build: `UTexture2D::GetPlatformData()->Mips[0]` — only `PF_G8`, `PF_B8G8R8A8` and
+  `PF_R8G8B8A8` are readable. A lossy-compressed texture (BC format) is skipped with a
+  `LogVoxelTerrain` warning.
+
+Therefore, for noise/biome textures:
+
+1. **Compression Settings:** `TC_Grayscale` or `TC_UNORM` (no BC compression).
+2. **sRGB:** either state is fine — the plugin linearises (`SRGBToLinear`) exactly when the texture
+   is flagged sRGB, so editor and packaged results match.
+3. Size: power of two, square (2D) or cubic (volume), 4 up to 512 recommended; larger textures only
+   cost memory because only mip 0 is read.
+4. If a texture is skipped, the generator falls back to `FMath::PerlinNoise2D/3D` fractal noise for
+   that layer, so terrain still appears but looks different.
+5. **Gotcha — more than one terrain component in the same level:** the extracted layer data is stored
+   in `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D`, which are **static** (process-wide).
+   Every `UVoxelTerrainComponent::BeginPlay` replaces them with its own `NoiseLayers` / `NoiseLayers3D`,
+   so the component that initialises last decides the noise data used by **all** terrains in the level.
+   Give each terrain the same noise setup, or put them in separate levels.
+
+### `VOXEL_USE_NOISE_TEXTURE`
+
+Defined in `Source/VoxelTerrain/Public/VoxelGenerator.h`:
+
+```cpp
+#ifndef VOXEL_USE_NOISE_TEXTURE
+#define VOXEL_USE_NOISE_TEXTURE 1   // 1 = use the texture layers, 0 = pure Perlin fBm fallback
+#endif
+```
+
+Set it to `0` (or define it project-wide) to run the plugin without any noise texture — handy to
+compare your textures against procedural noise.
+
+---
+
+## 5. `FVoxelVegetationConfig` (experimental — see limitations)
+
+| Property | Type | Default | Notes |
+|---|---|---|---|
+| `MinID` / `MaxID` | `float` | `0` / `130` | Inclusive biome-id range (decoded from the R channel of `BiomeTexture`) in which this species may spawn. Several configs may share a range to mix species. |
+| `Mesh` | `TObjectPtr<UStaticMesh>` | `nullptr` | Mesh instanced through a `UHierarchicalInstancedStaticMeshComponent`. |
+| `Density` | `float` | `0.05` | 0..1 probability test per candidate vertex (deterministic hash, so it is stable across reloads). |
+| `PlaceRadius` | `float` | `100` | Minimum distance between two instances, cm. |
+| `MinScale` / `MaxScale` | `float` | `0.8` / `1.2` | Uniform random scale range per instance. |
+
+Scatter rules: only upward-facing mesh vertices are candidates; the biome texture is sampled
+bilinearly at the vertex XY over the world extent it is stretched to; overlap rejection uses a
+200-unit spatial hash grid.
+
+---
+
+## 6. `AVoxelInteractionActor` properties
+
+| Property | Type | Default | Notes |
+|---|---|---|---|
+| `MaxTraceDistance` | `float` | `1000` | Camera line-trace length, cm. |
+| `EditRadius` | `float` | `150` | Brush radius, cm. |
+| `EditCooldown` | `float` | `0.1` | Minimum seconds between edits while a mouse button is held. |
+
+All three are `EditAnywhere` **and** `BlueprintReadWrite`, in the **Voxel Interaction** category.
+
+---
+
+## 7. Recommended presets
+
+| Use case | Radius XY / Z | Collision radius | HillHeight | NoiseFreq | CaveThreshold |
+|---|---|---|---|---|---|
+| Walkable demo | 8 / 2 | (1,1,1) | 2000 | 0.00035 | 0.15 |
+| Fly-through / large scale | 14 / 4 | (2,2,2) | 6000 | 0.00012 | 0.30 |
+| Cave-focused | 8 / 3 | (1,1,1) | 1200 | 0.00035 | 0.05 |
+| No caves (pure heightmap) | 8 / 2 | (1,1,1) | 2000 | 0.00035 | 1.0 |

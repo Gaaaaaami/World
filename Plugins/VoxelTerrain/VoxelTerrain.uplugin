@@ -2,29 +2,40 @@
 	"FileVersion": 3,
 	"Version": 1,
 	"VersionName": "1.0",
-	"FriendlyName": "VoxelTerrain",
-	"Description": "voxel terrain system",
-	"Category": "Other",
+	"FriendlyName": "Voxel Terrain System",
+	"Description": "Voxel terrain system: procedural chunk streaming, real-time digging/filling, per-chunk LOD, custom render-thread rendering and pooled procedural collision. Uses the Transvoxel look-up tables (MIT).",
+	"Category": "Programming",
 	"CreatedBy": "GlimmerWorks Studio",
 	"CreatedByURL": "",
-	"DocsURL": "",
+	"DocsURL": "https://gaaaaaami.github.io/WebPage/VoxelTerrain_API_Reference.html",
 	"MarketplaceURL": "",
 	"SupportURL": "",
+	"EngineVersion": "5.8.0",
+	"EnabledByDefault": true,
 	"CanContainContent": true,
 	"IsBetaVersion": false,
 	"IsExperimentalVersion": false,
 	"Installed": false,
+	"SupportedTargetPlatforms": [
+		"Win64"
+	],
 	"Modules": [
 		{
 			"Name": "VoxelTerrain",
 			"Type": "Runtime",
-			"LoadingPhase": "Default"
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Win64"
+			]
 		}
 	],
 	"Plugins": [
 		{
 			"Name": "ProceduralMeshComponent",
-			"Enabled": true
+			"Enabled": true,
+			"PlatformAllowList": [
+				"Win64"
+			]
 		}
 	]
 }

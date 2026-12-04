@@ -7,7 +7,7 @@
 
 class UVoxelTerrainComponent;
 
-UCLASS()
+UCLASS(ClassGroup = Voxel, Blueprintable)
 class VOXELTERRAIN_API AVoxelInteractionActor : public AActor
 {
     GENERATED_BODY()
@@ -19,13 +19,16 @@ protected:
     virtual void BeginPlay() override;
     virtual void Tick(float DeltaTime) override;
 
-    UPROPERTY(EditAnywhere, Category = "Voxel Interaction")
+    /** Trace length from the player view point, in cm. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel Interaction")
     float MaxTraceDistance = 1000.f;
 
-    UPROPERTY(EditAnywhere, Category = "Voxel Interaction")
+    /** Radius of the edit brush applied at the hit location, in cm. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel Interaction")
     float EditRadius = 150.f;
 
-    UPROPERTY(EditAnywhere, Category = "Voxel Interaction")
+    /** Minimum seconds between two edits while a mouse button stays pressed. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel Interaction")
     float EditCooldown = 0.1f;
 
 private:

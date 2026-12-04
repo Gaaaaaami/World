@@ -2,13 +2,23 @@
 
 #include "VoxelTerrain.h"
 #include "Transvoxel.h"
+
+DEFINE_LOG_CATEGORY(LogVoxelTerrain);
+
 #define LOCTEXT_NAMESPACE "FVoxelTerrainModule"
 
 void FVoxelTerrainModule::StartupModule()
 {
-	// ��ʱ��֤������ Transvoxel ����ȷ����������
-	const int32 TestSize = sizeof(regularCellClass);
-	//UE_LOG(LogTemp, Log, TEXT("VoxelTerrain: Transvoxel tables loaded, regularCellClass size = %d"), TestSize);
+	// Sanity check that the third-party Transvoxel look-up tables are visible from
+	// Source/ThirdParty/Transvoxel (see VoxelTerrain.Build.cs PrivateIncludePaths).
+	static_assert(sizeof(regularCellClass) == 256 * sizeof(unsigned char),
+		"Transvoxel regularCellClass table is missing or has an unexpected size.");
+	static_assert(sizeof(transitionCellClass) == 512 * sizeof(unsigned char),
+		"Transvoxel transitionCellClass table is missing or has an unexpected size.");
+
+	UE_LOG(LogVoxelTerrain, Log, TEXT("VoxelTerrain: module started (%d regular cells, %d transition cells)."),
+		(int32)(sizeof(regularCellClass) / sizeof(regularCellClass[0])),
+		(int32)(sizeof(transitionCellClass) / sizeof(transitionCellClass[0])));
 }
 
 void FVoxelTerrainModule::ShutdownModule()

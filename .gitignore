@@ -15,3 +15,4 @@
 /enc_temp_folder/*
 /Build/*
 /Plugins/VoxelTerrain/Config/*
+!/Plugins/VoxelTerrain/Config/FilterPlugin.ini

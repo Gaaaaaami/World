@@ -91,7 +91,7 @@ struct FVoxelVegetationConfig
 {
     GENERATED_BODY()
 
-    // 这个模型在哪个噪点区间生成（支持多个模型填同样的区间来实现混合）
+    /** Biome id range this species may spawn in; several configs may share a range to mix species. */
     UPROPERTY(EditAnywhere, Category = "Vegetation")
     float MinID = 0.f;
 
@@ -107,7 +107,7 @@ struct FVoxelVegetationConfig
     float Density = 0.05f;
 
     UPROPERTY(EditAnywhere, Category = "Vegetation")
-    float PlaceRadius = 100.f; // 防重叠半径
+    float PlaceRadius = 100.f; // minimum distance between two instances, avoids overlap
 
     /** Random uniform scale range applied per instance. */
     UPROPERTY(EditAnywhere, Category = "Vegetation")
@@ -150,27 +150,27 @@ public:
     UVoxelTerrainComponent();
 
     /** Material used by FVoxelSceneProxy for every chunk. Falls back to the engine default surface material. */
-    UPROPERTY(EditAnywhere, Category = "Voxel")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     TObjectPtr<UMaterialInterface> TerrainMaterial;
 
     /** Load radius along X/Y, expressed in LOD0 chunks (square footprint around the pawn). */
-    UPROPERTY(EditAnywhere, Category = "Voxel|LOD", meta = (DisplayName = "LOD0 Radius XY (Chunks)"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "LOD0 Radius XY (Chunks)"))
     int32 LOD0RadiusChunksXY = 8;
 
     /** Load radius along Z, expressed in LOD0 chunks (vertical slab around the pawn). */
-    UPROPERTY(EditAnywhere, Category = "Voxel|LOD", meta = (DisplayName = "LOD0 Radius Z (Chunks)"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "LOD0 Radius Z (Chunks)"))
     int32 LOD0RadiusChunksZ = 2;
 
     /** Grace period (seconds) a chunk must stay outside the unload radius before it is evicted. */
-    UPROPERTY(EditAnywhere, Category = "Voxel")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     float UnloadDelay = 2.0f;
 
     /** Master switch for the ProceduralMesh collision pool. When off, ProcessCollisionQueue() releases everything. */
-    UPROPERTY(EditAnywhere, Category = "Voxel")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     bool bGenerateCollision = true;
 
     /** Half-extent (in chunks) of the box kept collidable around the pawn. */
-    UPROPERTY(EditAnywhere, Category = "Voxel|Collision")
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Collision")
     FIntVector CollisionRadius = FIntVector(1, 1, 1);
 
     /**
@@ -204,7 +204,7 @@ protected:
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 public:
-    // ==================== 核心逻辑 ====================
+    // ==================== Core logic ====================
 
     /**
      * Converts a world position to the integer coordinate of the LOD0 chunk containing it.
@@ -248,14 +248,14 @@ public:
      * @param VoxelData Raw density data kept for later ApplyEdit() reads.
      * @param Version  Version the task was started with; used for staleness rejection.
      */
-     // ⭐ 自然加载回调：4 参数（含 VoxelData）
+     // Streaming completion callback: 4 parameters (VoxelData included)
     void OnChunkGenerated(
         FChunkKey Key,
         TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe> Mesh,
         TSharedPtr<FVoxelChunkData> VoxelData,
         int32 Version);
 
-    // 自然加载：后台异步生成
+    // Streaming: dispatch one chunk to the background pool
     /**
      * Dispatches one chunk to the thread pool.
      *
@@ -267,13 +267,13 @@ public:
      */
     void SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion);
 
-    // ==================== 数据 ====================
+    // ==================== Data ====================
 
     /** Meshed chunks currently resident, keyed by chunk key. Game thread only. */
     TMap<FChunkKey, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe>> ChunkMeshes;
 
     /** CPU-side voxel (density/weight) cache, kept only so ApplyEdit() can read and rewrite it. */
-    TMap<FChunkKey, TSharedPtr<FVoxelChunkData>> ChunkVoxelData;   // ⭐ 体素缓存
+    TMap<FChunkKey, TSharedPtr<FVoxelChunkData>> ChunkVoxelData;   // voxel (density) cache
 
     /** Last time (FPlatformTime::Seconds) a chunk was loaded or edited; drives UnloadDelay. */
     TMap<FChunkKey, double> ChunkLastActiveTime;
@@ -299,7 +299,7 @@ public:
     /** Handle of the ~0.33s core ticker that drives ProcessCollisionQueue(). */
     FTSTicker::FDelegateHandle CollisionTickHandle;
 
-    // ==================== 碰撞系统 ====================
+    // ==================== Collision system ====================
 public:
     /** Pre-allocates PoolSize hidden ProceduralMeshComponents and registers them (collision disabled until acquired). */
     void PrewarmCollisionPool(int32 PoolSize);
@@ -354,7 +354,7 @@ public:
     TArray<FVoxelNoiseLayer3DInfo> NoiseLayers3D;
 
 
-private: // 植被系统
+private: // vegetation system
 
     /**
      * Reads BiomeTexture into CachedBiomeData as normalised R-channel floats.
@@ -408,16 +408,16 @@ public:
     UPROPERTY(EditAnywhere, Category = "Voxel|Vegetation")
     TArray<FVoxelVegetationConfig> VegetationConfigs;
 private:
-    // ⭐ HISM 对象池
+    // HISM object pool
     /** Free list of instanced-mesh components, prewarmed in BeginPlay(). */
     UPROPERTY()
     TArray<TObjectPtr<UHierarchicalInstancedStaticMeshComponent>> HISMPool;
 
-    // 记录每个 Chunk 当前正在使用的 HISM
+    // HISM components currently borrowed by each chunk, so they can be returned on unload
     /** HISMs currently borrowed by each chunk, so they can be returned on unload. */
     TMap<FChunkKey, TArray<TObjectPtr<UHierarchicalInstancedStaticMeshComponent>>> ChunkActiveHISMs;
 
-    // 核心方法
+    // Core pool methods
     /** Pre-allocates PoolSize hidden, collision-less HISMs. */
     void PrewarmHISMPool(int32 PoolSize);
 

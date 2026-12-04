@@ -1,6 +1,7 @@
 ﻿// Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
 
 #include "VoxelTerrainComponent.h"
+#include "VoxelTerrain.h"
 #include "VoxelSceneProxy.h"
 #include "VoxelGenerator.h"
 #include "VoxelChunkData.h"
@@ -16,56 +17,18 @@
 #include "Engine/Texture2D.h"
 #include "ImageUtils.h"
 #include "TextureResource.h"              // FTexture2DMipMap
-#include "Engine/World.h"                 // UWorld
-#include "GameFramework/PlayerController.h"  // APlayerController
-#include "GameFramework/Pawn.h"           // GetPawn()
+#include "Engine/World.h"                 // UWorld (see also GameFramework/* above)
 
-#if 0
-void DebugFBoxTest()
-{
-    // ... 原有代码 ...
-
-    // ══════════════════════════════════════════════
-    // FBox::operator+= 实验
-    // ══════════════════════════════════════════════
-    FBox A(FVector(0, 0, 0), FVector(100, 100, 100));
-    FBox B(FVector(150, 50, 50), FVector(300, 80, 80));
-
-    UE_LOG(LogTemp, Warning, TEXT("A: Min=(%.1f,%.1f,%.1f) Max=(%.1f,%.1f,%.1f)"),
-        A.Min.X, A.Min.Y, A.Min.Z, A.Max.X, A.Max.Y, A.Max.Z);
-    UE_LOG(LogTemp, Warning, TEXT("B: Min=(%.1f,%.1f,%.1f) Max=(%.1f,%.1f,%.1f)"),
-        B.Min.X, B.Min.Y, B.Min.Z, B.Max.X, B.Max.Y, B.Max.Z);
-
-    FBox C = A;
-    C += B;
-
-    UE_LOG(LogTemp, Warning, TEXT("C=A+=B: Min=(%.1f,%.1f,%.1f) Max=(%.1f,%.1f,%.1f)"),
-        C.Min.X, C.Min.Y, C.Min.Z, C.Max.X, C.Max.Y, C.Max.Z);
-
-    // 幂等性测试：加同一个 box 3 次
-    FBox D = A;
-    D += B;
-    D += B;
-    D += B;
-
-    UE_LOG(LogTemp, Warning, TEXT("D=A+B+B+B: Min=(%.1f,%.1f,%.1f) Max=(%.1f,%.1f,%.1f)"),
-        D.Min.X, D.Min.Y, D.Min.Z, D.Max.X, D.Max.Y, D.Max.Z);
-
-    // 加一个完全被包含的 box
-    FBox Inner(FVector(20, 20, 20), FVector(40, 40, 40));
-    FBox E = A;
-    E += Inner;
-
-    UE_LOG(LogTemp, Warning, TEXT("E=A+Inner: Min=(%.1f,%.1f,%.1f) Max=(%.1f,%.1f,%.1f)"),
-        E.Min.X, E.Min.Y, E.Min.Z, E.Max.X, E.Max.Y, E.Max.Z);
-}
-#endif
 
 UVoxelTerrainComponent::UVoxelTerrainComponent()
 {
     PrimaryComponentTick.bCanEverTick = false;
     bUseAsOccluder = false;
     CastShadow = true;
+
+    // Default generator so a freshly added component produces terrain without any setup.
+    // Replace it in the Details panel (VoxelGeneratorClass) to use your own generator.
+    VoxelGeneratorClass = UVoxelGenerator::StaticClass();
 }
 
 // ============================================================
@@ -135,108 +98,6 @@ void UVoxelTerrainComponent::EndPlay(const EEndPlayReason::Type Reason)
 // ============================================================
 
 
-#if 0
-// 编辑器版本，正式打包会报错
-void UVoxelTerrainComponent::LoadNoiseTextureData()
-{
-#if VOXEL_USE_NOISE_TEXTURE
-    TSharedPtr<TArray<UVoxelGenerator::FNoiseLayerData>> NewLayers2D = MakeShared<TArray<UVoxelGenerator::FNoiseLayerData>>();
-    NewLayers2D->Reserve(NoiseLayers.Num());
-
-    for (const FVoxelNoiseLayerInfo& LayerInfo : NoiseLayers)
-    {
-        if (!LayerInfo.Texture) continue;
-
-        FImage SourceImage;
-        if (LayerInfo.Texture->Source.GetMipImage(SourceImage, 0))
-        {
-            const int32 SX = SourceImage.SizeX;
-            const int32 SY = SourceImage.SizeY;
-            if (SX != SY || SX < 4) continue;
-
-            TArray<float> F;
-            F.SetNumUninitialized(SX * SY);
-            const int32 NumPixels = SX * SY;
-            const uint8* P = (const uint8*)SourceImage.RawData.GetData();
-
-            if (SourceImage.Format == ERawImageFormat::G8)
-            {
-                for (int32 i = 0; i < NumPixels; ++i) F[i] = P[i] / 255.f;
-            }
-            else if (SourceImage.Format == ERawImageFormat::BGRA8)
-            {
-                for (int32 i = 0; i < NumPixels; ++i) F[i] = P[i * 4 + 2] / 255.f;
-            }
-            else
-            {
-                FImage RGBAImage;
-                SourceImage.CopyTo(RGBAImage, ERawImageFormat::BGRA8, EGammaSpace::Linear);
-                const uint8* RGBA_P = (const uint8*)RGBAImage.RawData.GetData();
-                for (int32 i = 0; i < NumPixels; ++i) F[i] = RGBA_P[i * 4 + 2] / 255.f;
-            }
-
-            UVoxelGenerator::FNoiseLayerData NewLayer;
-            NewLayer.Data = MakeShared<TArray<float>>(MoveTemp(F));
-            NewLayer.Size = SX;
-            NewLayer.Frequency = LayerInfo.Frequency;
-            NewLayer.Amplitude = LayerInfo.Amplitude;
-            NewLayer.Offset = LayerInfo.Offset;
-            NewLayers2D->Add(NewLayer);
-        }
-    }
-
-    UVoxelGenerator::GlobalNoiseLayers = NewLayers2D;
-
-    TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> NewLayers3D = MakeShared<TArray<UVoxelGenerator::FNoiseLayer3DData>>();
-    NewLayers3D->Reserve(NoiseLayers3D.Num());
-
-    for (const FVoxelNoiseLayer3DInfo& LayerInfo : NoiseLayers3D)
-    {
-        if (!LayerInfo.Texture) continue;
-
-        FImage SourceImage;
-        if (LayerInfo.Texture->Source.GetMipImage(SourceImage, 0))
-        {
-            const int32 SX = SourceImage.SizeX;
-            const int32 SY = SourceImage.SizeY;
-            const int32 SZ = LayerInfo.Texture->Source.GetVolumeSizeZ();
-            if (SX != SY || SX != SZ || SX < 4) continue;
-
-            TArray<float> F;
-            F.SetNumUninitialized(SX * SY * SZ);
-            const int32 NumPixels = SX * SY * SZ;
-            const uint8* P = (const uint8*)SourceImage.RawData.GetData();
-
-            if (SourceImage.Format == ERawImageFormat::G8)
-            {
-                for (int32 i = 0; i < NumPixels; ++i) F[i] = P[i] / 255.f;
-            }
-            else if (SourceImage.Format == ERawImageFormat::BGRA8)
-            {
-                for (int32 i = 0; i < NumPixels; ++i) F[i] = P[i * 4 + 2] / 255.f;
-            }
-            else
-            {
-                FImage RGBAImage;
-                SourceImage.CopyTo(RGBAImage, ERawImageFormat::BGRA8, EGammaSpace::Linear);
-                const uint8* RGBA_P = (const uint8*)RGBAImage.RawData.GetData();
-                for (int32 i = 0; i < NumPixels; ++i) F[i] = RGBA_P[i * 4 + 2] / 255.f;
-            }
-
-            UVoxelGenerator::FNoiseLayer3DData NewLayer;
-            NewLayer.Data = MakeShared<TArray<float>>(MoveTemp(F));
-            NewLayer.Size = SX;
-            NewLayer.Frequency = LayerInfo.Frequency;
-            NewLayer.Amplitude = LayerInfo.Amplitude;
-            NewLayer.Offset = LayerInfo.Offset;
-            NewLayers3D->Add(NewLayer);
-        }
-    }
-
-    UVoxelGenerator::GlobalNoiseLayers3D = NewLayers3D;
-#endif
-}
-#else
 void UVoxelTerrainComponent::LoadNoiseTextureData()
 {
 #if VOXEL_USE_NOISE_TEXTURE
@@ -315,7 +176,7 @@ void UVoxelTerrainComponent::LoadNoiseTextureData()
         }
         else
         {
-            UE_LOG(LogTemp, Warning,
+            UE_LOG(LogVoxelTerrain, Warning,
                 TEXT("Noise texture %s has unsupported pixel format for CPU read in packaged build."),
                 *LayerInfo.Texture->GetName());
             continue;
@@ -327,7 +188,7 @@ void UVoxelTerrainComponent::LoadNoiseTextureData()
         const int64 ExpectedSize = (int64)NumPixels * BytesPerPixel;
         if (Mip.BulkData.GetBulkDataSize() != ExpectedSize)
         {
-            UE_LOG(LogTemp, Error,
+            UE_LOG(LogVoxelTerrain, Error,
                 TEXT("Noise texture %s BulkData size mismatch: expected %lld, got %lld"),
                 *LayerInfo.Texture->GetName(), ExpectedSize, Mip.BulkData.GetBulkDataSize());
             continue;
@@ -443,7 +304,7 @@ void UVoxelTerrainComponent::LoadNoiseTextureData()
         }
         else
         {
-            UE_LOG(LogTemp, Warning,
+            UE_LOG(LogVoxelTerrain, Warning,
                 TEXT("Noise volume texture %s has unsupported pixel format for CPU read in packaged build."),
                 *LayerInfo.Texture->GetName());
             continue;
@@ -455,7 +316,7 @@ void UVoxelTerrainComponent::LoadNoiseTextureData()
         const int64 ExpectedSize = (int64)NumPixels * BytesPerPixel;
         if (Mip.BulkData.GetBulkDataSize() != ExpectedSize)
         {
-            UE_LOG(LogTemp, Error,
+            UE_LOG(LogVoxelTerrain, Error,
                 TEXT("Noise volume texture %s BulkData size mismatch: expected %lld, got %lld"),
                 *LayerInfo.Texture->GetName(), ExpectedSize, Mip.BulkData.GetBulkDataSize());
             continue;
@@ -500,7 +361,6 @@ void UVoxelTerrainComponent::LoadNoiseTextureData()
     UVoxelGenerator::GlobalNoiseLayers3D = NewLayers3D;
 #endif
 }
-#endif
 
 
 
@@ -1369,51 +1229,6 @@ void UVoxelTerrainComponent::ClearAllCollisions()
 // ============================================================
 // 表面植被系统
 // ============================================================
-#if 0
-// 编辑器代码，打包会报错
-void UVoxelTerrainComponent::InitBiomeTexture()
-{
-    CachedBiomeData.Reset();
-
-    if (!BiomeTexture)
-    {
-        UE_LOG(LogTemp, Warning, TEXT("UVoxelTerrainComponent: BiomeTexture is null."));
-        return;
-    }
-
-    FImage Img;
-    if (BiomeTexture->Source.GetMipImage(Img, 0))
-    {
-        const int32 Size = BiomeTexture->GetSizeX();
-        CachedBiomeData.SetNumUninitialized(Size * Size);
-
-        const uint8* P = Img.RawData.GetData();
-
-        if (Img.Format == ERawImageFormat::G8)
-        {
-            for (int32 i = 0; i < CachedBiomeData.Num(); ++i)
-                CachedBiomeData[i] = P[i] / 255.f;
-        }
-        else if (Img.Format == ERawImageFormat::BGRA8)
-        {
-            // 取 R 通道（对齐 HLSL 的 .r）
-            for (int32 i = 0; i < CachedBiomeData.Num(); ++i)
-                CachedBiomeData[i] = P[i * 4 + 2] / 255.f;
-        }
-        else
-        {
-            UE_LOG(LogTemp, Error, TEXT("UVoxelTerrainComponent: Unsupported BiomeTexture format."));
-            return;
-        }
-
-        UE_LOG(LogTemp, Log, TEXT("UVoxelTerrainComponent: BiomeTexture initialized. Size = %d"), Size);
-    }
-    else
-    {
-        UE_LOG(LogTemp, Error, TEXT("UVoxelTerrainComponent: Failed to read BiomeTexture pixels."));
-    }
-}
-#else
 
 void UVoxelTerrainComponent::InitBiomeTexture()
 {
@@ -1422,7 +1237,7 @@ void UVoxelTerrainComponent::InitBiomeTexture()
     if (!BiomeTexture)
     {
         UE_LOG(
-            LogTemp,
+            LogVoxelTerrain,
             Warning,
             TEXT("UVoxelTerrainComponent: BiomeTexture is null.")
         );
@@ -1437,7 +1252,7 @@ void UVoxelTerrainComponent::InitBiomeTexture()
     if (!PlatformData || PlatformData->Mips.Num() == 0)
     {
         UE_LOG(
-            LogTemp,
+            LogVoxelTerrain,
             Error,
             TEXT("UVoxelTerrainComponent: BiomeTexture PlatformData is invalid.")
         );
@@ -1455,7 +1270,7 @@ void UVoxelTerrainComponent::InitBiomeTexture()
     if (SizeX < 1 || SizeX != SizeY)
     {
         UE_LOG(
-            LogTemp,
+            LogVoxelTerrain,
             Error,
             TEXT("UVoxelTerrainComponent: Invalid BiomeTexture Size: %d x %d"),
             SizeX,
@@ -1470,7 +1285,7 @@ void UVoxelTerrainComponent::InitBiomeTexture()
     if (NumPixels64 <= 0 || NumPixels64 > MAX_int32)
     {
         UE_LOG(
-            LogTemp,
+            LogVoxelTerrain,
             Error,
             TEXT("UVoxelTerrainComponent: Invalid BiomeTexture pixel count.")
         );
@@ -1513,7 +1328,7 @@ void UVoxelTerrainComponent::InitBiomeTexture()
     default:
     {
         UE_LOG(
-            LogTemp,
+            LogVoxelTerrain,
             Error,
             TEXT("UVoxelTerrainComponent: Unsupported BiomeTexture PixelFormat: %d"),
             (int32)PlatformData->PixelFormat
@@ -1533,7 +1348,7 @@ void UVoxelTerrainComponent::InitBiomeTexture()
     if (ActualSize < RequiredSize)
     {
         UE_LOG(
-            LogTemp,
+            LogVoxelTerrain,
             Error,
             TEXT("UVoxelTerrainComponent: BiomeTexture BulkData Size Invalid. Required: %lld, Actual: %lld"),
             RequiredSize,
@@ -1551,7 +1366,7 @@ void UVoxelTerrainComponent::InitBiomeTexture()
     if (!P)
     {
         UE_LOG(
-            LogTemp,
+            LogVoxelTerrain,
             Error,
             TEXT("UVoxelTerrainComponent: Failed to lock BiomeTexture BulkData.")
         );
@@ -1572,14 +1387,13 @@ void UVoxelTerrainComponent::InitBiomeTexture()
     Mip.BulkData.Unlock();
 
     UE_LOG(
-        LogTemp,
+        LogVoxelTerrain,
         Log,
         TEXT("UVoxelTerrainComponent: BiomeTexture initialized. Size = %d"),
         SizeX
     );
 }
 
-#endif
 
 
 void UVoxelTerrainComponent::DispatchVegetationTask(FChunkKey Key, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe> Mesh)

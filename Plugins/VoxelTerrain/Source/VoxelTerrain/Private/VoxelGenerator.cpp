@@ -3,7 +3,7 @@
 #include "VoxelGenerator.h"
 
 // ============================================================
-// 全局静态数据定义
+// Static member definitions: process-wide shared noise layer caches (see UVoxelGenerator)
 // ============================================================
 TSharedPtr<TArray<UVoxelGenerator::FNoiseLayerData>> UVoxelGenerator::GlobalNoiseLayers = nullptr;
 TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> UVoxelGenerator::GlobalNoiseLayers3D = nullptr;
@@ -80,7 +80,7 @@ namespace
 }
 
 // ============================================================
-// 基础原生噪声
+// Native (procedural) noise
 // ============================================================
 float UVoxelGenerator::Fbm(const FVector& P) const
 {
@@ -119,7 +119,7 @@ float UVoxelGenerator::Fbm2D(const FVector2D& P) const
 }
 
 // ============================================================
-// 多层贴图噪声叠加
+// Multi-layer texture noise
 // ============================================================
 float UVoxelGenerator::TexFbm2D(const FVector2D& WorldXY) const
 {
@@ -183,7 +183,7 @@ float UVoxelGenerator::SampleDensityWithSurface(const FVector& WorldPos, float S
     const float SurfaceDensity = SurfaceZ - WorldPos.Z;
     if (SurfaceDensity <= 0.f) return SurfaceDensity;
 
-    // ⭐ 洞穴 Mask：用廉价的原生 Perlin，省一次昂贵的 3D 贴图
+    // Cave mask: a cheap native Perlin lookup instead of an expensive 3D texture read
     const FVector MaskP = WorldPos * (Settings.NoiseFreq * 0.25f);
     const float MaskNoise = FMath::PerlinNoise3D(MaskP);
     const float MaskThreshold = Settings.CaveThreshold;
@@ -194,7 +194,7 @@ float UVoxelGenerator::SampleDensityWithSurface(const FVector& WorldPos, float S
 
     if (CaveWeight <= 0.f) return SurfaceDensity;
 
-    // ⭐ 洞穴形状：查两次 3D 贴图
+    // Cave shape: two 3D texture lookups
     const FVector CaveP = WorldPos * (Settings.NoiseFreq * 0.7f);
     const float A = TexFbm3D(CaveP);
     const float B = TexFbm3D(CaveP + FVector(317.0f, 173.0f, 97.0f));
@@ -215,7 +215,7 @@ float UVoxelGenerator::SampleDensityWithSurface(const FVector& WorldPos, float S
 }
 
 // ============================================================
-// 体素数据生成（⭐ 2D 噪声缓存优化版）
+// Voxel data generation (2D noise is cached per column)
 // ============================================================
 void UVoxelGenerator::GenerateChunk(
     int32 ChunkX, int32 ChunkY, int32 ChunkZ,
@@ -251,7 +251,7 @@ void UVoxelGenerator::GenerateChunk(
         {
             const float WY = StartY + iy * Step;
 
-            // ⭐ 核心优化：(X, Y) 的 2D 噪声只算一次（原版每 voxel 一次）
+            // Main optimisation: the (X, Y) 2D noise is evaluated once per column instead of once per voxel
             const float SurfaceNoise = TexFbm2D(FVector2D(WX, WY));
             const float SurfaceZ = Settings.BaseWorldZ + SurfaceNoise * Settings.HillHeight;
             OutChunk.SurfaceAt(ix, iy) = SurfaceZ - VoxelConfig::VoxelSize;

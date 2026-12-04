@@ -163,24 +163,24 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
 {
     Out.Reset();
 
-    // ⭐ 预分配（避免 TArray 10+ 次扩容）
+    // Preallocate for a typical surface chunk (avoids 10+ TArray reallocations)
     Out.Positions.Reserve(4096);
     Out.Normals.Reserve(4096);
     Out.UVs.Reserve(4096);
     //Out.SurfaceHeights.Reserve(4096);
     Out.Indices.Reserve(8192);
     Out.Colors.Reserve(4096);
-    const int32 ChunkN = VoxelConfig::ChunkSize;     // 32
-    const int32 EdgeN = VoxelConfig::ChunkStride;   // 33（EdgeCache 用）
-    const int32 PaddedN = VoxelConfig::PaddedStride;  // 35（VoxelsBase 用）
-    const int32 PaddedNN = PaddedN * PaddedN;          // 1225
+    const int32 ChunkN = VoxelConfig::ChunkSize;      // 64 cells per chunk edge
+    const int32 EdgeN = VoxelConfig::ChunkStride;     // 65: used by EdgeCache (cell corners)
+    const int32 PaddedN = VoxelConfig::PaddedStride;  // 67: used by VoxelsBase (chunk + halo)
+    const int32 PaddedNN = PaddedN * PaddedN;         // 4489
     //const int32 S = 1 << LOD;
     const float WorldStep = VoxelSize ;
 
     const float* SurfaceGridData = Chunk.SurfaceGrid.GetData();
 
-    // ⭐ EdgeCache 静态复用（thread_local，只 malloc 一次）
-    //    边起点坐标范围 0..ChunkN-1，所以用 EdgeN = 33 足够
+    // EdgeCache is reused per thread (allocated once). Edge start coordinates run 0..ChunkN-1,
+    // so EdgeN = ChunkStride is enough; 3 edges per cell corner.
     static thread_local TArray<int32> EdgeCache;
     const int32 Required = EdgeN * EdgeN * EdgeN * 3;
     if (EdgeCache.Num() < Required)
@@ -190,7 +190,7 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
     FMemory::Memset(EdgeCache.GetData(), 0xFF, Required * sizeof(int32));
     int32* EdgeCacheData = EdgeCache.GetData();
 
-    // ⭐ VoxelsBase 直指内存（偏移量用 PaddedNN / PaddedN）
+    // VoxelsBase points straight at the voxel array (offsets use PaddedNN / PaddedN)
     const FVoxel* VoxelsBase = Chunk.Voxels.GetData();
 
     for (int32 x = 0; x < ChunkN; ++x)

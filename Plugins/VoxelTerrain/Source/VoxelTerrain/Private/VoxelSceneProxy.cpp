@@ -5,10 +5,10 @@
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
 #include "SceneManagement.h"
-#include "SceneInterface.h"   // FSceneInterface 的完整定义
-#include "SceneView.h"        // FSceneView 的完整定义
+#include "SceneInterface.h"   // full definition of FSceneInterface
+#include "SceneView.h"        // full definition of FSceneView
 // ============================================================
-// 构造 / 析构
+// Construction / destruction
 // ============================================================
 FVoxelSceneProxy::FVoxelSceneProxy(const UVoxelTerrainComponent* InComponent,
     UMaterialInterface* InMaterial)
@@ -27,7 +27,7 @@ FVoxelSceneProxy::FVoxelSceneProxy(const UVoxelTerrainComponent* InComponent,
 
 FVoxelSceneProxy::~FVoxelSceneProxy()
 {
-    // 资源由 DestroyRenderThreadResources 释放
+    // Resources are released in DestroyRenderThreadResources
 }
 
 SIZE_T FVoxelSceneProxy::GetTypeHash() const
@@ -37,12 +37,12 @@ SIZE_T FVoxelSceneProxy::GetTypeHash() const
 }
 
 // ============================================================
-// RT 资源生命周期
+// Render-thread resource lifetime
 // ============================================================
 void FVoxelSceneProxy::CreateRenderThreadResources(FRHICommandListBase& RHICmdList)
 {
-    // 现在是 per-chunk 资源，这里不需要做任何事。
-    // 具体资源在 AddChunk_RenderThread 里创建。
+    // Nothing to do here any more: resources are per chunk.
+    // They are created in AddChunk_RenderThread.
 }
 
 void FVoxelSceneProxy::ReleaseChunkResources_RenderThread(FChunkRender& R)
@@ -66,7 +66,7 @@ void FVoxelSceneProxy::DestroyRenderThreadResources()
 }
 
 // ============================================================
-// 增量接口
+// Incremental interface
 // ============================================================
 void FVoxelSceneProxy::AddChunk_RenderThread(
     FRHICommandListBase& RHICmdList,
@@ -79,7 +79,7 @@ void FVoxelSceneProxy::AddChunk_RenderThread(
     const int32 NumIndices = Mesh->Indices.Num();
     //if (NumVerts == 0 || NumIndices == 0) return;
 
-    // 空 mesh 也要正确释放旧资源
+    // Even an empty mesh must release the previous resources
     if (NumVerts == 0 || NumIndices == 0)
     {
         if (auto* Existing = ChunkRenders.Find(Key))
@@ -92,7 +92,7 @@ void FVoxelSceneProxy::AddChunk_RenderThread(
     }
 
 
-    // 如果该 Key 已存在，先释放旧的
+    // Release the previous resources first when this key already exists
     if (auto* Existing = ChunkRenders.Find(Key))
     {
         if (Existing->IsValid())
@@ -100,7 +100,7 @@ void FVoxelSceneProxy::AddChunk_RenderThread(
         ChunkRenders.Remove(Key);
     }
 
-    // 创建新的 FChunkRender
+    // Build the new FChunkRender
     auto R = MakeShared<FChunkRender>(GetScene().GetFeatureLevel());
 
     R->PositionVB.Init(NumVerts);
@@ -140,20 +140,20 @@ void FVoxelSceneProxy::AddChunk_RenderThread(
             : FColor::White;
     }
 
-    // ⭐ 直接使用 Async 线程预算好的 world-space bounds
+    // Use the world-space bounds already computed on the worker thread
     R->Bounds = Mesh->Bounds.IsValid
         ? Mesh->Bounds
         : FBox(FVector(-HALF_WORLD_MAX), FVector(HALF_WORLD_MAX));
 
     R->IB.SetIndices(Mesh->Indices, EIndexBufferStride::Force32Bit);
 
-    // 上传到 GPU
+    // Upload to the GPU
     R->PositionVB.InitResource(RHICmdList);
     R->StaticVB.InitResource(RHICmdList);
     R->ColorVB.InitResource(RHICmdList);
     R->IB.InitResource(RHICmdList);
 
-    // 绑定到 Vertex Factory
+    // Bind the buffers to the vertex factory
     FLocalVertexFactory::FDataType Data;
     R->PositionVB.BindPositionVertexBuffer(&R->VertexFactory, Data);
     R->StaticVB.BindTangentVertexBuffer(&R->VertexFactory, Data);
@@ -180,7 +180,7 @@ void FVoxelSceneProxy::RemoveChunk_RenderThread(
 }
 
 // ============================================================
-// 渲染
+// Rendering
 // ============================================================
 void FVoxelSceneProxy::GetDynamicMeshElements(
     const TArray<const FSceneView*>& Views,
@@ -208,13 +208,13 @@ void FVoxelSceneProxy::GetDynamicMeshElements(
             const FConvexVolume* ShadowCull = View->GetDynamicMeshElementsShadowCullFrustum();
             if (ShadowCull)
             {
-                // 阴影链路：剔除体已经是光源视角下的正确范围
+                // Shadow path: the view bounds are already correct for the light's point of view
                 if (!ShadowCull->IntersectBox(R.Bounds.GetCenter(), R.Bounds.GetExtent()))
                     continue;
             }
             else
             {
-                // 主视图链路：你原来的相机视锥剔除
+                // Main view path: camera frustum culling
                 if (!View->ViewFrustum.IntersectBox(R.Bounds.GetCenter(), R.Bounds.GetExtent()))
                     continue;
             }

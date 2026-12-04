@@ -4,6 +4,9 @@
 
 #include "Modules/ModuleManager.h"
 
+/** Logging category used by the VoxelTerrain module. */
+DECLARE_LOG_CATEGORY_EXTERN(LogVoxelTerrain, Log, All);
+
 class FVoxelTerrainModule : public IModuleInterface
 {
 public:

@@ -6,11 +6,11 @@
 
 struct FVoxelChunkData
 {
-    TArray<FVoxel> Voxels;
-    TArray<float> SurfaceGrid;   // ⭐ N*N，每列(ix, iy)的地表Z
+    TArray<FVoxel> Voxels;       // PaddedStride^3 samples (67^3)
+    TArray<float> SurfaceGrid;   // PaddedStride^2 samples (67^2): surface Z of every (ix, iy) column
     FVoxelChunkData()
     {
-        const int32 N = VoxelConfig::PaddedStride;               // 35
+        const int32 N = VoxelConfig::PaddedStride;               // 67
         Voxels.SetNumUninitialized(N * N * N);
         FMemory::Memset(Voxels.GetData(), 0, Voxels.Num() * sizeof(FVoxel));
 
@@ -19,7 +19,11 @@ struct FVoxelChunkData
         
     }
 
-    // x,y,z 范围 [-1, ChunkSize+1]，即 -1..33
+    /**
+     * Index of a voxel given chunk-local coordinates.
+     * x, y, z are in [-1, ChunkSize + 1] (i.e. -1..65): the extra -1 / ChunkSize+1 layer is the
+     * halo that lets a chunk read its 26 neighbours' border voxels without touching them.
+     */
     FORCEINLINE int32 Index(int32 x, int32 y, int32 z) const
     {
         const int32 N = VoxelConfig::PaddedStride;
