@@ -16,3 +16,13 @@
 /Build/*
 /Plugins/VoxelTerrain/Config/*
 !/Plugins/VoxelTerrain/Config/FilterPlugin.ini
+
+# reference papers (large) and session exports
+/Lengyel-VoxelTerrain.pdf
+/The Transvoxel Algorithm for Voxel Terrain.htm
+/The Transvoxel Algorithm for Voxel Terrain_files/*
+/pi-session-*.html
+/session_text.txt
+
+# one-off build/run captures and patch scripts
+/Tools/_scratch/*
