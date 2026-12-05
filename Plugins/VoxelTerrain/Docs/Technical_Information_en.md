@@ -105,9 +105,13 @@ redirectors remain in `Content/`.
 
 ## Limitations stated in the listing (do not overclaim)
 
-* **No seamless LOD.** Only regular Transvoxel cells are meshed and the streaming only requests
-  LOD 0 chunks; the transition-cell tables are shipped but unused. Wording used everywhere:
-  "per-chunk LOD value, single-LOD streaming".
+* **LOD is stitched - the listing must not claim the opposite.** Streaming requests LOD `0 …
+  StreamingMaxLOD` (default 2), one aligned window per level, and `GenerateTransitionFace` runs for
+  every face of a coarse chunk that has a finer resident neighbour; `VoxelTerrain.SelfTest` measures
+  the seams edge by edge. Wording to use: "multi-LOD streaming with Transvoxel transition stitching",
+  "up to `StreamingMaxLOD` levels, default 2". Wording that is now **false** (it described an earlier
+  build): "only regular cells are meshed", "transition-cell tables shipped but unused", "streaming only
+  requests LOD 0", "no seamless LOD".
 * **Vegetation is experimental and disabled** in the shipped build (`DispatchVegetationTask` call is
   commented out).
 * **No static lightmaps** on the voxel terrain (dynamic/shadow-relevant proxy only).

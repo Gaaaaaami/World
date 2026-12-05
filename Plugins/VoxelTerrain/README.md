@@ -53,10 +53,13 @@ Every document below exists in two language versions: English (`<Name>_en.md`) a
 
 ## 3. Known limitations
 
-* **LOD:** each chunk carries a `LOD` value and voxel size is scaled by `2^LOD`, but only regular
-  (interior) Transvoxel cells are meshed. The transition-cell look-up tables are shipped, however no
-  transition stitching is implemented, so neighbours of **different** LOD can produce cracks.
-  The built-in streaming only requests LOD 0 chunks.
+* **LOD:** each chunk carries a `LOD` value and voxel size is scaled by `2^LOD`. Streaming requests
+  LOD `0 … StreamingMaxLOD` (default 2) and transition stitching **is** implemented: a chunk with
+  `LOD > 0` generates transition faces on every side where a finer chunk is resident, so seams
+  between LODs are watertight (`VoxelTerrain.SelfTest` measures that edge by edge). What is worth
+  knowing is the measurement caveat, not missing stitching: `SelfTest` says
+  `RESULT BROKEN (STREAMING NOT SETTLED)` when it runs before the LOD windows are filled, because
+  the open edges are then holes in the resident set.
 * **Vegetation:** the biome-texture scatter is implemented and thread-safe, but it is **not yet wired
   into the chunk pipeline** (`DispatchVegetationTask()` is not called), so no plants are spawned.
 * **Supported platform:** the plugin is built and shipped for Win64. The source contains no

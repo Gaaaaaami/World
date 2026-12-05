@@ -82,6 +82,28 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `virtual void BeginPlay() override` | 游戏 | 创建生成器、加载噪声/生态贴图、预热两个池（碰撞 256、HISM 256）、安装两个 ticker。 |
 | `virtual void EndPlay(const EEndPlayReason::Type) override` | 游戏 | 对两个句柄执行 `FTSTicker::GetCoreTicker().RemoveTicker(...)`，并 `ClearAllCollisions()`。 |
 
+### 调试与测量入口
+
+这一整块不改变任何玩法行为：它是 `Configuration_Reference_ch.md` §8 里那些控制台命令调的东西，也是
+`Architecture_and_Performance_ch.md` §2 / §4 / §5 里那些实测数字可复现（而不是拍脑袋）的原因。
+
+| 签名 | 线程 | 说明 |
+|---|---|---|
+| `int32 SelfTestWatertight() const` | 游戏 | `UFUNCTION(BlueprintCallable, Category = "Voxel\|Debug")`。对全部常驻区块网格做流形 / 水密检查 —— 与 `Tools/tv_lod3.py` 离线跑的是同一个测试，返回问题边数（0 = 水密）。控制台：`VoxelTerrain.SelfTest`。 |
+| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 同一检查，只限 `LOD <= MaxLODToCheck` 的区块。边键是 32 位、区域相对的，表按 `EstimatedEdges` 估算预留；装不下时输出一个明确结论而不是死在分配里。当未稳定数量能解释时，`BROKEN` 会被标成 `(STREAMING NOT SETTLED)`。 |
+| `int64 CountUnsettledChunks(int32 MaxLODToCheck, int64 OutMissing[VoxelLOD::MaxLOD + 1] = nullptr, int64 OutPendingUnload[VoxelLOD::MaxLOD + 1] = nullptr) const` | 游戏 | 以区块数衡量常驻集离“已稳定”还差多少：`Missing` 窗口格（未常驻、未请求、未被更细窗口覆盖）与 `PendingUnload` 常驻（在自己窗口之外再加卸载规则允许的那 1 格 slack，或已被更细窗口覆盖）。两者都按 `UnloadDelay` 保留若干秒。 |
+| `int32 RunVolumeOverlapCheck() const` | 游戏 | 结构性重叠检查：常驻区块与更细的常驻区块共享体积。健康结论是 `none`；违规项会带出它的 LOD、是否在自己的窗口内、以及是否只靠卸载 slack 活着。 |
+| `void RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 着色质量测量：存储的顶点法线 vs 真正使用它的几何的面积加权法线（绕序为 `Cross(P2 - P0, P1 - P0)`，即指向实体**外侧**的那个顺序）、逐边的二面角与法线跳变对比、格点对齐法线计数，另加 `slope census`（存储法线的 `Z<=0.5 / Z<=0.25 / Z<=0`）与一行 `NormalCheck memory`。slope census 只是测量植被过滤器*将来*会剔除多少，植被管线仍未接线。 |
+| `int32 RebuildResidentChunks()` | 游戏 | 丢弃并重请求全部常驻区块网格 —— 用于那些只影响“之后才网格化”的区块的改动（`VoxelTerrain.NormalSource` 就是唯一一个）。 |
+| `void ScheduleSelfTest(float DelaySeconds, int32 Runs, int32 MaxLodToCheck, int32 DetailReports = 0)` | 游戏 | `UFUNCTION(BlueprintCallable)`。让自检延迟到 `StreamTick` 里跑，从而落在一个真正已流送好的世界上。`bAutoSelfTest` / `AutoSelfTestDelay` / `AutoSelfTestRuns` 是属性驱动的等价物。 |
+| `void QueueNormalCheckAfterSelfTest(int32 MaxLodToCheck, int32 DetailReports)` | 游戏 | 排队一次着色质量测量，在最后一次排定的自检之后跑。 |
+| `void QueueDumpAfterSelfTest(const FDumpRequest& Request)` | 游戏 | 排队一次单元 / patch dump，与排定的自检一起跑，即对着自检刚判定过的同一常驻集。 |
+| `void AddPendingViewMove(double DueTime, const FVector& Offset)` | 游戏 | 为 `StreamTick` 排一个在 `DueTime` 执行的视角目标移动（即流送锚点跟随的那个 pawn / 观察者）。所有值得关注的流送判定都发生在锚点跨过区块边界的那一刻，而从命令行启动的运行没法移动相机 —— 这就是行走情形能被测出来的方式。控制台：`VoxelTerrain.AutoMoveView`。 |
+| `void RunBenchEdit(float RadiusWorldUnits, int32 Iterations)` | 游戏 | 在视角目标旁边刻挖并回填一个球形笔刷，并报告时间去了哪里 —— 数据从 `FTransvoxelMesher::GetPartialTimings()` 读回。 |
+| `void ScheduleBenchEdit(double DueTime, float RadiusWorldUnits, int32 Iterations)` | 游戏 | 把 `RunBenchEdit` 推迟到 `DueTime`，以便测量跑在一个已经流送好的世界上，而不是跑在还没有任何区块常驻的启动阶段。 |
+| `void DumpTransitionPatch(const FChunkKey& Key, int32 Face, int32 Cu0, int32 Cu1, int32 Cv0, int32 Cv1) const` | 游戏 | 打印某个区块面的 transition 层对它 64×64 个 transition 单元里一段窗口所看到的东西：9 个全分辨率平面权重、9 位 case、表类别、表的边列表，以及每个 crossing 插值出的世界坐标。`RunWatertightCheck` 报出的一条裂缝可以用这份输出在 `Tools/tv_lod3.py` 里复现。 |
+| `void DumpChunkCells(const FChunkKey& Key, int32 X0, int32 X1, int32 Y0, int32 Y1, int32 Z0, int32 Z1) const` | 游戏 | 同样针对某区块 regular 单元的一段窗口。 |
+
 ### 公有数据成员（仅游戏线程）
 
 | 成员 | 类型 | 说明 |
@@ -93,6 +115,9 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `RequestedChunks` | `TSet<FChunkKey>` | 防止重复的异步请求。 |
 | `LocalBounds` | `FBox` | 所有常驻区块包围盒的并集。 |
 | `TickHandle`、`CollisionTickHandle` | `FTSTicker::FDelegateHandle` | 0.16 秒流送 / 0.33 秒碰撞两个 ticker。 |
+| `CachedWindows` | `TArray<VoxelLOD::FLODWindow>` | 流送上一轮构建的窗口；诊断用的就是同一批窗口。 |
+| `ChunkTransitionMasks` | `TMap<FChunkKey, uint8>` | 每个常驻区块当初网格化用的 transition mask；mask 变化会强制重建。 |
+| `PendingViewMoves` | `TArray<FPendingViewMove>` | `VoxelTerrain.AutoMoveView` 排入的移动，`DueTime` 到期后由 `StreamTick` 执行。 |
 
 ### 仅编辑器 / 仅打包 的行为差异
 
@@ -184,7 +209,7 @@ public:
 struct FVoxelMeshData
 {
     TArray<FVector3f> Positions;   // already in world space
-    TArray<FVector3f> Normals;
+    TArray<FVector3f> Normals;   // 来源可选：VoxelTerrain.NormalSource（见 FTransvoxelMesher）
     TArray<FVector2f> UVs;         // planar UV, world XY / 400
     TArray<FColor>    Colors;      // vertex colours written by the mesher (biome / depth blend)
     TArray<uint32>    Indices;     // triangles, 3 indices each
@@ -241,22 +266,65 @@ using FVoxelModificationMap = TMap<FIntVector, FVoxelWeight>;  // chunk-local co
 class VOXELTERRAIN_API FTransvoxelMesher
 {
 public:
-    // Full chunk (sweep over every regular cell of the padded grid) - used by streaming
+    // Normal source used by every following meshing call; the value is the console variable
+    // VoxelTerrain.NormalSource (0 face / 1 flat face / 2 density gradient).
+    static EVoxelNormalSource GetNormalSource();
+    static void SetNormalSource(EVoxelNormalSource InSource);
+
+    // Full chunk (sweep over every regular cell of the padded grid) - used by streaming.
+    // TransitionMask: one bit per face that has a finer resident neighbour; FineFaces: the
+    // high-resolution samples of those faces (nullptr at LOD0).
     static void GenerateRegular(const FVoxelChunkData& Chunk, float VoxelSize, int32 LOD,
+                               uint8 TransitionMask, const VoxelLOD::FTransitionFaceData* FineFaces,
                                const FVector3f& ChunkWorldOrigin, FVoxelMeshData& Out);
 
+    // Transition slab covering face Face of a LOD > 0 chunk (Transvoxel 4.2 - 4.5). Appends to the
+    // vertex pool GenerateRegular already filled, so the slab shares the chunk's vertices.
+    static void GenerateTransitionFace(const FVoxelChunkData& Chunk,
+                                      const VoxelLOD::FTransitionFaceData& FineFaces, int32 Face,
+                                      uint8 TransitionMask, float VoxelSize, int32 LOD,
+                                      const FVector3f& ChunkWorldOrigin, FVoxelMeshData& Out);
+
     // Only the cells inside [CellMin, CellMax] (chunk-local cell coordinates) - used after an edit.
-    // Rebuilds InOut in place, so untouched triangles of the chunk are regenerated from the same
-    // voxel cache rather than being merged from a partial buffer.
+    // Triangles outside the range are kept and the indices are remapped onto the kept vertices.
     static void GenerateRegularPartial(const FVoxelChunkData& Chunk, float VoxelSize,
                                       const FVector3f& ChunkWorldOrigin,
                                       const FIntVector& CellMin, const FIntVector& CellMax,
                                       FVoxelMeshData& InOut);
+
+    // Normal passes over a range: FirstIndex / FirstVertex let a caller cover the whole mesh, only
+    // an appended transition slab, or only the triangles a partial rebuild appended.
+    static void ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex);
+    static void ApplyFlatFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex);
+
+    // Cost counters for the editing path, summed over every GenerateRegularPartial call since the
+    // last reset. Edits run on the game thread, so these are plain fields, not atomics.
+    struct FPartialTimings
+    {
+        int32   Calls = 0;
+        double  SweepMs = 0.0;      // filter kept triangles + re-mesh of the edited cell box
+        double  ShadingMs = 0.0;    // the ApplyFaceNormals / ApplyFlatFaceNormals pass
+        int64   CellsSwept = 0;
+        int64   KeptTris = 0;
+        int64   NewTris = 0;
+        int64   Verts = 0;
+    };
+
+    static FPartialTimings GetPartialTimings();
+    static void ResetPartialTimings();
 };
 ```
 
-两者都只使用 Transvoxel 的 **regular** 单元表。**不会**网格化 transition 单元（见
-`Troubleshooting_and_Limitations_ch.md`），因此只有相同 LOD 的相邻区块保证无缝衔接。
+`GenerateRegular` / `GenerateRegularPartial` 使用 Transvoxel 的 regular 单元表，而
+`GenerateTransitionFace` 对有细常驻邻居的 `LOD > 0` 区块使用 transition 单元表 —— 这正是多 LOD 区块边界能
+无缝衔接的原因（见 `Troubleshooting_and_Limitations_ch.md` §2.1 与 `VoxelTerrain.SelfTest`）。
+
+`GetPartialTimings()` 是把编辑代价归因而不是猜测的办法。真正要紧的拆分是 `SweepMs` 对 `ShadingMs`：
+扫描正比于被编辑的单元盒，而着色那一趟正比于整个区块网格 —— 因为局部重建已经删掉了三角形，它留下的
+顶点所携带的法线因此是陈旧的。一个会重算区块里每一个顶点的法线源，会让一次编辑贵得像把那个区块整个
+重新网格化：出厂半径下实测，16 次 300 cm 笔刷编辑在 `NormalSource 0` 上是 62.2 ms（其中 4.2 ms 在着色），
+在 `NormalSource 1` 上是 185.4 ms（着色只 3.3 ms，但要复制的顶点是三倍）。完整表格，以及为什么 `1` 着色更
+便宜而每次编辑仍贵三倍：`Architecture_and_Performance_ch.md` §5。`VoxelTerrain.BenchEdit` 读的就是这些计数器。
 
 ---
 

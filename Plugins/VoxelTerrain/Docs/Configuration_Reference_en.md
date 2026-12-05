@@ -210,3 +210,64 @@ All three are `EditAnywhere` **and** `BlueprintReadWrite`, in the **Voxel Intera
 | Fly-through / large scale | 14 / 4 | (2,2,2) | 6000 | 0.00012 | 0.30 |
 | Cave-focused | 8 / 3 | (1,1,1) | 1200 | 0.00035 | 0.05 |
 | No caves (pure heightmap) | 8 / 2 | (1,1,1) | 2000 | 0.00035 | 1.0 |
+
+---
+
+## 8. Console variables and console commands
+
+Nothing here changes world data or needs to be set in a shipped game; they exist so shading, LOD
+stitching and streaming can be measured and A/B-compared while developing. Names are exact as of the
+shipped UE 5.8 build (`Source/VoxelTerrain/Private/VoxelTerrainComponent.cpp`,
+`TransvoxelMesher.cpp`).
+
+| Name | Kind | What it does |
+|---|---|---|
+| `VoxelTerrain.NormalSource` | console variable, `int32`, default `0` | Which normals a **newly meshed** chunk stores: `0` = area-weighted face normals, `1` = one normal per triangle (the vertices are split, faceted shading, about three times the vertices), `2` = the old density-gradient normals, kept only for A/B comparison. Set it in the console (`VoxelTerrain.NormalSource 2`) or on the command line (`-VoxelTerrain.NormalSource=2`). Chunk meshes that are already resident keep the normals they were built with — run `VoxelTerrain.RebuildChunks` after changing it. |
+| `VoxelTerrain.RebuildChunks` | console command | Drops and re-requests every resident chunk mesh of every `UVoxelTerrainComponent` in the world, so a `NormalSource` change (or any mesher change) is visible without restarting. Streaming refills the meshes over the next few ticks. |
+| `VoxelTerrain.StreamRadius <xyChunks> [zChunks] [shell] [maxLod]` | console command | Changes `LOD0RadiusChunksXY` / `LOD0RadiusChunksZ` / `LODShellChunks` on every `UVoxelTerrainComponent` at runtime; when the fourth argument is given it also sets `StreamingMaxLOD`. Handy for measuring the streaming cost and for testing odd radii, which are the case the LOD window alignment exists to handle. Streaming all the way to `VoxelLOD::MaxLOD` (`maxLod 3`) is not supported — see Troubleshooting §2.1. |
+| `VoxelTerrain.SelfTest [maxLod]` | console command | Manifold / watertight check of the resident meshes: shared edges carry the same number of triangles, chunk borders agree on vertex positions to `SelfTestQuantumPerVoxel`, winding is consistent. Each `SelfTest LOD…` line also reports `unfilled window cells` (demanded chunks that are neither resident, requested, nor covered by a finer window) and `pending-unload resident`; when either is non-zero the verdict reads `RESULT BROKEN (STREAMING NOT SETTLED)`, because the open edges are holes in the resident set rather than a mesh defect. A following `SelfTest LOD…: resident index range …, resident outside its window=N` line separates the other streaming residue from a seam fault: it prints the index box the resident chunks of that LOD actually occupy, compared with the window that LOD was asked to fill, and counts the chunks sitting outside it (see Troubleshooting §2.1 for what a non-zero count means). |
+| `VoxelTerrain.BenchEdit [radiusCm] [iterations] [delaySec]` | console command | Carves and fills a sphere brush next to the view target and reports what one edit costs: partial re-mesh calls, cells swept, triangles kept, triangles appended, vertices, and the time split between the filter plus re-mesh sweep and re-deriving the normals. `delaySec` schedules the measurement that many seconds later, so it can be taken on a world that has streamed in instead of at startup, when nothing is resident. See Architecture §5 for the measured numbers. |
+| `VoxelTerrain.NormalCheck [maxLod] [detail]` | console command | Shading quality: mean angle between a stored vertex normal and the area-weighted average of the triangles that use it, the share of coplanar edge pairs whose normals differ by ≥ 15°, and how many vertices equal their own face average — that last count is what proves the geometry pass actually ran. It also prints a `slope census` (`rejected Z<=0.5 / Z<=0.25 / Z<=0` of the stored normals), which is the population the vegetation filter of §5 would reject — measured on the input today, not applied: the vegetation pipeline is still not wired (Troubleshooting §2.2) — and a `NormalCheck memory` line (`resident meshes`, `verts`, used physical, peak virtual, available virtual) so a parameter change is visible as memory instead of only as a later allocation failure. |
+| `VoxelTerrain.AutoSelfTest <delaySec> [runs] [maxLod] [detail] [quantum]`, `VoxelTerrain.AutoNormalCheck [maxLod] [detail]` | console command | The same two checks, scheduled so a command line (`-ExecCmds=…`) can drive them after the world has finished streaming. The settled regression pair used for every streaming change in this build is `VoxelTerrain.AutoSelfTest 95 2 2 10 64` followed by `VoxelTerrain.AutoNormalCheck 2 8`. |
+| `VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delaySec] [repeat] [stepSec]` | console command | Queues moves of the view target that `StreamTick` applies with `AddActorWorldOffset`, so a run started from a command line actually travels across chunk boundaries. Every streaming decision that was hard to reproduce happens mid-travel — which coarse chunk is still needed, which finer chunk replaces it, when the unload slack stops mattering — and a command-line run has no other way to move a camera. |
+| `VoxelTerrain.OverlapCheck`, `VoxelTerrain.DumpPatch`, `VoxelTerrain.DumpCells` (and their `Auto*` variants) | console command | LOD overlap report and per-cell / per-face transition dumps, used when a watertight failure has to be traced back to the mesher input. |
+
+---
+
+## 9. How a chunk mesh is measured
+
+`VoxelTerrain.NormalCheck [maxLod] [detail]` walks the resident meshes and compares the stored
+`FVoxelMeshData::Normals` with the mesh's own triangles. For every vertex it accumulates the plane
+normal of each triangle that uses it (`Cross(P2 - P0, P1 - P0)`, left unnormalised so the weight is
+twice the triangle area) and measures the angle between that sum and the stored normal, bucketed into
+`<5 / 5-15 / 15-30 / >=30 deg`. The winding matters: the opposite order points *into* the solid,
+because the density is negative inside, and an early build of the check reported ~140 degrees for that
+reason alone.
+
+A second pass looks at edges shared by two triangles whose planes agree to within 2 degrees (coplanar)
+and buckets the angle between the two *endpoint normals* of such an edge. It also counts normals that
+are exactly `(±1,0,0)`, `(0,±1,0)` or `(0,0,±1)`, which is the fingerprint of a normal taken from a
+voxel lattice instead of from geometry.
+
+The summary separates two different complaints, because they have different fixes:
+
+* `normal-vs-geometry mean`, `geometry-exact normals` and `chunks with no exact normal` answer “did the
+  geometry normal pass run at all?”
+* `flat edges … >=15` answers “does the surface have steps?”. A few percent of those are the voxel
+  staircase itself and stay in any build.
+
+A healthy default build (`VoxelTerrain.NormalSource 0`, `LOD0RadiusChunksXY=8`, `LOD0RadiusChunksZ=2`, `LODShellChunks=2`, `StreamingMaxLOD=2`, settled) looks like this — the numbers below are the shipped regression run, taken by `-ExecCmds="VoxelTerrain.AutoSelfTest 95 2 2 10 64, VoxelTerrain.AutoNormalCheck 2 8"`:
+
+```text
+SelfTest  LOD0: resident chunks=646 tris=6137162 requested=0 unfilled window cells=0 pending-unload resident=0
+SelfTest  LOD0: resident index range [-8..11)x[-8..11)x[-4..3), resident outside its window=0
+SelfTest watertight (LOD<=2, vertex tolerance 1/64 voxel): internal edges=22199875 skipped boundary edges=24022
+SelfTest watertight: RESULT WATERTIGHT
+Volume overlap: none (resident chunks=5324) -> RESULT CLEAN
+NormalCheck LOD0: chunks=646 verts=3159748 tris=6137162 | normal-vs-geometry mean=0.00 deg  <5=3159748  5-15=0  15-30=0  >=30=0
+NormalCheck LOD0: geometry-exact normals=3159489  untouched up-vector normals=952  chunks fully exact=550  chunks with no exact normal=0  (normal source = 0: 0 face, 1 flat face, 2 density gradient)
+NormalCheck LOD0: flat edges=7535819 (step <5=6252398  5-15=1226497  >=15=56924) mean step=3.12 deg  real creases=1579465  lattice-aligned normals=2174
+NormalCheck LOD0: slope census of stored normals: rejected Z<=0.5=867600 (27.46%)  Z<=0.25=691429  Z<=0=538438
+NormalCheck summary: stored normals vs geometry mean=0.000 deg, 99.98 % of vertices equal their own face average, 0 chunks never touched; surface steps (coplanar faces, >=15 deg normal step)=625075 / 15562340 (4.02 %); lattice-aligned normals=20102 -> RESULT NORMALS ARE GEOMETRY-TRUE
+NormalCheck memory: resident meshes=5324  verts=7651024  used 7.00 GiB physical, peak 11.52 GiB virtual, available 2.91 GiB virtual
+```

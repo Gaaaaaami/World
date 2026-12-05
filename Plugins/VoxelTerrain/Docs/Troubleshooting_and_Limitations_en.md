@@ -33,10 +33,17 @@ This file states exactly what the shipped build **does** and **does not** do —
 
 ### "Terrain appears slowly / holes remain after teleporting"
 
-The request budget per streaming tick is fixed (8, 16 or 24 depending on the pawn's speed). After a
-long teleport the closest chunks fill in first. Keep `LOD0RadiusChunksXY/Z` only
-as large as you need, and use `UnloadDelay` (2…5 s) to stop load/unload thrash when a player hovers
-near a chunk boundary.
+The request budget per streaming tick is fixed (12, 24 or 40 depending on the pawn's speed), and a finer
+chunk whose coarser parent is already resident is requested ahead of nearer ones, because it is what lets
+that parent be released. After a long teleport the closest chunks fill in first. Keep
+`LOD0RadiusChunksXY/Z` only as large as you need - the LOD0 window is snapped outward to a multiple of
+`2^StreamingMaxLOD`, so a small radius pays for that rounding too - and use `UnloadDelay` (2…5 s) to stop
+load/unload thrash when a player hovers near a chunk boundary. `StreamDiag` shows how far from filled the
+windows are, and `SelfTest` says `STREAMING NOT SETTLED` when they are not. Measured while travelling
+at 8 m/s (`VoxelTerrain.AutoMoveView 2400 1200 0 20 32 3`), a 3 200-cell LOD0 window stayed 264 cells
+short and every check carried `RESULT BROKEN (STREAMING NOT SETTLED)` with `overlaps=0`; the same world
+once the view stopped reported `Volume overlap: none → RESULT CLEAN` and `RESULT WATERTIGHT` at LOD0,
+LOD≤1 and LOD≤2.
 
 ### "I fall through the terrain I just dug / there is no collision at all"
 
@@ -89,20 +96,105 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
 
 ---
 
+### "The terrain has light/dark stripes on smooth slopes"
+
+* `VoxelTerrain.NormalSource` must be `0` (area-weighted face normals, the default). `2` selects the
+  old density-gradient normals, which are quantised to voxel lattice values and shade a smooth slope
+  in bands on purpose of this comparison.
+* Changing it only affects chunk meshes built **after** the change. Run `VoxelTerrain.RebuildChunks`
+  to drop and re-mesh everything that is already resident.
+* Measure instead of guessing: `VoxelTerrain.NormalCheck 2` prints the mean angle between a stored
+  vertex normal and the triangles that use it, how many vertices equal their own face average (that is
+  the proof the geometry pass ran), and the share of coplanar edge pairs whose endpoint normals differ
+  by ≥ 15°. A correct build reads `mean=0.00 deg` and `RESULT NORMALS ARE GEOMETRY-TRUE`.
+* A few percent of those coplanar edge pairs stay in any build: at voxel scale the surface is a
+  staircase and neighbouring vertices genuinely have different triangle fans. If the terrain must look
+  perfectly smooth, that residual is a reason to use a coarser mesh or a smoothing material, not a
+  reason to change the normal source.
+
+---
+
 ## 2. Known limitations (accurate as of the shipped UE 5.8 build)
 
-### 2.1 LOD — per-chunk LOD data structures exist, no seamless stitching
+### 2.1 LOD — streaming and transition stitching are implemented
 
-* `FChunkKey` carries `LOD`, `UVoxelGenerator::GenerateChunk` scales the sampling stride by `2^LOD`
-  and the chunk world offset by `2^LOD` — but `FTransvoxelMesher::GenerateRegular` meshes cells at
-  `VoxelConfig::VoxelSize` regardless of `LOD`, and `StreamTick` only ever requests `LOD = 0`.
-* Only **regular** Transvoxel cells are generated. The transition-cell tables
-  (`transitionCellClass`, `transitionCellData`, `transitionCornerData`, `transitionVertexData`) ship
-  in the package (they are part of the MIT data set and are validated by a `static_assert` in
-  `VoxelTerrain.cpp`), but no meshing code calls them.
-* **Therefore:** there is no "seamless LOD" / "crack-free LOD transition" behaviour in this build.
-  Multi-LOD terrain is not available; the only supported configuration is neighbouring chunks at the
-  same LOD.
+* `FChunkKey` carries `LOD`. `UVoxelGenerator::GenerateChunk` scales the sampling stride and the chunk
+  world offset by `2^LOD`, while a chunk stays `VoxelConfig::ChunkSize` (64) coarse cells wide — an
+  LOD2 chunk covers 4× the volume per axis of an LOD0 chunk.
+* `StreamTick` requests LOD `0 … StreamingMaxLOD` (default 2), one window per LOD. Each window is grown
+  to a multiple of `2^(StreamingMaxLOD - LOD)` by `VoxelLOD::AlignWindowForCoverage`, and a chunk
+  already fully covered by a finer window is skipped (`covered-by-finer` in the `StreamDiag` lines).
+* Transition cells **are** generated: `FTransvoxelMesher::GenerateTransitionFace` runs for every face
+  of an `LOD > 0` chunk that has a finer resident neighbour (`TransitionMaskFor`), and the boundary
+  cells of that chunk take their corner weights from the fine chunk (`FineFaces`). A coarse chunk is
+  not meshed at all until the fine neighbours that set its mask are resident (`BuildChunkMeshJob`
+  returns false and the request is retried on the next tick).
+* `VoxelTerrain.SelfTest [maxLod]` checks the result edge by edge (a shared edge carries the same
+  number of triangles, chunk borders agree on vertex positions within `SelfTestQuantumPerVoxel`,
+  winding is consistent). A settled shipped-build measurement with 646 / 347 / 529 non-empty chunks
+  resident at LOD0 / LOD1 / LOD2 reported 22 199 875 internal edges and `RESULT WATERTIGHT` at LOD≤2,
+  with `Volume overlap: none → RESULT CLEAN`.
+* The seam bug that used to make this unreliable is fixed. Windows were snapped only to 2 in their own
+  units, so an odd bound cut an LOD1 / LOD2 chunk in half: a half-covered coarse chunk is not
+  "covered", so it stayed resident and meshed the same surface its finer children meshed. A run in that
+  state (5 379 resident chunks) reported `fully redundant=169, partially overlapped=201`, 370 coarse
+  chunks duplicated by finer ones, and `cracks=22 911  overlaps=41 664 → RESULT BROKEN` at LOD≤2 - while
+  `NormalCheck` still reported the normals as correct, because the normals were never the problem. With
+  aligned windows the same world reports no overlaps and no cracks, both at the shipped radii (8 / 2) and
+  with an odd test radius (5 / 1).
+* What is still a measurement trap: a check taken while the windows are still filling reports cracks
+  that are holes in the resident set. `SelfTest` now separates the two - each `SelfTest LOD…` line
+  carries `unfilled window cells`, and a BROKEN verdict becomes `RESULT BROKEN (STREAMING NOT SETTLED)`
+  when demanded chunks are neither resident, requested nor covered by a finer window. Forcing a check
+  every ~6 s while the LOD0 window was only 2 232 / 3 200 filled produced cracks up to 10 132 with
+  `overlaps=0` under that label; the same world once settled reported 0.
+* Cost of the alignment: the finest window grows by at most `2^StreamingMaxLOD - 1` chunks per axis; in a
+  shipped run the LOD0 window went from 1 944 to 3 200 cells, so plan for roughly half again as many
+  LOD0 chunks. `VoxelTerrain.StreamRadius <xy> [z] [shell]` changes the radii at runtime, which is how
+  the odd-parity cases were verified.
+* A chunk kept only by the one chunk of unload slack used to be kept forever, and that was the source of
+  both moving-camera failures. After the view moved, a row of LOD0 chunks left in the slack kept meshing
+  ground its resident LOD1 parent already covered (`fully redundant=0, partially overlapped=68`), and at
+  the outermost streamed LOD a slack ring with no coarser parent to hand the volume over survived every
+  tick, which pushed the outer skin of the resident set outside every window and turned the open faces at
+  the edge of the streamed region into `cracks=1 311`. Both are gone: slack may not outlive a resident
+  parent (at LOD0 too), and slack-only residency now expires with `UnloadDelay`. The same run after the
+  fix, with `VoxelTerrain.AutoMoveView 2400 1200 0 12 22 3` and the checks taken 20 s after the last move:
+  `resident outside its window=0` at all three LODs, `unfilled window cells=0`, `pending-unload resident=0`,
+  no overlaps, all three levels `RESULT WATERTIGHT`.
+* `VoxelTerrain.NormalSource 1` (flat face normals) is measured, not guessed, and it is not the shipping
+  default (`0`). The geometry is identical — same triangle counts, same `RESULT WATERTIGHT`, same internal
+  edge counts — but every triangle gets its own three vertices. On a 146-chunk LOD0 set the same
+  1 440 332 triangles went from 741 184 vertices to 4 320 996 (3.00 vertices per triangle against 0.51),
+  and the process went from 2.76 to 3.15 GiB physical / 3.97 to 4.54 GiB peak virtual. At the shipped radii
+  the mode-1 world reached 9.66 GiB physical and 15.74 GiB peak virtual on a 16 GiB machine and died on a
+  49 KiB allocation, `页面文件太小` / the page file being too small. Editing gets 3× slower for the same
+  reason (§5: 11.6 ms per edit against 3.9 ms), because the sweep has to copy three times the vertex data
+  it is keeping. `NormalCheck` also stops being informative there: its coplanar-edge statistics collapse
+  to `0 / 0` because no vertex is shared by two faces any more.
+* The watertight check's own edge map is the memory-heavy part of a check, and it is now bounded and
+  self-reporting. Edge keys are 32-bit positions relative to the region origin instead of 64-bit absolute
+  ones (`Quantize` / `UnQuantize` around `Region.Min`), the quantum is narrowed when a region span would
+  not fit a 32-bit key (the check logs the effective tolerance it had to fall back to), and the reserve is
+  sized from the triangle count (`internal edges ≈ 1.5 × triangles`) clamped by half the commit memory
+  available, with a `SelfTest watertight: edge table needs an estimated … GiB, only … GiB of commit
+  available` warning when it does not fit. On a 16 GiB machine with the page file as shipped, the mode-1
+  failure above now reads as that warning plus a 351 MiB allocation failure instead of an unexplained one;
+  the LOD≤2 check of the shipped settled run (22 199 875 internal edges) fits and passes.
+* Streaming all four LOD levels (`VoxelLOD::MaxLOD` is 3, `StreamingMaxLOD = 3`, e.g.
+  `VoxelTerrain.StreamRadius 4 2 2 3`) is **not supported by the current window and transition rules**.
+  The windows stay concentric only down to `StreamingMaxLOD = 2`; with four levels the LOD0 window grows to
+  twice the shell and shifts down by four chunks in Z (`[-8..8)x[-8..8)x[-8..0)` for `zChunks=2` instead of
+  `[-4..4)`), so some LOD0 chunks end up neighbouring chunks two LOD levels coarser, which a Transvoxel
+  transition slab cannot express. Measured at radius 4 / 2, where streaming settled completely
+  (`requested=0`, `unfilled window cells=0`, `resident outside its window=0`, `Volume overlap: none`) and
+  LOD0 and LOD≤1 were still `RESULT WATERTIGHT`, LOD≤2 reported `cracks=5 770` and LOD≤3 `cracks=5 774`, on
+  the `x = -51200` face of chunk `(-3, 0, -1)` LOD2 and on LOD0 chunks at the bottom of the shifted window
+  with `mask=0`. It also costs 4 300 resident chunks at radius 4 against 2 694 at `StreamingMaxLOD=2`, and
+  at radius 8 the resident set reaches 7 286 chunks, streaming had not filled the LOD0 window at 95 s
+  (`resident=3 978 / 4 608`, `requested=698`), and the LOD≤1 edge table asked for 858 MiB on a machine that
+  no longer had it. Keep `StreamingMaxLOD = 2` until the window builder keeps every level concentric on the
+  anchor and the coverage rule refuses a two-level neighbour gap.
 
 ### 2.2 Vegetation — implemented but not enabled
 
@@ -121,6 +213,13 @@ DispatchVegetationTask(Key, Mesh);   // was: // DispatchVegetationTask(Key, Mesh
 You must then also add the game-thread consumer that turns the returned `FVegetationInstanceData`
 lists into `AcquireHISM(...)` + `AddInstance(...)` calls; the acquire/return helpers already exist.
 Treat this as a development preview, not as a shipped feature.
+
+What the slope filter would see today (`VoxelTerrain.NormalSource 0`, settled shipped radii) is measured by
+the `NormalCheck … slope census` line, which counts the stored normals a `Normals[i].Z <= 0.5f` test would
+reject: LOD0 867 600 of 3 159 748 vertices (27.46 %), of which 691 429 are at or below 0.25 and 538 438
+point sideways or down. Those numbers describe the input to the filter, not any behaviour of the shipped
+build: `CalculateVegetationForChunk` contains the test, but its call site is the commented-out
+`DispatchVegetationTask`, so nothing is filtered and nothing spawns.
 
 ### 2.3 Static lighting
 

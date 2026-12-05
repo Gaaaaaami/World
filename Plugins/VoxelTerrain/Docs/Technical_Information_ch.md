@@ -104,8 +104,11 @@ Development 均编译通过）。
 
 ## 商品页中已声明的限制（不得夸大）
 
-* **没有无缝 LOD。** 只网格化 regular Transvoxel 单元，流送也只请求 LOD 0 区块；transition 单元表随包
-  发布但未被使用。各处用词为：“每区块 LOD 值，单 LOD 流送”。
+* **LOD 是拼接好的——商品页不能反过来写。** 流送请求 LOD `0 … StreamingMaxLOD`（默认 2），每级一个对齐后的
+  窗口；对于拥有更细常驻邻居的粗区块，`GenerateTransitionFace` 会在它的每个面上执行；`VoxelTerrain.SelfTest`
+  逐边度量接缝。应使用的措辞：“多级 LOD 流送 + Transvoxel transition 拼接”、“最多 `StreamingMaxLOD` 级，
+  默认 2”。现在**已经错误**的措辞（它们描述的是早期构建）：“只网格化 regular 单元”、“transition 单元表随包
+  发布但未被使用”、“流送只请求 LOD 0”、“没有无缝 LOD”。
 * **植被是实验性的且在发布构建中关闭**（`DispatchVegetationTask` 调用被注释掉）。
 * 体素地形上**没有静态 lightmap**（只有动态 / 阴影相关的代理）。
 * 挖掘后**不重建导航**，编辑在卸载/重启后**不持久**。

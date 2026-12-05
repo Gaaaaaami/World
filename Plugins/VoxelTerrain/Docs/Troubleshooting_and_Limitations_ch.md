@@ -33,9 +33,15 @@ Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
 
 ### “地形出现得很慢 / 传送之后还有空洞”
 
-每个流送拍的请求预算是固定的（按 pawn 速度为 8、16 或 24）。长距离传送后，最近的区块会先补上。
-`LOD0RadiusChunksXY/Z` 只调到需要的程度即可；当玩家停在区块边界附近来回抖动时，用 `UnloadDelay`
-（2…5 秒）来抑制反复加载/卸载。
+每个流送拍的请求预算是固定的（按 pawn 速度为 12、24 或 40），而如果某个更细区块的粗父区块已经常驻，
+它会被优先请求，因为只有这样才能释放那个父区块。长距离传送后，最近的区块会先补上。
+`LOD0RadiusChunksXY/Z` 只调到需要的程度即可 —— LOD0 窗口会向外对齐到 `2^StreamingMaxLOD` 的整数倍，
+因此很小的半径也要为这次对齐付出代价；当玩家停在区块边界附近来回抖动时，用 `UnloadDelay`（2…5 秒）
+来抑制反复加载/卸载。`StreamDiag` 会显示窗口填到了什么程度，`SelfTest` 在没填满时会给出
+`STREAMING NOT SETTLED`。以 8 m/s 行进时实测（`VoxelTerrain.AutoMoveView 2400 1200 0 20 32 3`），一个
+3 200 格的 LOD0 窗口始终差 264 格，每项检查都带 `RESULT BROKEN (STREAMING NOT SETTLED)` 且
+`overlaps=0`；同一个世界在视角停下之后会报 `Volume overlap: none → RESULT CLEAN`，并在 LOD0、LOD≤1、
+LOD≤2 都是 `RESULT WATERTIGHT`。
 
 ### “我会从刚挖开的地形里掉下去 / 完全没有碰撞”
 
@@ -84,18 +90,81 @@ Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
 
 ---
 
+### “平滑的坡上有明暗条纹”
+
+* `VoxelTerrain.NormalSource` 必须是 `0`（面积加权面法线，默认值）。`2` 选择旧的密度梯度法线，它本来
+  就会被量化到体素格点值上、把平滑的坡刷成条带 —— 这个选项只为对比而保留。
+* 改这个值只影响改完之后**新网格化**的区块。已经常驻的网格请执行 `VoxelTerrain.RebuildChunks` 丢弃重建。
+* 用度量而不是猜：`VoxelTerrain.NormalCheck 2` 会打印存储的顶点法线与其自身三角形之间的平均夹角、
+  有多少顶点等于自身的面平均（这就是几何法线 pass 确实执行过的证明），以及“共面但两端法线差 ≥ 15°”的
+  边占比。正确的构建应该读出 `mean=0.00 deg` 和 `RESULT NORMALS ARE GEOMETRY-TRUE`。
+* 这类共面边在任何构建里都会剩下几个百分点：在体素尺度下表面是楼梯，相邻顶点周围的三角形扇本来就
+  不同。如果地形必须看起来完全平滑，那是“用更粗的网格或平滑材质”的理由，而不是“换一个法线来源”的理由。
+
+---
+
 ## 2. 已知限制（截至发布的 UE 5.8 构建，描述准确）
 
-### 2.1 LOD —— 有每区块 LOD 的数据结构，没有无缝拼接
+### 2.1 LOD —— 流送与 transition 拼接已经实现
 
-* `FChunkKey` 里含 `LOD`，`UVoxelGenerator::GenerateChunk` 会把采样步长按 `2^LOD` 缩放，区块世界偏移也
-  按 `2^LOD` 缩放 —— 但 `FTransvoxelMesher::GenerateRegular` 无论 `LOD` 是多少，都按
-  `VoxelConfig::VoxelSize` 网格化单元，而 `StreamTick` 永远只请求 `LOD = 0`。
-* 只生成 **regular** Transvoxel 单元。transition 单元表（`transitionCellClass`、`transitionCellData`、
-  `transitionCornerData`、`transitionVertexData`）随包发布（它们是 MIT 数据集的一部分，并在
-  `VoxelTerrain.cpp` 中用 `static_assert` 校验过），但没有任何网格化代码调用它们。
-* **因此：** 当前构建不存在“无缝 LOD”/“无裂缝的 LOD 过渡”行为。多 LOD 地形不可用；唯一受支持的
-  配置是相同 LOD 的相邻区块。
+* `FChunkKey` 里含 `LOD`。`UVoxelGenerator::GenerateChunk` 把采样步长和区块世界偏移都按 `2^LOD` 缩放，
+  而一个区块始终是 `VoxelConfig::ChunkSize`（64）个粗单元宽 —— 因此一个 LOD2 区块每轴覆盖 LOD0 区块的 4 倍体积。
+* `StreamTick` 请求 LOD `0 … StreamingMaxLOD`（默认 2），每个 LOD 一个窗口。每个窗口由
+  `VoxelLOD::AlignWindowForCoverage` 向外扩大到 `2^(StreamingMaxLOD - LOD)` 的整数倍；已经被更细窗口
+  完全覆盖的区块会跳过（`StreamDiag` 日志里的 `covered-by-finer`）。
+* transition 单元**确实会生成**：对于有更细常驻邻居的 `LOD > 0` 区块，`FTransvoxelMesher::GenerateTransitionFace`
+  会在它的每个面上执行（`TransitionMaskFor`），并且该区块的边界单元会从细区块取得角权重（`FineFaces`）。
+  在负责设置掩码的细邻居常驻之前，粗区块根本不会被网格化（`BuildChunkMeshJob` 返回 false，下一拍重试）。
+* `VoxelTerrain.SelfTest [maxLod]` 逐边检查结果（公共边两侧的三角形数一致、区块边界上的顶点位置在
+  `SelfTestQuantumPerVoxel` 内一致、绕序一致）。一次已稳定的发布构建实测常驻 646 / 347 / 529 个非空区块
+  （LOD0 / LOD1 / LOD2），LOD≤2 共 22 199 875 条内部边，结果 `RESULT WATERTIGHT`，并且
+  `Volume overlap: none → RESULT CLEAN`。
+* 以前不可靠的那个接缝 bug 已修复。窗口过去只在自己单位下对齐到 2，因此一个奇数边界会把一个 LOD1 / LOD2
+  区块剖成两半：半覆盖的粗区块并不算“被覆盖”，于是它继续常驻并网格化它的更细子区块也覆盖的那个表面。
+  处于这种状态的运行（常驻 5 379 个区块）报了 `fully redundant=169, partially overlapped=201`、370 个被更细
+  区块重复的粗区块，以及 `cracks=22 911  overlaps=41 664 → RESULT BROKEN`（LOD≤2）—— 而同一时 `NormalCheck`
+  仍报法线正确，因为问题从来不在法线上。窗口对齐后，同一个世界在出厂半径（8 / 2）和奇数测试半径（5 / 1）
+  下都是既无重叠也无裂缝。
+* 仍然存在的度量陷阱：在窗口还在填充时做检查，报的裂缝是常驻集里的空洞。`SelfTest` 现在会区分两者 ——
+  每条 `SelfTest LOD…` 都带 `unfilled window cells`，而当被要求的区块既不常驻、也未请求、也没被更细窗口覆盖时，
+  结论变成 `RESULT BROKEN (STREAMING NOT SETTLED)`。在 LOD0 窗口只填到 2 232 / 3 200 时每 ~6 秒强制一次检查，
+  裂缝最多到 10 132 且 `overlaps=0`，并带该标签；同一个世界一旦稳定就是 0。
+* 对齐的代价：最细一级的窗口每轴最多增长 `2^StreamingMaxLOD - 1` 个区块；一次出厂构建里 LOD0 窗口从
+  1 944 个 cell 变成 3 200 个，因此要按多出将近一倍的 LOD0 区块数做预算。`VoxelTerrain.StreamRadius
+  <xy> [z] [shell]` 可以在运行时改变半径，奇数组偶校验就是用它验证的。
+* 只靠“一格卸载松弛”留下的区块过去会被永久保留，而两个移动相机的故障都源于此。视角移动后，留在松弛里的那一行 LOD0 区块会继续网格化它已常驻的 LOD1 父区块覆盖的地面（`fully redundant=0,
+  partially overlapped=68`）；而在最外一层流送 LOD 上，一个没有粗父区块交接体积的松弛环每一拍都活下来，
+  把常驻集的外壳推到所有窗口之外，于是流送区域边缘的开边被计为 `cracks=1 311`。两者都已消除：松弛不能比
+  常驻父区块活得更久（LOD0 也一样），而仅靠松弛维持的常驻现在会随 `UnloadDelay` 过期。修好后的同一次运行
+  （`VoxelTerrain.AutoMoveView 2400 1200 0 12 22 3`，在最后一次移动 20 秒后才做检查）：三个 LOD 都是
+  `resident outside its window=0`、`unfilled window cells=0`、`pending-unload resident=0`，无重叠，
+  三层全是 `RESULT WATERTIGHT`。
+* `VoxelTerrain.NormalSource 1`（平面面法线）是量出来的，不是猜的，而且它不是出厂默认（默认是 `0`）。
+  几何完全相同 —— 三角形数相同、`RESULT WATERTIGHT` 相同、内部边数相同 —— 但每个三角形拿到属于自己的
+  三个顶点。在一个 146 个 LOD0 区块的集合上，同样的 1 440 332 个三角形从 741 184 个顶点变成 4 320 996 个
+  （每三角形 3.00 个顶点，对比共享布局的 0.51），进程从 2.76 GiB 物理 / 3.97 GiB 峰值虚拟变成 3.15 GiB /
+  4.54 GiB。在出厂半径下，mode 1 的世界在一台 16 GiB 机器上到了 9.66 GiB 物理与 15.74 GiB 峰值虚拟，
+  然后死在一次 49 KiB 的分配上，`页面文件太小`。编辑因此慢三倍（§5：每次编辑 11.6 ms 对比 3.9 ms），
+  因为清扫要拷贝三倍的顶点数据。`NormalCheck` 在那里也变得没有信息量：它的共面边统计坍缩成 `0 / 0`，
+  因为再没有一个顶点被两个面共用。
+* 水密检查自己的边表是一次检查里内存最重的部分，现在它既受约束也会自我说明。边键是相对区域原点的 32 位
+  坐标而不是 64 位绝对坐标（围绕 `Region.Min` 的 `Quantize` / `UnQuantize`），当区域展开宽度装不进 32 位键时
+  量子会被收窄（检查会打印它不得不改用的实际容差），预留量由三角形数推算（`internal edges ≈ 1.5 × 三角形`）
+  并以可用 commit 内存的一半为上限，装不下时会出一条
+  `SelfTest watertight: edge table needs an estimated … GiB, only … GiB of commit available` 警告。在一台
+  16 GiB、页面文件按默认发货的机器上，上面那次 mode 1 失败现在读作这条警告加一次 351 MiB 的分配失败，
+  而不是一次无法解释的崩溃；出厂静止运行的 LOD≤2 检查（22 199 875 条内部边）装得下并且通过。
+* 流送全部四级 LOD（`VoxelLOD::MaxLOD` 是 3，`StreamingMaxLOD = 3`，例如
+  `VoxelTerrain.StreamRadius 4 2 2 3`）**当前的窗口与 transition 规则并不支持**。窗口只有在
+  `StreamingMaxLOD = 2` 及以下才保持同心；四级时 LOD0 窗口长到壳厚的两倍，并在 Z 上向下偏移四个区块
+  （`zChunks=2` 时是 `[-8..8)x[-8..8)x[-8..0)` 而不是 `[-4..4)`），于是部分 LOD0 区块的邻居是粗两级的
+  区块，而一块 Transvoxel transition 板无法表达这种关系。在半径 4 / 2 实测：流送完全稳定（`requested=0`、
+  `unfilled window cells=0`、`resident outside its window=0`、`Volume overlap: none`）且 LOD0 与 LOD≤1 仍然
+  `RESULT WATERTIGHT`，但 LOD≤2 报 `cracks=5 770`、LOD≤3 报 `cracks=5 774`，开边集中在区块
+  `(-3, 0, -1)` LOD2 的 `x = -51200` 面，以及被偏移窗口底部那些 `mask=0` 的 LOD0 区块上。它的代价也很直接：
+  半径 4 时常驻 4 300 个区块，对比 `StreamingMaxLOD=2` 的 2 694 个；半径 8 时常驻集到 7 286 个区块，95 秒时
+  LOD0 窗口仍未填满（`resident=3 978 / 4 608`，`requested=698`），而 LOD≤1 的边表要 858 MiB，机器已经给不出。
+  在窗口构建器能让每一级都围绕锚点保持同心、并且覆盖规则拒绝两级跳邻居之前，请保持 `StreamingMaxLOD = 2`。
 
 ### 2.2 植被 —— 已实现但未启用
 
@@ -113,6 +182,12 @@ DispatchVegetationTask(Key, Mesh);   // was: // DispatchVegetationTask(Key, Mesh
 之后你还必须补上游戏线程侧的消费者，把返回的 `FVegetationInstanceData` 列表变成
 `AcquireHISM(...)` + `AddInstance(...)` 调用；获取/归还的辅助函数已经存在。请把它当作开发预览，
 不要当作已发布特性。
+
+坡度过滤今天看到的东西是可以量出来的（`VoxelTerrain.NormalSource 0`，出厂半径、已静止），由
+`NormalCheck … slope census` 这一行统计存储法线中会被 `Normals[i].Z <= 0.5f` 剔除的比例：LOD0 为
+3 159 748 个顶点中的 867 600 个（27.46 %），其中 691 429 个在 0.25 以下、538 438 个朝侧面或朝下。
+这些数字描述的是过滤的输入，不是发布构建的任何行为：`CalculateVegetationForChunk` 里有这个判定，但它的
+调用点就是被注释掉的 `DispatchVegetationTask`，所以什么都没被过滤，也什么都没生成。
 
 ### 2.3 静态光照
 
