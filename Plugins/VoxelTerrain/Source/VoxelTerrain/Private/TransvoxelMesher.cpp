@@ -2,6 +2,7 @@
 
 #include "TransvoxelMesher.h"
 #include "Transvoxel.h"
+#include "HAL/IConsoleManager.h"
 
 namespace
 {
@@ -154,10 +155,267 @@ namespace
 #endif
 }
 
+// Exported wrapper so the transition mesher (TransvoxelTransition.cpp) shares this ramp.
+FColor ComputeVoxelVertexColor(const FVector3f& WorldPos, const FVector3f& Normal, float SurfaceHeight)
+{
+    return ComputeColor(WorldPos, Normal, SurfaceHeight);
+}
+
+// =====================================================================================
+// Shading normals
+//
+// Everything below is the replacement for "sample the density field and call the finite
+// difference a normal". The triangles are the geometry; the normal now comes out of them.
+// =====================================================================================
+
+// 0 = face normals (default), 1 = flat face normals, 2 = the old density gradient.
+static TAutoConsoleVariable<int32> CVoxelNormalSource(
+    TEXT("VoxelTerrain.NormalSource"),
+    (int32)EVoxelNormalSource::FaceNormal,
+    TEXT("Where FTransvoxelMesher takes the shading normals of a chunk:\n")
+    TEXT("  0 face normals (default) - area-weighted average of the planes of the triangles that use the vertex\n")
+    TEXT("  1 flat face normals      - one normal per triangle, every triangle gets its own three vertices\n")
+    TEXT("  2 density gradient       - the old finite difference of the density field (the banded / zebra shading)\n")
+    TEXT("Only chunks meshed after the change follow the new value; VoxelTerrain.RebuildChunks re-meshes everything resident."),
+    ECVF_Default);
+
+EVoxelNormalSource FTransvoxelMesher::GetNormalSource()
+{
+    const int32 Value = CVoxelNormalSource.GetValueOnAnyThread();
+    if (Value == (int32)EVoxelNormalSource::FlatFaceNormal) return EVoxelNormalSource::FlatFaceNormal;
+    if (Value == (int32)EVoxelNormalSource::DensityGradient) return EVoxelNormalSource::DensityGradient;
+    return EVoxelNormalSource::FaceNormal;
+}
+
+void FTransvoxelMesher::SetNormalSource(EVoxelNormalSource InSource)
+{
+    if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(TEXT("VoxelTerrain.NormalSource")))
+    {
+        Var->Set((int32)InSource);
+    }
+}
+
+/**
+ * Plane normal of one emitted triangle, deliberately NOT normalised: its length is twice the
+ * triangle area, which is exactly the weight a vertex normal should be voted with, so the sum
+ * below is area weighted and a sliver kept only to close an LOD seam cannot outvote the real
+ * triangles around a vertex.
+ *
+ * The operand order is the delicate part. Every path emits the front side of the surface - the
+ * regular mesher writes (I0, I2, I1), the transition mesher writes (I0, I2, I1) when the table's
+ * flip bit is set and (I0, I1, I2) when it is not - and the density is negative inside the solid,
+ * so the front side is the side the weight grows towards. Cross(P1 - P0, P2 - P0) over that order
+ * points *into* the solid (single corner cut out of a cell: the emitted triangle is
+ * (0.5,0,0) (0,0,0.5) (0,0.5,0), whose cross product is (-1,-1,-1) while the cut faces +(1,1,1));
+ * VoxelTerrain.NormalCheck measured the same thing on the shipped terrain, ~140 deg between the
+ * stored normals and Cross(P1 - P0, P2 - P0). Swapping the operands is what makes this one point
+ * out of the surface.
+ */
+static FORCEINLINE FVector3f VoxelFaceNormal(const FVector3f& P0, const FVector3f& P1, const FVector3f& P2)
+{
+    return FVector3f::CrossProduct(P2 - P0, P1 - P0);
+}
+
+void FTransvoxelMesher::ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex)
+{
+    const int32 NumVerts = Mesh.Positions.Num();
+    const int32 NumIndices = Mesh.Indices.Num();
+    if (NumVerts == 0 || NumIndices < 3)
+    {
+        return;
+    }
+
+    FirstIndex = FMath::Clamp(FirstIndex, 0, NumIndices);
+    FirstVertex = FMath::Clamp(FirstVertex, 0, NumVerts);
+    if (Mesh.Normals.Num() < NumVerts)
+    {
+        Mesh.Normals.SetNumUninitialized(NumVerts);
+    }
+
+    FVector3f* Normals = Mesh.Normals.GetData();
+    const FVector3f* Positions = Mesh.Positions.GetData();
+    const uint32* Indices = Mesh.Indices.GetData();
+
+    FMemory::Memzero(Normals + FirstVertex, sizeof(FVector3f) * (NumVerts - FirstVertex));
+
+    for (int32 i = FirstIndex; i + 2 < NumIndices; i += 3)
+    {
+        const int32 A = (int32)Indices[i + 0];
+        const int32 B = (int32)Indices[i + 1];
+        const int32 C = (int32)Indices[i + 2];
+        if ((uint32)A >= (uint32)NumVerts || (uint32)B >= (uint32)NumVerts || (uint32)C >= (uint32)NumVerts)
+        {
+            continue;
+        }
+
+        const FVector3f Face = VoxelFaceNormal(Positions[A], Positions[B], Positions[C]);
+        if (Face.SizeSquared() < 1e-12f)
+        {
+            continue;   // collapsed layer: three coincident or collinear crossings, no plane
+        }
+
+        Normals[A] += Face;
+        Normals[B] += Face;
+        Normals[C] += Face;
+    }
+
+    for (int32 v = FirstVertex; v < NumVerts; ++v)
+    {
+        FVector3f& N = Normals[v];
+        const float LenSq = N.SizeSquared();
+        if (LenSq < 1e-12f)
+        {
+            // Only degenerate triangles around this vertex: no plane to average, keep the old
+            // up fallback instead of normalising float noise into a random direction.
+            N = FVector3f(0.f, 0.f, 1.f);
+            continue;
+        }
+        N *= 1.0f / FMath::Sqrt(LenSq);
+    }
+}
+
+void FTransvoxelMesher::ApplyFlatFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex)
+{
+    const int32 NumIndices = Mesh.Indices.Num();
+    const int32 NumTris = NumIndices / 3;
+    if (NumTris == 0)
+    {
+        return;
+    }
+
+    const int32 FirstTri = FMath::Clamp(FirstIndex / 3, 0, NumTris);
+    const int32 SplitTris = NumTris - FirstTri;
+    if (SplitTris <= 0)
+    {
+        return;
+    }
+
+    const int32 OldVerts = Mesh.Positions.Num();
+
+    // Space for three vertices per split triangle; the crossings those triangles used to share
+    // are dropped at the end of this function, so the peak is temporary.
+    Mesh.Positions.SetNumUninitialized(OldVerts + SplitTris * 3, EAllowShrinking::No);
+    Mesh.Normals.SetNumUninitialized(OldVerts + SplitTris * 3, EAllowShrinking::No);
+    Mesh.UVs.SetNumUninitialized(OldVerts + SplitTris * 3, EAllowShrinking::No);
+    Mesh.Colors.SetNumUninitialized(OldVerts + SplitTris * 3, EAllowShrinking::No);
+
+    // Pointers after every resize.
+    FVector3f* Pos = Mesh.Positions.GetData();
+    FVector3f* Nrm = Mesh.Normals.GetData();
+    FVector2f* UV = Mesh.UVs.GetData();
+    FColor* Col = Mesh.Colors.GetData();
+    uint32* Idx = Mesh.Indices.GetData();
+
+    int32 Write = OldVerts;
+    for (int32 t = FirstTri; t < NumTris; ++t)
+    {
+        uint32* Tri = Idx + t * 3;
+        const int32 V0 = (int32)Tri[0];
+        const int32 V1 = (int32)Tri[1];
+        const int32 V2 = (int32)Tri[2];
+        if ((uint32)V0 >= (uint32)OldVerts || (uint32)V1 >= (uint32)OldVerts || (uint32)V2 >= (uint32)OldVerts)
+        {
+            continue;
+        }
+
+        FVector3f N = VoxelFaceNormal(Pos[V0], Pos[V1], Pos[V2]);
+        const float LenSq = N.SizeSquared();
+        if (LenSq < 1e-12f)
+        {
+            N = FVector3f(0.f, 0.f, 1.f);   // collapsed layer: no plane to take a normal from
+        }
+        else
+        {
+            N *= 1.0f / FMath::Sqrt(LenSq);
+        }
+
+        const int32 Base = Write;
+        Pos[Base + 0] = Pos[V0]; UV[Base + 0] = UV[V0]; Col[Base + 0] = Col[V0]; Nrm[Base + 0] = N;
+        Pos[Base + 1] = Pos[V1]; UV[Base + 1] = UV[V1]; Col[Base + 1] = Col[V1]; Nrm[Base + 1] = N;
+        Pos[Base + 2] = Pos[V2]; UV[Base + 2] = UV[V2]; Col[Base + 2] = Col[V2]; Nrm[Base + 2] = N;
+        Write += 3;
+
+        Tri[0] = (uint32)Base;
+        Tri[1] = (uint32)(Base + 1);
+        Tri[2] = (uint32)(Base + 2);
+    }
+
+    const int32 SplitVerts = Write - OldVerts;
+
+    // Which of the old crossings is still referenced? Everything that was retargeted above now
+    // points into [OldVerts, OldVerts + SplitVerts), so anything still pointing below OldVerts is
+    // a triangle this pass left alone.
+    static thread_local TArray<uint8> UsedFlag;
+    static thread_local TArray<int32> OldToNew;
+    if (UsedFlag.Num() < OldVerts) UsedFlag.SetNumUninitialized(OldVerts);
+    if (OldToNew.Num() < OldVerts) OldToNew.SetNumUninitialized(OldVerts);
+    uint8* Used = UsedFlag.GetData();
+    int32* Remap = OldToNew.GetData();
+    FMemory::Memset(Used, 0, OldVerts);
+
+    for (int32 i = 0; i < NumIndices; ++i)
+    {
+        const uint32 Ref = Idx[i];
+        if (Ref < (uint32)OldVerts) Used[Ref] = 1;
+    }
+
+    int32 Survivors = 0;
+    for (int32 v = 0; v < OldVerts; ++v)
+    {
+        Remap[v] = Used[v] ? Survivors++ : -1;
+    }
+
+    // Move the survivors down (the write cursor never passes the read cursor) and the split block
+    // down behind them - destination below source, so Memmove.
+    for (int32 v = 0; v < OldVerts; ++v)
+    {
+        if (!Used[v]) continue;
+        const int32 D = Remap[v];
+        if (D != v)
+        {
+            Pos[D] = Pos[v];
+            Nrm[D] = Nrm[v];
+            UV[D] = UV[v];
+            Col[D] = Col[v];
+        }
+    }
+    if (Survivors < OldVerts && SplitVerts > 0)
+    {
+        FMemory::Memmove(Pos + Survivors, Pos + OldVerts, sizeof(FVector3f) * SplitVerts);
+        FMemory::Memmove(Nrm + Survivors, Nrm + OldVerts, sizeof(FVector3f) * SplitVerts);
+        FMemory::Memmove(UV + Survivors, UV + OldVerts, sizeof(FVector2f) * SplitVerts);
+        FMemory::Memmove(Col + Survivors, Col + OldVerts, sizeof(FColor) * SplitVerts);
+    }
+
+    for (int32 i = 0; i < NumIndices; ++i)
+    {
+        uint32& Ref = Idx[i];
+        Ref = (Ref < (uint32)OldVerts) ? (uint32)Remap[Ref] : (uint32)((int32)Ref - OldVerts + Survivors);
+    }
+
+    const int32 FinalVerts = Survivors + SplitVerts;
+    Mesh.Positions.SetNum(FinalVerts, EAllowShrinking::No);
+    Mesh.Normals.SetNum(FinalVerts, EAllowShrinking::No);
+    Mesh.UVs.SetNum(FinalVerts, EAllowShrinking::No);
+    Mesh.Colors.SetNum(FinalVerts, EAllowShrinking::No);
+}
+
 // ============================ GenerateRegular ============================
+//
+// Regular cells of one chunk, at that chunk's own LOD.
+//
+// When TransitionMask is not zero the chunk borders finer chunks on those faces. The
+// outermost cell layer is KEPT - never skipped - but its boundary lattice points are moved
+// onto the half-resolution plane and their weights are taken from the fine face samples, so
+// that layer's outer face coincides exactly with the transition layer produced by
+// GenerateTransitionFace and with the fine chunk on the far side of the plane. That is
+// rules 3 - 5 of the policy documented in VoxelLODUtil.h; Tools/tv_lod3.py::generate_regular
+// is the exact arithmetic proof.
 void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
     float VoxelSize,
     int32 LOD,
+    uint8 TransitionMask,
+    const VoxelLOD::FTransitionFaceData* FineFaces,
     const FVector3f& ChunkWorldOrigin,
     FVoxelMeshData& Out)
 {
@@ -167,15 +425,23 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
     Out.Positions.Reserve(4096);
     Out.Normals.Reserve(4096);
     Out.UVs.Reserve(4096);
-    //Out.SurfaceHeights.Reserve(4096);
     Out.Indices.Reserve(8192);
     Out.Colors.Reserve(4096);
-    const int32 ChunkN = VoxelConfig::ChunkSize;      // 64 cells per chunk edge
-    const int32 EdgeN = VoxelConfig::ChunkStride;     // 65: used by EdgeCache (cell corners)
-    const int32 PaddedN = VoxelConfig::PaddedStride;  // 67: used by VoxelsBase (chunk + halo)
+
+    const int32 ChunkN = VoxelConfig::ChunkSize;      // 64 cells per chunk edge, at any LOD
+    const int32 EdgeN = VoxelConfig::ChunkStride;     // 65: cell corner / edge cache lattice
+    const int32 PaddedN = VoxelConfig::PaddedStride;  // 67: chunk + halo
     const int32 PaddedNN = PaddedN * PaddedN;         // 4489
-    //const int32 S = 1 << LOD;
-    const float WorldStep = VoxelSize ;
+
+    const int32 Step = VoxelLOD::Step(LOD);
+    const float WorldStep = VoxelSize * (float)Step;  // one coarse cell edge in cm
+
+    // Read once per chunk: a chunk must not switch normal source half way through.
+    const EVoxelNormalSource NormalSource = GetNormalSource();
+
+    // A chunk only has plane data when it has fine neighbours; without it the pure lattice
+    // path is used and LOD0 streaming is byte for byte the old behaviour.
+    const bool bUsePlaneWeights = (LOD > 0 && TransitionMask != 0 && FineFaces != nullptr);
 
     const float* SurfaceGridData = Chunk.SurfaceGrid.GetData();
 
@@ -193,28 +459,67 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
     // VoxelsBase points straight at the voxel array (offsets use PaddedNN / PaddedN)
     const FVoxel* VoxelsBase = Chunk.Voxels.GetData();
 
+    // Corner lattice indices of the current cell, in chunk-local coarse lattice units.
+    int32 Lat[8][3];
+
     for (int32 x = 0; x < ChunkN; ++x)
     {
         for (int32 y = 0; y < ChunkN; ++y)
         {
             for (int32 z = 0; z < ChunkN; ++z)
             {
-                // ⭐ cell 基础索引只算 1 次（替代原来的 8 次 Chunk.At）
-                //    Index(x, y, z) = (x+1)*PaddedNN + (y+1)*PaddedN + (z+1)
+                // cell base index only computed once (instead of 8 Chunk.At calls)
+                // Index(x, y, z) = (x+1)*PaddedNN + (y+1)*PaddedN + (z+1)
                 const int32 BaseIdx = (x + 1) * PaddedNN + (y + 1) * PaddedN + (z + 1);
 
-                // ⭐ 8 角点用偏移量直接访问（无乘法）
                 int8 W[8];
-                W[0] = VoxelsBase[BaseIdx].Weight;
-                W[1] = VoxelsBase[BaseIdx + PaddedNN].Weight;
-                W[2] = VoxelsBase[BaseIdx + PaddedN].Weight;
-                W[3] = VoxelsBase[BaseIdx + PaddedNN + PaddedN].Weight;
-                W[4] = VoxelsBase[BaseIdx + 1].Weight;
-                W[5] = VoxelsBase[BaseIdx + PaddedNN + 1].Weight;
-                W[6] = VoxelsBase[BaseIdx + PaddedN + 1].Weight;
-                W[7] = VoxelsBase[BaseIdx + PaddedNN + PaddedN + 1].Weight;
+                const bool bBoundaryCell = (x == 0 || x == ChunkN - 1 ||
+                    y == 0 || y == ChunkN - 1 ||
+                    z == 0 || z == ChunkN - 1);
 
-                // ⭐ Case 用位运算（替代循环）
+                if (bUsePlaneWeights && bBoundaryCell)
+                {
+                    // Boundary layer of a chunk that has fine neighbours: a corner sitting on a
+                    // transitioned plane uses the high-resolution value, which is the value the
+                    // transition layer and the fine chunk use for the very same lattice point.
+                    Lat[0][0] = x;     Lat[0][1] = y;     Lat[0][2] = z;
+                    Lat[1][0] = x + 1; Lat[1][1] = y;     Lat[1][2] = z;
+                    Lat[2][0] = x;     Lat[2][1] = y + 1; Lat[2][2] = z;
+                    Lat[3][0] = x + 1; Lat[3][1] = y + 1; Lat[3][2] = z;
+                    Lat[4][0] = x;     Lat[4][1] = y;     Lat[4][2] = z + 1;
+                    Lat[5][0] = x + 1; Lat[5][1] = y;     Lat[5][2] = z + 1;
+                    Lat[6][0] = x;     Lat[6][1] = y + 1; Lat[6][2] = z + 1;
+                    Lat[7][0] = x + 1; Lat[7][1] = y + 1; Lat[7][2] = z + 1;
+
+                    for (int32 k = 0; k < 8; ++k)
+                    {
+                        int8 PlaneWeight;
+                        if (VoxelLOD::PlaneWeight(*FineFaces, Lat[k], TransitionMask, LOD, PlaneWeight))
+                        {
+                            W[k] = PlaneWeight;
+                        }
+                        else
+                        {
+                            const int32 Off = CornerOffsets[k].X * PaddedNN
+                                + CornerOffsets[k].Y * PaddedN + CornerOffsets[k].Z;
+                            W[k] = VoxelsBase[BaseIdx + Off].Weight;
+                        }
+                    }
+                }
+                else
+                {
+                    // 8 corners addressed by offset (no multiplication)
+                    W[0] = VoxelsBase[BaseIdx].Weight;
+                    W[1] = VoxelsBase[BaseIdx + PaddedNN].Weight;
+                    W[2] = VoxelsBase[BaseIdx + PaddedN].Weight;
+                    W[3] = VoxelsBase[BaseIdx + PaddedNN + PaddedN].Weight;
+                    W[4] = VoxelsBase[BaseIdx + 1].Weight;
+                    W[5] = VoxelsBase[BaseIdx + PaddedNN + 1].Weight;
+                    W[6] = VoxelsBase[BaseIdx + PaddedN + 1].Weight;
+                    W[7] = VoxelsBase[BaseIdx + PaddedNN + PaddedN + 1].Weight;
+                }
+
+                // Case index by bit tricks (instead of a loop)
                 const uint32 Case =
                     ((W[0] < 0) ? 0x01u : 0u) |
                     ((W[1] < 0) ? 0x02u : 0u) |
@@ -255,7 +560,6 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
                     else if (OA.Y != OB.Y) Dir = 1;
                     else                   Dir = 2;
 
-                    // ⭐ EdgeCache 用 EdgeN（边起点坐标范围 0..32）
                     const int32 EdgeIdxPos = ((StartX * EdgeN + StartY) * EdgeN + StartZ) * 3 + Dir;
                     int32& Cached = EdgeCacheData[EdgeIdxPos];
 
@@ -271,53 +575,64 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
                         const float Den = WB - WA;
                         const float t = FMath::IsNearlyZero(Den) ? 0.5f : (-WA) / Den;
 
-                        const float PAX = (float)(x + OA.X);
-                        const float PAY = (float)(y + OA.Y);
-                        const float PAZ = (float)(z + OA.Z);
-                        const float PBX = (float)(x + OB.X);
-                        const float PBY = (float)(y + OB.Y);
-                        const float PBZ = (float)(z + OB.Z);
+                        // Chunk-local coarse lattice indices of the two endpoints.
+                        const int32 EA[3] = { x + OA.X, y + OA.Y, z + OA.Z };
+                        const int32 EB[3] = { x + OB.X, y + OB.Y, z + OB.Z };
 
-                        // ⭐ 手动 Lerp 展开
-                        const FVector3f LocalP(
-                            PAX + (PBX - PAX) * t,
-                            PAY + (PBY - PAY) * t,
-                            PAZ + (PBZ - PAZ) * t);
-                        const FVector3f WorldP = LocalP * WorldStep;
+                        // ... and their positions in LOD0 voxels: primary on a plain boundary,
+                        // secondary (moved inward) when every face at that point is transitioned.
+                        int32 PA[3], PB[3];
+                        VoxelLOD::LatticeLocalL0(EA[0], EA[1], EA[2], TransitionMask, LOD, PA);
+                        VoxelLOD::LatticeLocalL0(EB[0], EB[1], EB[2], TransitionMask, LOD, PB);
 
-                        // ⭐ ComputeGradient 内联（VoxelsBase 用 PaddedNN / PaddedN）
-                        const int32 xi = FMath::RoundToInt(LocalP.X);
-                        const int32 yi = FMath::RoundToInt(LocalP.Y);
-                        const int32 zi = FMath::RoundToInt(LocalP.Z);
-                        const int32 CenterIdx = (xi + 1) * PaddedNN + (yi + 1) * PaddedN + (zi + 1);
+                        const float Fax = (float)PA[0] + ((float)PB[0] - (float)PA[0]) * t;
+                        const float Fay = (float)PA[1] + ((float)PB[1] - (float)PA[1]) * t;
+                        const float Faz = (float)PA[2] + ((float)PB[2] - (float)PA[2]) * t;
 
-                        const float dx = (float)VoxelsBase[CenterIdx + PaddedNN].Weight
-                            - (float)VoxelsBase[CenterIdx - PaddedNN].Weight;
-                        const float dy = (float)VoxelsBase[CenterIdx + PaddedN].Weight
-                            - (float)VoxelsBase[CenterIdx - PaddedN].Weight;
-                        const float dz = (float)VoxelsBase[CenterIdx + 1].Weight
-                            - (float)VoxelsBase[CenterIdx - 1].Weight;
+                        const FVector3f LocalP(Fax * VoxelSize, Fay * VoxelSize, Faz * VoxelSize);
 
-                        // ⭐ 归一化（和原版 ComputeGradient 一致）
-                        FVector3f Normal(dx, dy, dz);
-                        if (Normal.SizeSquared() < 1e-6f)
-                            Normal = FVector3f(0, 0, 1);
-                        else
-                            Normal = Normal.GetSafeNormal();
+                        // Lattice-space position, used for the gradient and the surface lookup.
+                        const float LatticeX = (float)EA[0] + ((float)EB[0] - (float)EA[0]) * t;
+                        const float LatticeY = (float)EA[1] + ((float)EB[1] - (float)EA[1]) * t;
+                        const float LatticeZ = (float)EA[2] + ((float)EB[2] - (float)EA[2]) * t;
 
-                        GlobalIdx = Out.Positions.Num();
-                        const int32 pix = FMath::RoundToInt(LocalP.X) + VoxelConfig::PaddedOffset;
-                        const int32 piy = FMath::RoundToInt(LocalP.Y) + VoxelConfig::PaddedOffset;
+                        const int32 xi = FMath::RoundToInt(LatticeX);
+                        const int32 yi = FMath::RoundToInt(LatticeY);
+                        const int32 zi = FMath::RoundToInt(LatticeZ);
+
+                        // Legacy source only: ComputeGradient inlined (VoxelsBase uses PaddedNN /
+                        // PaddedN). The face-normal pass needs no sample of the density field at
+                        // all, so six scattered reads per crossing are skipped by default.
+                        FVector3f Normal(0.f, 0.f, 1.f);
+                        if (NormalSource == EVoxelNormalSource::DensityGradient)
+                        {
+                            const int32 CenterIdx = (xi + 1) * PaddedNN + (yi + 1) * PaddedN + (zi + 1);
+
+                            const float dx = (float)VoxelsBase[CenterIdx + PaddedNN].Weight
+                                - (float)VoxelsBase[CenterIdx - PaddedNN].Weight;
+                            const float dy = (float)VoxelsBase[CenterIdx + PaddedN].Weight
+                                - (float)VoxelsBase[CenterIdx - PaddedN].Weight;
+                            const float dz = (float)VoxelsBase[CenterIdx + 1].Weight
+                                - (float)VoxelsBase[CenterIdx - 1].Weight;
+
+                            Normal = FVector3f(dx, dy, dz);
+                            if (Normal.SizeSquared() < 1e-6f)
+                                Normal = FVector3f(0, 0, 1);
+                            else
+                                Normal = Normal.GetSafeNormal();
+                        }
+
+                        const int32 pix = FMath::Clamp(xi + VoxelConfig::PaddedOffset, 0, PaddedN - 1);
+                        const int32 piy = FMath::Clamp(yi + VoxelConfig::PaddedOffset, 0, PaddedN - 1);
                         const float GroundZ = SurfaceGridData[pix * PaddedN + piy];
 
-                        // ⭐ 优化 2：只算 Z，不构建 3D 向量
-                        // const float Depth = GroundZ - (WorldP.Z + ChunkWorldOrigin.Z);
-
-                        // Out.SurfaceHeights.Add(GroundZ);
-                        Out.Positions.Add(WorldP);
+                        GlobalIdx = Out.Positions.Num();
+                        Out.Positions.Add(LocalP);
                         Out.Normals.Add(Normal);
                         Out.UVs.Add(FVector2f::ZeroVector);
-                        Out.Colors.Add(ComputeColor(WorldP + ChunkWorldOrigin, Normal, GroundZ));
+                        // ComputeColor does not look at the normal today; the real shading normal of
+                        // this vertex only exists after the pass at the bottom of this function.
+                        Out.Colors.Add(ComputeColor(LocalP + ChunkWorldOrigin, Normal, GroundZ));
 
                         Cached = GlobalIdx;
                     }
@@ -327,7 +642,7 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
                 }
 
                 const int32 TCount = CD.GetTriangleCount();
-                for (int t = 0; t < TCount; ++t)
+                for (int32 t = 0; t < TCount; ++t)
                 {
                     const int32 I0 = CD.vertexIndex[t * 3 + 0];
                     const int32 I1 = CD.vertexIndex[t * 3 + 1];
@@ -335,14 +650,43 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
 
                     if (I0 >= VCount || I1 >= VCount || I2 >= VCount) continue;
 
-                    Out.Indices.Add(VertexIndices[I0]);
-                    Out.Indices.Add(VertexIndices[I2]);
-                    Out.Indices.Add(VertexIndices[I1]);
+                    const int32 V0 = VertexIndices[I0];
+                    const int32 V1 = VertexIndices[I1];
+                    const int32 V2 = VertexIndices[I2];
+
+                    // Mirror of Tools/tv_lod3.py::dedupe: only a triangle whose vertices
+                    // *coincide* is dropped.  Three collinear-but-distinct crossings still
+                    // carry the seam edges (the coarse side spans them, the fine side
+                    // subdivides them through a vertex), so dropping such a sliver tears.
+                    const FVector3f& P0 = Out.Positions[V0];
+                    const FVector3f& P1 = Out.Positions[V1];
+                    const FVector3f& P2 = Out.Positions[V2];
+                    if (V0 == V1 || V1 == V2 || V0 == V2) continue;
+                    if (P0 == P1 || P1 == P2 || P0 == P2) continue;
+
+                    Out.Indices.Add(V0);
+                    Out.Indices.Add(V2);
+                    Out.Indices.Add(V1);
                 }
             }
         }
     }
+
+    // Shading pass. The normal of a vertex now comes from the triangles that use it, never from a
+    // finite difference of the density field.
+    if (NormalSource == EVoxelNormalSource::FlatFaceNormal)
+    {
+        ApplyFlatFaceNormals(Out, 0);
+    }
+    else if (NormalSource == EVoxelNormalSource::FaceNormal)
+    {
+        ApplyFaceNormals(Out, 0, 0);
+    }
 }
+
+// Summed cost of the editing path, see FTransvoxelMesher::FPartialTimings. Edits are applied on
+// the game thread, so this needs no synchronisation.
+static FTransvoxelMesher::FPartialTimings GPartialTimings;
 
 void FTransvoxelMesher::GenerateRegularPartial(
     const FVoxelChunkData& Chunk,
@@ -352,7 +696,14 @@ void FTransvoxelMesher::GenerateRegularPartial(
     const FIntVector& CellMax,
     FVoxelMeshData& InOut)
 {
+    // Cost accounting for VoxelTerrain.BenchEdit. The filter/re-mesh part is timed separately
+    // from the shading pass because only the latter is a normal-source cost: the filter walks the
+    // whole old index buffer and the shading pass walks the whole vertex buffer, so both grow with
+    // the size of the chunk mesh no matter how small the edited box is.
+    const double BenchT0 = FPlatformTime::Seconds();
+
     // 常量提取，避免循环内反复读取
+    const EVoxelNormalSource NormalSource = GetNormalSource();
     const int32 PaddedN = VoxelConfig::PaddedStride;
     const int32 PaddedNN = PaddedN * PaddedN;
     const float InvVoxelSize = 1.0f / VoxelSize;
@@ -367,6 +718,10 @@ void FTransvoxelMesher::GenerateRegularPartial(
 
     const int32 OldNumIndices = InOut.Indices.Num();
     const int32 OldNumVerts = InOut.Positions.Num();
+
+    // Triangles carried over from the previous mesh. The flat pass below must only split what
+    // this call appends, otherwise an edited chunk would split the same geometry again every time.
+    int32 KeptTriangleCount = 0;
 
     // ============ 1 & 2. 过滤与重排（全部裸指针，无函数调用） ============
     if (OldNumIndices == 0)
@@ -427,6 +782,7 @@ void FTransvoxelMesher::GenerateRegularPartial(
             VertexUsed[I2] = true;
         }
         KeptIndices.SetNum(KeptCount, EAllowShrinking::No);
+        KeptTriangleCount = KeptCount / 3;
 
         // 顶点重排
         TArray<int32> OldToNew;
@@ -627,20 +983,26 @@ void FTransvoxelMesher::GenerateRegularPartial(
                         const int32 xi = (int32)(LPX + 0.5f);
                         const int32 yi = (int32)(LPY + 0.5f);
                         const int32 zi = (int32)(LPZ + 0.5f);
-                        const int32 CenterIdx = (xi + 1) * PaddedNN + (yi + 1) * PaddedN + (zi + 1);
 
-                        const float dx = (float)VoxelsBase[CenterIdx + PaddedNN].Weight - (float)VoxelsBase[CenterIdx - PaddedNN].Weight;
-                        const float dy = (float)VoxelsBase[CenterIdx + PaddedN].Weight - (float)VoxelsBase[CenterIdx - PaddedN].Weight;
-                        const float dz = (float)VoxelsBase[CenterIdx + 1].Weight - (float)VoxelsBase[CenterIdx - 1].Weight;
-
-                        const float LenSq = dx * dx + dy * dy + dz * dz;
+                        // 仅传统模式需要：对量化后的密度网格做中心差分。默认的面法线 Pass 不读密度场，
+                        // 每个交叉点因此省掉 6 次随机内存读。
                         float NX = 0.0f, NY = 0.0f, NZ = 1.0f;
-                        if (LenSq >= 1e-6f)
+                        if (NormalSource == EVoxelNormalSource::DensityGradient)
                         {
-                            const float InvLen = 1.0f / sqrtf(LenSq);
-                            NX = dx * InvLen;
-                            NY = dy * InvLen;
-                            NZ = dz * InvLen;
+                            const int32 CenterIdx = (xi + 1) * PaddedNN + (yi + 1) * PaddedN + (zi + 1);
+
+                            const float dx = (float)VoxelsBase[CenterIdx + PaddedNN].Weight - (float)VoxelsBase[CenterIdx - PaddedNN].Weight;
+                            const float dy = (float)VoxelsBase[CenterIdx + PaddedN].Weight - (float)VoxelsBase[CenterIdx - PaddedN].Weight;
+                            const float dz = (float)VoxelsBase[CenterIdx + 1].Weight - (float)VoxelsBase[CenterIdx - 1].Weight;
+
+                            const float LenSq = dx * dx + dy * dy + dz * dz;
+                            if (LenSq >= 1e-6f)
+                            {
+                                const float InvLen = 1.0f / sqrtf(LenSq);
+                                NX = dx * InvLen;
+                                NY = dy * InvLen;
+                                NZ = dz * InvLen;
+                            }
                         }
 
                         const int32 pix = xi + PaddedOffset;
@@ -686,4 +1048,39 @@ void FTransvoxelMesher::GenerateRegularPartial(
 
     //InOut.SurfaceHeights.SetNum(CurVertCount, EAllowShrinking::No);
     InOut.Indices.SetNum(CurIndexCount, EAllowShrinking::No);
+
+    // Shading pass. Whole mesh here, including the triangles the filter above kept: it just
+    // deleted geometry, so the normals the surviving vertices carry describe triangles that are
+    // gone even where the surface itself did not move.
+    const double BenchT1 = FPlatformTime::Seconds();
+    const int32 BenchNewTris = InOut.Indices.Num() / 3 - KeptTriangleCount;
+    const int32 BenchVerts = InOut.Positions.Num();
+
+    if (NormalSource == EVoxelNormalSource::FlatFaceNormal)
+    {
+        ApplyFlatFaceNormals(InOut, KeptTriangleCount * 3);
+    }
+    else if (NormalSource == EVoxelNormalSource::FaceNormal)
+    {
+        ApplyFaceNormals(InOut, 0, 0);
+    }
+
+    const double BenchT2 = FPlatformTime::Seconds();
+    ++GPartialTimings.Calls;
+    GPartialTimings.SweepMs += (BenchT1 - BenchT0) * 1000.0;
+    GPartialTimings.ShadingMs += (BenchT2 - BenchT1) * 1000.0;
+    GPartialTimings.CellsSwept += (int64)ACellX * ACellY * ACellZ;
+    GPartialTimings.KeptTris += KeptTriangleCount;
+    GPartialTimings.NewTris += BenchNewTris;
+    GPartialTimings.Verts += BenchVerts;
+}
+
+FTransvoxelMesher::FPartialTimings FTransvoxelMesher::GetPartialTimings()
+{
+    return GPartialTimings;
+}
+
+void FTransvoxelMesher::ResetPartialTimings()
+{
+    GPartialTimings = FPartialTimings();
 }

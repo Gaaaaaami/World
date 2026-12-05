@@ -265,6 +265,14 @@ void UVoxelGenerator::GenerateChunk(
                 const float W = FMath::Clamp(D * InvScale, -1.f, 1.f);
                 int8 FinalWeight = (FVoxelWeight)FMath::RoundToInt(W * 127.f);
 
+                // A sample that lands exactly on the isosurface (weight 0) makes the surface run
+                // through a grid corner or along a whole grid edge. Four cells then meet on that
+                // edge, each emitting triangles: a genuine local non-manifold (the watertight
+                // self-test reports 4 uses of one edge). Push such samples to the nearest non-zero
+                // weight, which moves the surface by at most half a quantisation step. The Python
+                // reference avoids the same degeneracy by scaling weights (Tools/tv_lod3.py).
+                if (FinalWeight == 0) FinalWeight = (W >= 0.f) ? 1 : -1;
+
    
 
                 OutVoxels[(ix * N + iy) * N + iz].Weight = FinalWeight;

@@ -4,17 +4,119 @@
 #include "CoreMinimal.h"
 #include "VoxelChunkData.h"      // required: the mesher works on FVoxelChunkData
 #include "VoxelMeshData.h"
+#include "VoxelLODUtil.h"        // required: transition mask, face grids, lattice positions
+
+/**
+ * Transvoxel mesher.
+ *
+ * LOD0 is the plain case: regular cells only. A chunk of LOD L > 0 keeps its regular cells
+ * and adds a one-cell-thick slab of transition cells on every face flagged in its
+ * transition mask, so the coarse surface meets the finer chunk on the far side exactly.
+ * The whole policy (window alignment, transition mask, primary/secondary lattice positions,
+ * high-resolution plane weights) is documented in VoxelLODUtil.h and proven watertight by
+ * Tools/tv_lod3.py.
+ *
+ * Positions written to FVoxelMeshData are CHUNK LOCAL; the caller adds the chunk world
+ * origin. ChunkWorldOrigin below is only used where an absolute position is needed for
+ * shading (the colour ramp).
+ *
+ * Shading normals are no longer sampled from the density field: every generation path ends
+ * with a geometry pass that rewrites FVoxelMeshData::Normals from the triangles it just
+ * emitted. See EVoxelNormalSource and the console variable VoxelTerrain.NormalSource.
+ */
+
+/**
+ * Where a chunk mesh takes its shading normals.
+ *
+ * The old source was a central difference of the clamped int8 density field, taken at the
+ * rounded lattice point nearest to a crossing. That field is quantised, it is sampled once
+ * per lattice cell, and it does not describe the triangles it shades: on a smooth slope the
+ * normal steps from cell to cell, which is what a stripe / zebra pattern on screen is made of.
+ * VoxelTerrain.NormalCheck measures the difference on the shipped terrain: the legacy field
+ * disagrees with its own geometry by 1.5 / 3.7 / 7.7 degrees mean at LOD0 / LOD1 / LOD2 (an early
+ * build of that check reported ~140 degrees, but it was comparing against the opposite triangle
+ * winding), and 6.6 percent of the flat mesh edges carried a normal step of 15 degrees or more.
+ */
+enum class EVoxelNormalSource : uint8
+{
+    /**
+     * Default. The normal of a vertex is the area-weighted average of the planes of the
+     * triangles that actually use it, so a stored normal can no longer disagree with its own
+     * geometry. Keeps the shared vertex layout (about two triangles per vertex), so the memory
+     * cost is a second pass over the index buffer.
+     */
+    FaceNormal = 0,
+
+    /**
+     * Literal one-normal-per-triangle shading: every triangle is given its own three vertices,
+     * each carrying that triangle's plane normal. Nothing is smoothed across an edge, which is
+     * the flat / faceted look, at three vertices per triangle instead of the shared two -
+     * about six times the vertex memory, and it also triples the per-vertex vegetation sample.
+     */
+    FlatFaceNormal = 1,
+
+    /**
+     * Legacy behaviour, kept only to A/B the two above: the central difference of the density
+     * field described above.
+     */
+    DensityGradient = 2
+};
+
 class VOXELTERRAIN_API FTransvoxelMesher
 {
 public:
-    // Streaming path: mesh the whole chunk
+    /**
+     * Read / write the normal source of every following meshing call.
+     *
+     * The value lives in the console variable VoxelTerrain.NormalSource (0 / 1 / 2), so it can
+     * be changed from the console or a config file without a rebuild. Chunks that are already
+     * meshed keep their old normals until they are re-meshed - VoxelTerrain.RebuildChunks drops
+     * and re-requests everything that is resident.
+     */
+    static EVoxelNormalSource GetNormalSource();
+    static void SetNormalSource(EVoxelNormalSource InSource);
+
+    /**
+     * Streaming path: the regular cells of a whole chunk.
+     *
+     * @param LOD              LOD of the chunk; a cell edge is VoxelSize << LOD.
+     * @param TransitionMask   Bit per face from VoxelLOD::ComputeTransitionMask; the outer
+     *                         cell layer is scaled (not skipped) on those faces.
+     * @param FineFaces        High-resolution samples of those faces (needed whenever
+     *                         TransitionMask is non-zero; nullptr for LOD0).
+     * @param ChunkWorldOrigin World position of the chunk corner, used for colour only.
+     */
     static void GenerateRegular(const FVoxelChunkData& Chunk,
+        float VoxelSize,
+        int32 LOD,
+        uint8 TransitionMask,
+        const VoxelLOD::FTransitionFaceData* FineFaces,
+        const FVector3f& ChunkWorldOrigin,
+        FVoxelMeshData& Out);
+
+    /**
+     * Transition slab covering face Face of a LOD L chunk (Transvoxel section 4.2 - 4.5).
+     *
+     * Appends to Out; call after GenerateRegular so the slab shares the chunk's vertex pool.
+     * Does nothing when that face has no high-resolution data.
+     *
+     * @param TransitionMask Full mask of the chunk, not just this face: a half-resolution
+     *                       corner position follows the same primary/secondary rule the
+     *                       regular mesher uses for the same lattice point.
+     */
+    static void GenerateTransitionFace(const FVoxelChunkData& Chunk,
+        const VoxelLOD::FTransitionFaceData& FineFaces,
+        int32 Face,
+        uint8 TransitionMask,
         float VoxelSize,
         int32 LOD,
         const FVector3f& ChunkWorldOrigin,
         FVoxelMeshData& Out);
 
-    // Editing path: rebuild only the cell range that changed
+    /**
+     * Editing path: rebuild only the cell range that changed (LOD0 chunks, world-space
+     * positions, in-place vertex cleanup).
+     */
     static void GenerateRegularPartial(
         const FVoxelChunkData& Chunk,
         float VoxelSize,
@@ -22,4 +124,53 @@ public:
         const FIntVector& CellMin,
         const FIntVector& CellMax,
         FVoxelMeshData& InOut);
+
+    /**
+     * Geometry pass: rewrite Mesh.Normals[FirstVertex...] as the area-weighted average of the
+     * planes of the triangles Mesh.Indices[FirstIndex...].
+     *
+     * A triangle votes with its un-normalised plane normal, whose length is twice its area, so a
+     * sliver kept only to close an LOD seam cannot outvote the real triangles around a vertex.
+     * Degenerate (zero-area) triangles vote nothing. The outward side is the one the density
+     * grows towards, which is the side the winding of every path above already renders as the
+     * front side of the surface.
+     *
+     * The two ranges belong together: the triangles from FirstIndex on must only reference
+     * vertices from FirstVertex on. That is how the three generation paths above call it -
+     * GenerateRegular and GenerateRegularPartial recompute the whole mesh (the partial one has
+     * just deleted triangles, so the normals its kept vertices carry are stale), and
+     * GenerateTransitionFace only touches the slab it appended to the shared vertex pool.
+     */
+    static void ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex);
+
+    /**
+     * Flat variant: every triangle in Mesh.Indices[FirstIndex...] gets its own three vertices
+     * carrying its plane normal, and the crossings those triangles used to share are dropped
+     * when nothing else references them any more. Triangles before FirstIndex are left alone,
+     * which keeps an incremental rebuild from splitting the same geometry over and over.
+     */
+    static void ApplyFlatFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex);
+
+    /**
+     * Cost counters for the editing path, summed over every GenerateRegularPartial call since
+     * the last reset. The split that matters is Sweep against Shading: the sweep is proportional
+     * to the edited cell box, the shading pass is proportional to the whole chunk mesh, and a
+     * normal source that recomputes every vertex of a chunk makes an edit cost the same as a
+     * full re-mesh of that chunk. VoxelTerrain.BenchEdit reads these.
+     *
+     * Edits are applied on the game thread, so these are plain fields, not atomics.
+     */
+    struct FPartialTimings
+    {
+        int32   Calls = 0;
+        double  SweepMs = 0.0;      // filter kept triangles + re-mesh of the edited cell box
+        double  ShadingMs = 0.0;    // the ApplyFaceNormals / ApplyFlatFaceNormals pass
+        int64   CellsSwept = 0;
+        int64   KeptTris = 0;
+        int64   NewTris = 0;
+        int64   Verts = 0;
+    };
+
+    static FPartialTimings GetPartialTimings();
+    static void ResetPartialTimings();
 };

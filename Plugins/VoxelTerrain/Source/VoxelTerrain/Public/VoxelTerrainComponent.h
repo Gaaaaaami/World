@@ -8,6 +8,7 @@
 #include "VoxelMeshData.h"
 #include "VoxelChunkData.h"
 #include "VoxelTypes.h"
+#include "VoxelLODUtil.h"
 #include "Engine/VolumeTexture.h" 
 #include "Containers/CircularQueue.h"
 #include "VoxelTerrainComponent.generated.h"
@@ -165,6 +166,20 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     float UnloadDelay = 2.0f;
 
+    /**
+     * Highest LOD streaming is allowed to use. 0 reproduces the single-LOD behaviour.
+     * A LOD L chunk covers a 2^L cube of LOD0 chunks, so this trades triangles for draw
+     * calls in the outer shells. The rules that keep the shells watertight (aligned windows,
+     * fully covered chunks dropped, four finer chunks per transitioned face, per-lattice-point
+     * primary/secondary positions) are documented in VoxelLODUtil.h.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "Max Streaming LOD", ClampMin = "0", ClampMax = "3"))
+    int32 StreamingMaxLOD = 2;
+
+    /** Extra thickness added to every LOD shell, in that shell's own chunk units. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "LOD Shell Thickness", ClampMin = "1", ClampMax = "8"))
+    int32 LODShellChunks = 2;
+
     /** Master switch for the ProceduralMesh collision pool. When off, ProcessCollisionQueue() releases everything. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     bool bGenerateCollision = true;
@@ -255,17 +270,182 @@ public:
         TSharedPtr<FVoxelChunkData> VoxelData,
         int32 Version);
 
+    /**
+     * What a chunk needs from its finer neighbours to be meshed watertight, snapshotted on the
+     * game thread so the worker never touches streaming state.
+     */
+    struct FChunkMeshJob
+    {
+        static constexpr int32 NumFaces = 6;   // VoxelLOD::FaceCount
+
+        /** Bit per face: all four LOD-(L-1) chunks across that face are resident. */
+        uint8 TransitionMask = 0;
+
+        /** Resident finer chunks, deduplicated (one chunk can serve several faces). */
+        TArray<FChunkKey> SourceKeys;
+        TArray<TSharedPtr<FVoxelChunkData>> Sources;
+
+        /** Index into Sources / SourceKeys for the four chunks of each face, -1 when absent. */
+        int32 FaceSource[NumFaces][4];
+
+        FChunkMeshJob()
+        {
+            for (int32 f = 0; f < NumFaces; ++f)
+            {
+                for (int32 i = 0; i < 4; ++i) FaceSource[f][i] = -1;
+            }
+        }
+    };
+
     // Streaming: dispatch one chunk to the background pool
     /**
      * Dispatches one chunk to the thread pool.
      *
      * Background work: UVoxelGenerator::GenerateChunk -> FTransvoxelMesher::GenerateRegular
-     * -> per-vertex world offset + planar UVs + bounds. The resulting mesh and voxel data
-     * are then marshalled back to the game thread and delivered to OnChunkGenerated().
-     * Holds only weak pointers to this component and the generator, so an in-flight task
-     * becomes a no-op if the component dies first.
+     * (+ GenerateTransitionFace for every face of Job) -> per-vertex world offset + planar
+     * UVs + bounds. The resulting mesh and voxel data are then marshalled back to the game
+     * thread and delivered to OnChunkGenerated(). Holds only weak pointers to this component
+     * and the generator, so an in-flight task becomes a no-op if the component dies first.
+     *
+     * @param Job  Transition sources snapshotted on the game thread (null for LOD0).
      */
-    void SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion);
+    void SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion,
+        const TSharedPtr<FChunkMeshJob>& Job = nullptr);
+
+    /**
+     * Builds the transition job of one chunk from the resident voxel cache. Returns false when
+     * a finer chunk it needs is still in flight: meshing before that lands would open a seam
+     * that has to be re-meshed, so the request is simply deferred one tick.
+     */
+    bool BuildChunkMeshJob(const FChunkKey& Key, FChunkMeshJob& OutJob) const;
+
+    /** Re-requests every loaded LOD > 0 chunk whose transition mask has since changed. */
+    void RebuildChunksWithChangedTransitionMask();
+
+    /** Transition mask a chunk would get from the currently resident voxel cache. */
+    uint8 TransitionMaskFor(const FChunkKey& Key) const;
+
+    /** Drops and re-requests loaded LOD > 0 chunks overlapping a LOD0 voxel box (edits). */
+    void InvalidateCoarseChunksInBox(const FIntVector& MinGrid, const FIntVector& MaxGrid);
+    void RequeueChunk(const FChunkKey& Key);
+
+    /**
+     * Drops and re-requests every resident chunk mesh. Debug entry for a change that only
+     * affects chunks meshed after it - VoxelTerrain.NormalSource being the one.
+     */
+    int32 RebuildResidentChunks();
+    /**
+     * Debug: runs the manifold / watertight check over every resident chunk mesh, the same
+     * test Tools/tv_lod3.py runs offline. Also reachable from the console as
+     * VoxelTerrain.SelfTest. Returns the number of problem edges (0 when watertight).
+     */
+    UFUNCTION(BlueprintCallable, Category = "Voxel|Debug")
+    int32 SelfTestWatertight() const;
+
+    /** Same check restricted to chunks with LOD <= MaxLODToCheck (0 = LOD0 only). */
+    int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const;
+
+    /**
+     * How far the resident set is from a settled one, in chunks. Two kinds are counted:
+     *   Missing       - a window cell that nothing meshes: not resident, not requested, not covered
+     *                   by a finer window.
+     *   PendingUnload - a resident chunk its own LOD window no longer wants (outside the window plus
+     *                   the one chunk of slack the unload rule allows), or a coarse chunk that a finer
+     *                   window now covers. Both are kept for `UnloadDelay` seconds before they go.
+     * RunWatertightCheck labels a BROKEN verdict with this, so an unsettled streaming state is not
+     * read as a mesh defect.
+     */
+    int64 CountUnsettledChunks(int32 MaxLODToCheck,
+                               int64 OutMissing[VoxelLOD::MaxLOD + 1] = nullptr,
+                               int64 OutPendingUnload[VoxelLOD::MaxLOD + 1] = nullptr) const;
+
+    /**
+     * Shading-quality pass. For every resident chunk mesh it measures
+     *  - the angle between a stored vertex normal and the area-weighted normal of the geometry
+     *    that actually uses it (a vertex normal that disagrees with its own triangles is what
+     *    produces bands of light and dark on a smooth slope),
+     *  - across every mesh edge: the dihedral of the two faces against the difference of the two
+     *    endpoint normals. Nearly flat geometry with a large normal step is the signature of a
+     *    banded / quantised normal field, which is what a stripe pattern on screen is made of,
+     *  - how many normals are exactly lattice aligned (components 0, 1 or 1/sqrt(3) to 1e-3),
+     *    the fingerprint of a finite difference of clamped int8 densities.
+     */
+    void RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const;
+
+    /** Structural duplicate test: resident chunks sharing volume with finer resident chunks. */
+    int32 RunVolumeOverlapCheck() const;
+
+    /**
+     * Debug: print what the transition layer of one chunk face sees for a window of its 64x64
+     * transition cells - the nine full-resolution plane weights, the 9-bit case, the table class,
+     * the table's edge list and the interpolated world position of every crossing. A crack reported
+     * by RunWatertightCheck can be replayed from this output in Tools/tv_lod3.py.
+     */
+    void DumpTransitionPatch(const FChunkKey& Key, int32 Face,
+        int32 Cu0, int32 Cu1, int32 Cv0, int32 Cv1) const;
+
+    /** Debug: same for a window of a chunk's regular cells (weights, case, class, crossings). */
+    void DumpChunkCells(const FChunkKey& Key, int32 X0, int32 X1, int32 Y0, int32 Y1,
+        int32 Z0, int32 Z1) const;
+
+    /** One queued patch dump, run by StreamTick right after the last scheduled SelfTest run. */
+    struct FDumpRequest
+    {
+        FChunkKey Key;
+        bool bCells = false;
+        int32 Face = 1;
+        int32 U0 = 0, U1 = 0, V0 = 0, V1 = 0;
+        int32 X0 = 0, X1 = 0, Y0 = 0, Y1 = 0, Z0 = 0, Z1 = 0;
+    };
+
+    /** Debug: queue a patch dump to run together with the scheduled SelfTest. */
+    void QueueDumpAfterSelfTest(const FDumpRequest& Request);
+
+    /** Debug: queue a shading-quality pass to run once streaming has settled. */
+    void QueueNormalCheckAfterSelfTest(int32 MaxLodToCheck, int32 DetailReports);
+
+    bool bPendingNormalCheck = false;
+    int32 PendingNormalCheckLod = 2;
+    int32 PendingNormalCheckDetail = 8;
+
+    /** Vertex identity tolerance for the watertight check, in quantisation steps per LOD0 voxel. */
+    int32 SelfTestQuantumPerVoxel = 1024;
+
+    /** Debug: schedule the watertight self-test to run from StreamTick after a delay. */
+    UFUNCTION(BlueprintCallable, Category = "Voxel|Debug")
+    void ScheduleSelfTest(float DelaySeconds, int32 Runs, int32 MaxLodToCheck, int32 DetailReports = 0);
+
+    /**
+     * Debug: queue a move of the view target (the pawn or spectator the streaming anchor follows)
+     * for StreamTick to apply at DueTime.
+     *
+     * Every interesting streaming decision happens as the anchor crosses a chunk boundary - which
+     * coarse chunk is still needed, which finer chunk replaces it, when the slack that kept it alive
+     * stops mattering. A run started from a command line has no way to move a camera, so this is how
+     * the travelling case gets measured. See VoxelTerrain.AutoMoveView.
+     */
+    void AddPendingViewMove(double DueTime, const FVector& Offset);
+
+    /**
+     * Debug: measure what one edit really costs. Carves and fills a sphere brush next to the view target
+     * and reports where the time went - the filter plus re-mesh sweep versus re-deriving the normals of
+     * the touched meshes. See VoxelTerrain.BenchEdit.
+     */
+    void RunBenchEdit(float RadiusWorldUnits, int32 Iterations);
+
+    /** Debug: queue RunBenchEdit() for StreamTick to run at DueTime, so the measurement is taken on a
+     *  world that has actually streamed in instead of at startup, when nothing is resident yet. */
+    void ScheduleBenchEdit(double DueTime, float RadiusWorldUnits, int32 Iterations);
+
+    /** Debug: when true, StreamTick runs the watertight self-test on a timer. */
+    UPROPERTY(EditAnywhere, Category = "Voxel|Debug")
+    bool bAutoSelfTest = false;
+
+    UPROPERTY(EditAnywhere, Category = "Voxel|Debug", meta = (ClampMin = "1"))
+    float AutoSelfTestDelay = 15.f;
+
+    UPROPERTY(EditAnywhere, Category = "Voxel|Debug", meta = (ClampMin = "1"))
+    int32 AutoSelfTestRuns = 3;
 
     // ==================== Data ====================
 
@@ -285,6 +465,36 @@ public:
 
     /** Chunks with an async task in flight; prevents duplicate requests in StreamTick(). */
     TSet<FChunkKey> RequestedChunks;
+
+    /** Debug bookkeeping for bAutoSelfTest / ScheduleSelfTest(). */
+    double SelfTestDueTime = 0.0;
+    int32 AutoSelfTestRunsLeft = 0;
+    int32 SelfTestMaxLOD = VoxelLOD::MaxLOD;
+    int32 SelfTestDetail = 0;
+
+    /** Bench edit queued by VoxelTerrain.BenchEdit with a delay; negative due time means none queued. */
+    double BenchEditDueTime = -1.0;
+    float BenchEditRadius = 300.f;
+    int32 BenchEditIterations = 0;
+
+    /** Windows the streaming pass last built; diagnostics use them to ask the same questions. */
+    TArray<VoxelLOD::FLODWindow> CachedWindows;
+
+    /** Transition mask each resident chunk was meshed with; a change forces a re-mesh. */
+    TMap<FChunkKey, uint8> ChunkTransitionMasks;
+
+    /** Patch dumps queued by VoxelTerrain.AutoDumpPatch / VoxelTerrain.AutoDumpCells. */
+    TArray<FDumpRequest> PendingDumps;
+
+    /** One queued move of the view target, applied by StreamTick once DueTime has passed. */
+    struct FPendingViewMove
+    {
+        double DueTime = 0.0;
+        FVector Offset = FVector::ZeroVector;
+    };
+
+    /** View moves queued by VoxelTerrain.AutoMoveView. */
+    TArray<FPendingViewMove> PendingViewMoves;
 
     //TArray<FChunkKey> PendingPushToSceneProxy;
 

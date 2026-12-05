@@ -6,12 +6,16 @@
 #include "VoxelGenerator.h"
 #include "VoxelChunkData.h"
 #include "TransvoxelMesher.h"
+#include "Transvoxel.h"      // lookup tables, used by the debug patch dumps below
 #include "RenderingThread.h"
 #include "ProceduralMeshComponent.h"
 #include "Materials/Material.h"
 #include "MaterialDomain.h"
 #include "Async/Async.h"
 #include "GameFramework/PlayerController.h"
+#include "HAL/IConsoleManager.h"
+#include "UObject/UObjectIterator.h"
+
 #include "GameFramework/Pawn.h"
 #include "HAL/PlatformTime.h"
 #include "Engine/Texture2D.h"
@@ -60,6 +64,9 @@ void UVoxelTerrainComponent::BeginPlay()
     ChunkCollisionProxies.Reserve(64);
 
     // StreamTick：自然加载/卸载（异步）
+    SelfTestDueTime = FPlatformTime::Seconds() + (double)AutoSelfTestDelay;
+    AutoSelfTestRunsLeft = AutoSelfTestRuns;
+
     TickHandle = FTSTicker::GetCoreTicker().AddTicker(
         FTickerDelegate::CreateWeakLambda(this, [this](float)
             {
@@ -406,53 +413,74 @@ FIntVector UVoxelTerrainComponent::WorldToBaseChunk(const FVector& WorldPos) con
 //    ⭐ 主线程收集 Mods 快照，后台不碰主线程数据
 //    ⭐ 把 ChunkData 一起传回主线程，供 ApplyEdit 缓存
 // ============================================================
-void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion)
+void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion,
+    const TSharedPtr<FChunkMeshJob>& Job)
 {
-    // 主线程：收集 27 个邻居 chunk 的修改数据快照
-    //FVoxelModificationMap ModsSnapshot;
-    //if (ChunkModifications.Num() > 0)
-    //{
-    //    int32 MinX, MaxX, MinY, MaxY, MinZ, MaxZ;
-    //    if (Key.LOD == 0) {
-    //        MinX = Key.X - 1; MaxX = Key.X + 1;
-    //        MinY = Key.Y - 1; MaxY = Key.Y + 1;
-    //        MinZ = Key.Z - 1; MaxZ = Key.Z + 1;
-    //    }
-    //    else {
-    //        int32 S = 1 << Key.LOD;
-    //        MinX = (Key.X * S) - 1; MaxX = ((Key.X + 1) * S);
-    //        MinY = (Key.Y * S) - 1; MaxY = ((Key.Y + 1) * S);
-    //        MinZ = (Key.Z * S) - 1; MaxZ = ((Key.Z + 1) * S);
-    //    }
-
-    //    for (int32 x = MinX; x <= MaxX; ++x)
-    //        for (int32 y = MinY; y <= MaxY; ++y)
-    //            for (int32 z = MinZ; z <= MaxZ; ++z)
-    //                if (const FVoxelModificationMap* M = ChunkModifications.Find(FChunkKey(x, y, z, 0)))
-    //                    ModsSnapshot.Append(*M);
-    //}
-
     TWeakObjectPtr<UVoxelTerrainComponent> WeakThis(this);
     TWeakObjectPtr<UVoxelGenerator> WeakVoxelGenerator(this->VoxelGenerator);
+
+    // Remember which transition state we are meshing with, so StreamTick() can notice when a
+    // finer neighbour appears or is evicted and rebuild the chunk (rule 2 in VoxelLODUtil.h).
+    ChunkTransitionMasks.Add(Key, Job.IsValid() ? Job->TransitionMask : 0);
+
+    // The finer chunks the worker needs were snapshotted on the game thread; the worker only
+    // reads those shared pointers and never touches streaming containers.
     Async(EAsyncExecution::ThreadPool,
-        [WeakThis, WeakVoxelGenerator, Key, CurrentVersion/*, ModsSnapshot = MoveTemp(ModsSnapshot)*/]()
+        [WeakThis, WeakVoxelGenerator, Key, CurrentVersion, Job]()
         {
             if (!WeakVoxelGenerator.IsValid() || !WeakThis.IsValid())
                 return;
 
             FVoxelChunkData ChunkData;
-            WeakVoxelGenerator->GenerateChunk(Key.X, Key.Y, Key.Z, Key.LOD, /*ChunkData.Voxels.GetData()*/ ChunkData);
+            WeakVoxelGenerator->GenerateChunk(Key.X, Key.Y, Key.Z, Key.LOD, ChunkData);
+
+            // ---- high-resolution samples of every transitioned face ----
+            VoxelLOD::FTransitionFaceData Faces;
+            uint8 Mask = 0;
+            if (Job.IsValid())
+            {
+                Mask = Job->TransitionMask;
+                for (int32 Face = 0; Face < VoxelLOD::FaceCount; ++Face)
+                {
+                    if (!(Mask & (1u << Face))) continue;
+
+                    const FVoxelChunkData* Fine[4];
+                    for (int32 i = 0; i < 4; ++i)
+                    {
+                        const int32 Slot = Job->FaceSource[Face][i];
+                        Fine[i] = (Slot >= 0 && Job->Sources.IsValidIndex(Slot))
+                            ? Job->Sources[Slot].Get() : nullptr;
+                    }
+
+                    if (!VoxelLOD::BuildFineFace(Key, Face, Fine, Faces.Face[Face]))
+                    {
+                        // No complete face data: meshing a partial transition layer would tear
+                        // the seam, so this face falls back to the plain regular boundary.
+                        Mask &= (uint8)~(1u << Face);
+                        Faces.Face[Face].Weights.Reset();
+                    }
+                }
+            }
 
             auto MeshData = MakeShared<FVoxelMeshData, ESPMode::ThreadSafe>();
-            const float S = (float)(1 << Key.LOD);
-            const float LODChunkWorldSize = VoxelConfig::ChunkSize * VoxelConfig::VoxelSize * S;
+            const double ChunkWorld = VoxelLOD::ChunkWorldSize(Key.LOD);
             const FVector3f Offset(
-                Key.X * LODChunkWorldSize,
-                Key.Y * LODChunkWorldSize,
-                Key.Z * LODChunkWorldSize);
+                (float)(Key.X * ChunkWorld),
+                (float)(Key.Y * ChunkWorld),
+                (float)(Key.Z * ChunkWorld));
 
+            // Regular cells first, then the transition slab of each transitioned face: both
+            // append to the same vertex pool, which is what makes their shared edges match.
             FTransvoxelMesher::GenerateRegular(
-                ChunkData, VoxelConfig::VoxelSize, Key.LOD, Offset, *MeshData);
+                ChunkData, VoxelConfig::VoxelSize, Key.LOD, Mask, &Faces, Offset, *MeshData);
+
+            for (int32 Face = 0; Face < VoxelLOD::FaceCount; ++Face)
+            {
+                if (!(Mask & (1u << Face))) continue;
+
+                FTransvoxelMesher::GenerateTransitionFace(
+                    ChunkData, Faces, Face, Mask, VoxelConfig::VoxelSize, Key.LOD, Offset, *MeshData);
+            }
 
             constexpr float UVScale = 400.f;
             const int32 NumVerts = MeshData->Positions.Num();
@@ -481,10 +509,293 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
 }
 
 // ============================================================
+// Transition jobs（把"这一格需要哪些更细的邻居"固定成快照，避免 worker 读流送状态）
+// ============================================================
+uint8 UVoxelTerrainComponent::TransitionMaskFor(const FChunkKey& Key) const
+{
+    auto IsResident = [&](const FChunkKey& K)
+    {
+        return ChunkVoxelData.Contains(K);
+    };
+    return VoxelLOD::ComputeTransitionMask(Key, IsResident);
+}
+
+bool UVoxelTerrainComponent::BuildChunkMeshJob(const FChunkKey& Key, FChunkMeshJob& OutJob) const
+{
+    OutJob.TransitionMask = 0;
+    OutJob.SourceKeys.Reset();
+    OutJob.Sources.Reset();
+    for (int32 f = 0; f < VoxelLOD::FaceCount; ++f)
+    {
+        for (int32 i = 0; i < 4; ++i) OutJob.FaceSource[f][i] = -1;
+    }
+
+    if (Key.LOD <= 0) return true;
+
+    OutJob.TransitionMask = TransitionMaskFor(Key);
+
+    // A finer neighbour that is still being generated means this mask is about to change.
+    // Meshing now would open a seam that has to be rebuilt; waiting one tick is cheaper.
+    for (int32 Face = 0; Face < VoxelLOD::FaceCount; ++Face)
+    {
+        FChunkKey Fine[4];
+        VoxelLOD::FineFaceChunks(Key, Face, Fine);
+        for (int32 i = 0; i < 4; ++i)
+        {
+            if (RequestedChunks.Contains(Fine[i])) return false;
+        }
+    }
+
+    for (int32 Face = 0; Face < VoxelLOD::FaceCount; ++Face)
+    {
+        if (!(OutJob.TransitionMask & (1u << Face))) continue;
+
+        FChunkKey Fine[4];
+        VoxelLOD::FineFaceChunks(Key, Face, Fine);
+
+        for (int32 i = 0; i < 4; ++i)
+        {
+            const TSharedPtr<FVoxelChunkData>* Found = ChunkVoxelData.Find(Fine[i]);
+            if (!Found || !Found->IsValid())
+            {
+                OutJob.TransitionMask &= (uint8)~(1u << Face);
+                continue;
+            }
+
+            // One finer chunk can serve several faces of the same coarse chunk.
+            int32 Slot = -1;
+            for (int32 s = 0; s < OutJob.SourceKeys.Num(); ++s)
+            {
+                if (OutJob.SourceKeys[s] == Fine[i]) { Slot = s; break; }
+            }
+            if (Slot < 0)
+            {
+                Slot = OutJob.SourceKeys.Num();
+                OutJob.SourceKeys.Add(Fine[i]);
+                OutJob.Sources.Add(*Found);
+            }
+
+            OutJob.FaceSource[Face][i] = Slot;
+        }
+    }
+
+    return true;
+}
+
+void UVoxelTerrainComponent::RequeueChunk(const FChunkKey& Key)
+{
+    if (RequestedChunks.Contains(Key)) return;
+
+    // Build the replacement first: if the finer sources are still in flight, keep the mesh we
+    // already have and let the next tick try again, instead of leaving a hole for a frame.
+    TSharedPtr<FChunkMeshJob> Job;
+    if (Key.LOD > 0)
+    {
+        Job = MakeShared<FChunkMeshJob>();
+        if (!BuildChunkMeshJob(Key, *Job))
+        {
+            return;
+        }
+    }
+
+    ChunkMeshes.Remove(Key);
+    ChunkVoxelData.Remove(Key);
+    ChunkTransitionMasks.Remove(Key);
+    ChunkLastActiveTime.Add(Key, FPlatformTime::Seconds());
+
+    RemoveCollisionForChunk(Key);
+
+    FVoxelSceneProxy* Proxy = static_cast<FVoxelSceneProxy*>(SceneProxy);
+    if (Proxy)
+    {
+        ENQUEUE_RENDER_COMMAND(RemoveVoxelChunk)(
+            [Proxy, Key](FRHICommandListImmediate& RHICmdList)
+            {
+                Proxy->RemoveChunk_RenderThread(RHICmdList, Key);
+            });
+    }
+
+    const int32 NewVersion = ChunkVersions.FindOrAdd(Key) + 1;
+    RequestedChunks.Add(Key);
+    SpawnChunkAsyncTask(Key, NewVersion, Job);
+}
+
+int32 UVoxelTerrainComponent::RebuildResidentChunks()
+{
+    // Copy the keys first: RequeueChunk removes the entry it is handed.
+    TArray<FChunkKey> Keys;
+    Keys.Reserve(ChunkMeshes.Num());
+    for (const TPair<FChunkKey, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe>>& Pair : ChunkMeshes)
+    {
+        Keys.Add(Pair.Key);
+    }
+
+    int32 Rebuilt = 0;
+    for (const FChunkKey& Key : Keys)
+    {
+        if (RequestedChunks.Contains(Key)) continue;   // already being rebuilt
+        RequeueChunk(Key);
+        ++Rebuilt;
+    }
+    return Rebuilt;
+}
+
+void UVoxelTerrainComponent::ScheduleSelfTest(float DelaySeconds, int32 Runs, int32 MaxLodToCheck, int32 DetailReports)
+{
+    SelfTestDetail = FMath::Clamp(DetailReports, 0, 64);
+    bAutoSelfTest = true;
+    SelfTestMaxLOD = FMath::Clamp(MaxLodToCheck, 0, VoxelLOD::MaxLOD);
+    AutoSelfTestDelay = FMath::Max(1.f, DelaySeconds);
+    AutoSelfTestRuns = FMath::Max(1, Runs);
+    AutoSelfTestRunsLeft = AutoSelfTestRuns;
+    SelfTestDueTime = FPlatformTime::Seconds() + (double)AutoSelfTestDelay;
+
+    UE_LOG(LogVoxelTerrain, Display, TEXT("SelfTest: scheduled %d run(s) in %.1f s"),
+        AutoSelfTestRuns, AutoSelfTestDelay);
+}
+
+void UVoxelTerrainComponent::AddPendingViewMove(double DueTime, const FVector& Offset)
+{
+    FPendingViewMove Move;
+    Move.DueTime = DueTime;
+    Move.Offset = Offset;
+    PendingViewMoves.Add(Move);
+}
+
+void UVoxelTerrainComponent::ScheduleBenchEdit(double DueTime, float RadiusWorldUnits, int32 Iterations)
+{
+    BenchEditDueTime = DueTime;
+    BenchEditRadius = FMath::Clamp(RadiusWorldUnits, 50.0f, 2000.0f);
+    BenchEditIterations = FMath::Clamp(Iterations, 1, 64);
+
+    UE_LOG(LogVoxelTerrain, Display, TEXT("BenchEdit: scheduled %d edit pair(s) of radius %.0f cm in %.1f s"),
+        BenchEditIterations, BenchEditRadius, BenchEditDueTime - FPlatformTime::Seconds());
+}
+
+// What one edit costs: ApplyEdit touches the chunks a brush overlaps and re-meshes only the cells the
+// brush reached, so the interesting split is between the sweep itself (density filter + re-cutting those
+// cells) and re-deriving the normals of the mesh it just rebuilt. The second one depends on the normal
+// source: FlatFaceNormal reshades only the triangles the sweep appended, while FaceNormal rewalks every
+// triangle of every chunk the brush touched, which is the cost this measures.
+void UVoxelTerrainComponent::RunBenchEdit(float RadiusWorldUnits, int32 Iterations)
+{
+    const float Radius = FMath::Clamp(RadiusWorldUnits, 50.0f, 2000.0f);
+    const int32 Steps = FMath::Clamp(Iterations, 1, 64);
+
+    UWorld* World = GetWorld();
+
+    FVector At = GetComponentLocation();
+    if (World)
+    {
+        if (APlayerController* PC = World->GetFirstPlayerController())
+        {
+            if (APawn* Pawn = PC->GetPawnOrSpectator())
+            {
+                At = Pawn->GetActorLocation();
+            }
+        }
+    }
+    At.Z -= 150.0f;
+
+    FTransvoxelMesher::ResetPartialTimings();
+    const double T0 = FPlatformTime::Seconds();
+
+    int32 Edits = 0;
+    for (int32 i = 0; i < Steps; ++i)
+    {
+        // A fresh spot per iteration, so every edit really changes the density instead
+        // of writing the same weights over the same cells twice.
+        const FVector Spot = At + FVector((float)(i % 4) * 600.0f, (float)(i / 4) * 600.0f, 0.0f);
+        ApplyEdit(Spot, Radius, false);
+        ApplyEdit(Spot, Radius, true);
+        Edits += 2;
+    }
+
+    const double Elapsed = (FPlatformTime::Seconds() - T0) * 1000.0;
+    const FTransvoxelMesher::FPartialTimings P = FTransvoxelMesher::GetPartialTimings();
+    const double Rebuilt = P.SweepMs + P.ShadingMs;
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("BenchEdit: %d edits of radius %.0f cm around (%.0f, %.0f, %.0f), normal source %d."),
+        Edits, Radius, At.X, At.Y, At.Z, (int32)FTransvoxelMesher::GetNormalSource());
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("  partial re-mesh calls=%d  cells swept=%lld  triangles kept=%lld  appended=%lld  vertices=%lld"),
+        P.Calls, P.CellsSwept, P.KeptTris, P.NewTris, P.Verts);
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("  filter + re-mesh %.1f ms  shading %.1f ms (%.1f%% of the re-mesh)  re-mesh total %.1f ms  all edits %.1f ms  (%.1f ms per edit)"),
+        P.SweepMs, P.ShadingMs, Rebuilt > 0.0 ? 100.0 * P.ShadingMs / Rebuilt : 0.0,
+        Rebuilt, Elapsed, Edits ? Elapsed / (double)Edits : 0.0);
+}
+
+void UVoxelTerrainComponent::RebuildChunksWithChangedTransitionMask()
+{
+    if (StreamingMaxLOD <= 0) return;
+
+    TArray<FChunkKey> Rebuild;
+    for (const auto& Pair : ChunkMeshes)
+    {
+        const FChunkKey& Key = Pair.Key;
+        if (Key.LOD <= 0) continue;
+        if (RequestedChunks.Contains(Key)) continue;
+
+        const uint8 Now = TransitionMaskFor(Key);
+        const uint8* Stored = ChunkTransitionMasks.Find(Key);
+        if (Stored && *Stored == Now) continue;
+
+        Rebuild.Add(Key);
+    }
+
+    for (const FChunkKey& Key : Rebuild)
+    {
+        RequeueChunk(Key);
+    }
+}
+
+void UVoxelTerrainComponent::InvalidateCoarseChunksInBox(const FIntVector& MinGrid, const FIntVector& MaxGrid)
+{
+    if (StreamingMaxLOD <= 0) return;
+
+    // A coarse chunk samples the finer lattice through the halo of the LOD0 chunks it borders,
+    // so an edit inside a LOD0 box also invalidates the coarse shells touching that box.
+    TArray<FChunkKey> Rebuild;
+    for (const auto& Pair : ChunkMeshes)
+    {
+        const FChunkKey& Key = Pair.Key;
+        if (Key.LOD <= 0) continue;
+
+        // Both boxes in LOD0 voxels: L0Origin / L0End convert a chunk key to that space.
+        const int32 X0 = VoxelLOD::L0Origin(Key, 0), X1 = VoxelLOD::L0End(Key, 0) - 1;
+        const int32 Y0 = VoxelLOD::L0Origin(Key, 1), Y1 = VoxelLOD::L0End(Key, 1) - 1;
+        const int32 Z0 = VoxelLOD::L0Origin(Key, 2), Z1 = VoxelLOD::L0End(Key, 2) - 1;
+
+        const bool bOverlap =
+            (X0 <= MaxGrid.X + 1 && MinGrid.X - 1 <= X1) &&
+            (Y0 <= MaxGrid.Y + 1 && MinGrid.Y - 1 <= Y1) &&
+            (Z0 <= MaxGrid.Z + 1 && MinGrid.Z - 1 <= Z1);
+
+        if (bOverlap) Rebuild.Add(Key);
+    }
+
+    for (const FChunkKey& Key : Rebuild)
+    {
+        RequeueChunk(Key);
+    }
+}
+
+// ============================================================
 // StreamTick（自然加载/卸载，异步，走 tick 没问题）
 // ============================================================
 void UVoxelTerrainComponent::StreamTick_Implementation()
 {
+    // One-shot trace: proves the streaming ticker is alive (useful when validating from a command line).
+    static bool bLoggedFirstTick = false;
+    if (!bLoggedFirstTick)
+    {
+        bLoggedFirstTick = true;
+        UE_LOG(LogVoxelTerrain, Display, TEXT("StreamTick: first tick (LOD0 radius %d x %d chunks, MaxLOD=%d, shell=%d, resident chunks=%d)"),
+            LOD0RadiusChunksXY, LOD0RadiusChunksZ, StreamingMaxLOD, LODShellChunks, ChunkMeshes.Num());
+    }
+
     UWorld* World = GetWorld();
     if (!World) return;
 
@@ -494,107 +805,298 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
     APawn* Pawn = PC->GetPawnOrSpectator();
     if (!Pawn) return;
 
+    // View moves queued by VoxelTerrain.AutoMoveView. Streaming is normally judged on a settled
+    // world, which is the easy case: every window has been served and everything past its unload
+    // delay is already gone. A camera that keeps moving is where the unload slack and the coverage
+    // rule can disagree, and a command line run cannot press keys, so the move is queued here and
+    // applied on the game thread before this tick reads the anchor.
+    if (PendingViewMoves.Num() > 0)
+    {
+        const double MoveNow = FPlatformTime::Seconds();
+        for (int32 iMove = PendingViewMoves.Num() - 1; iMove >= 0; --iMove)
+        {
+            if (PendingViewMoves[iMove].DueTime > MoveNow) continue;
+
+            const FVector Offset = PendingViewMoves[iMove].Offset;
+            PendingViewMoves.RemoveAt(iMove);
+
+            Pawn->AddActorWorldOffset(Offset, true);
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("VoxelTerrain.AutoMoveView: view target moved by (%.0f, %.0f, %.0f) cm to (%.0f, %.0f, %.0f)."),
+                Offset.X, Offset.Y, Offset.Z,
+                Pawn->GetActorLocation().X, Pawn->GetActorLocation().Y, Pawn->GetActorLocation().Z);
+        }
+    }
+
     const FVector CamLoc = Pawn->GetActorLocation();
     const double Now = FPlatformTime::Seconds();
 
-    //FlushPendingPushToSceneProxy();
-
-    // ============ 加载候选收集 ============
-    struct FLoadCandidate
-    {
-        float     DistSq = 0.f;
-        FChunkKey Key;
-    };
-    TArray<FLoadCandidate> Candidates;
-    Candidates.Reserve(1024);
-
-    const float BaseChunkSize = VoxelConfig::ChunkSize * VoxelConfig::VoxelSize;
     const FIntVector Base = WorldToBaseChunk(CamLoc);
+    const int32 MaxLod = FMath::Clamp(StreamingMaxLOD, 0, VoxelLOD::MaxLOD);
 
-    const int32 RadiusChunkXY = LOD0RadiusChunksXY;
-    const int32 RadiusChunkZ = LOD0RadiusChunksZ;
+    // ============ LOD windows (aligned so coverage cannot cut a coarser chunk in half) ============
+    // Windows[L] is expressed in LOD-L chunk indices, relative to the camera's LOD-L chunk.
+    TArray<VoxelLOD::FLODWindow> Windows;
+    VoxelLOD::BuildLODWindows(
+        FIntVector(LOD0RadiusChunksXY, LOD0RadiusChunksXY, LOD0RadiusChunksZ),
+        FMath::Max(1, LODShellChunks), MaxLod, Windows);
 
-    for (int32 dx = -RadiusChunkXY; dx <= RadiusChunkXY; ++dx)
+    const int32 CameraChunk[3] =
     {
-        for (int32 dy = -RadiusChunkXY; dy <= RadiusChunkXY; ++dy)
+        VoxelLOD::FloorDiv(Base.X, 1),
+        VoxelLOD::FloorDiv(Base.Y, 1),
+        VoxelLOD::FloorDiv(Base.Z, 1)
+    };
+
+    for (VoxelLOD::FLODWindow& W : Windows)
+    {
+        const int32 S = VoxelLOD::CoveredBaseChunks(W.LOD);
+        for (int32 a = 0; a < 3; ++a)
         {
-            for (int32 dz = -RadiusChunkZ; dz <= RadiusChunkZ; ++dz)
+            const int32 CameraAtThisLOD = VoxelLOD::FloorDiv(CameraChunk[a], S);
+            W.Lo[a] += CameraAtThisLOD;
+            W.Hi[a] += CameraAtThisLOD;
+        }
+
+        // Coverage is decided in absolute chunk indices, which is why this alignment cannot live in
+        // BuildLODWindows: a LOD-L window is grown to a multiple of 2^(MaxLod-L). Without it a window
+        // bound can fall in the middle of a coarser chunk, which then stays resident (it is not
+        // covered) while its finer children get meshed on top of it - the overlap the checks report.
+        VoxelLOD::AlignWindowForCoverage(W, MaxLod);
+    }
+
+    // Only the absolute windows belong here: RunVolumeOverlapCheck compares them against chunk keys.
+    CachedWindows = Windows;
+
+    // Periodic streaming diagnostic: what the windows demand versus what is actually resident.
+    static double DiagDueTime = 0.0;
+    if (Now >= DiagDueTime)
+    {
+        DiagDueTime = Now + 5.0;
+
+        for (const VoxelLOD::FLODWindow& W : Windows)
+        {
+            int64 Cells = 0;
+            int64 Covered = 0;
+            int64 Resident = 0;
+
+            for (int32 X = W.Lo[0]; X < W.Hi[0]; ++X)
             {
-                FChunkKey Key(Base.X + dx, Base.Y + dy, Base.Z + dz, 0);
-
-                if (ChunkMeshes.Contains(Key))
+                for (int32 Y = W.Lo[1]; Y < W.Hi[1]; ++Y)
                 {
-                    ChunkLastActiveTime.FindOrAdd(Key) = Now;
-                    continue;
+                    for (int32 Z = W.Lo[2]; Z < W.Hi[2]; ++Z)
+                    {
+                        const FChunkKey K(X, Y, Z, W.LOD);
+                        ++Cells;
+                        if (ChunkMeshes.Contains(K)) ++Resident;
+                        else if (VoxelLOD::IsCoveredByFiner(K, Windows)) ++Covered;
+                    }
                 }
-
-                if (RequestedChunks.Contains(Key)) continue;
-
-                const FVector Center(
-                    (Key.X + 0.5f) * BaseChunkSize,
-                    (Key.Y + 0.5f) * BaseChunkSize,
-                    (Key.Z + 0.5f) * BaseChunkSize);
-
-                Candidates.Add({ (float)FVector::DistSquared(Center, CamLoc), Key });
             }
+
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("StreamDiag LOD%d: window [%d..%d)x[%d..%d)x[%d..%d) align=%d cells=%lld covered-by-finer=%lld need=%lld resident=%lld"),
+                W.LOD, W.Lo[0], W.Hi[0], W.Lo[1], W.Hi[1], W.Lo[2], W.Hi[2],
+                VoxelLOD::CoverageAlignment(W.LOD, MaxLod),
+                Cells, Covered, Cells - Covered, Resident);
         }
     }
 
     const float SpeedSq = Pawn->GetVelocity().SizeSquared();
-    int32 MaxRequestsPerTick = 8;
-    if (SpeedSq > 4000000.f)   MaxRequestsPerTick = 16;
-    if (SpeedSq > 10000000.f)  MaxRequestsPerTick = 24;
+    // One tick is 0.16 s. Filling the coarse shells matters as much as filling LOD0: a half
+    // filled window leaves holes that the watertight check counts as cracks.
+    int32 MaxRequestsPerTick = 12;
+    if (SpeedSq > 4000000.f)   MaxRequestsPerTick = 24;
+    if (SpeedSq > 10000000.f)  MaxRequestsPerTick = 40;
 
-    if (Candidates.Num() > 0)
+    // ============ 加载候选：从最细的窗口往外地扫 ============
+    struct FLoadCandidate
     {
-        if (Candidates.Num() > MaxRequestsPerTick)
+        float     DistSq = 0.f;
+        int32     Priority = 0;   // 1 = child of a coarser chunk that is already resident or requested
+        FChunkKey Key;
+    };
+
+    for (int32 L = 0; L < Windows.Num(); ++L)
+    {
+        const VoxelLOD::FLODWindow& W = Windows[L];
+        const double ChunkWorld = VoxelLOD::ChunkWorldSize(L);
+
+        TArray<FLoadCandidate> Candidates;
+        Candidates.Reserve(512);
+
+        for (int32 X = W.Lo[0]; X < W.Hi[0]; ++X)
         {
-            Candidates.Sort([](const FLoadCandidate& A, const FLoadCandidate& B)
+            for (int32 Y = W.Lo[1]; Y < W.Hi[1]; ++Y)
+            {
+                for (int32 Z = W.Lo[2]; Z < W.Hi[2]; ++Z)
                 {
-                    return A.DistSq < B.DistSq;
-                });
+                    const FChunkKey Key(X, Y, Z, L);
+
+                    if (ChunkMeshes.Contains(Key))
+                    {
+                        ChunkLastActiveTime.FindOrAdd(Key) = Now;
+                        continue;
+                    }
+
+                    if (RequestedChunks.Contains(Key)) continue;
+
+                    // Rule 1: a coarse chunk only exists where the finer window stops covering it.
+                    if (VoxelLOD::IsCoveredByFiner(Key, Windows)) continue;
+
+                    const FVector Center(
+                        (float)((Key.X + 0.5) * ChunkWorld),
+                        (float)((Key.Y + 0.5) * ChunkWorld),
+                        (float)((Key.Z + 0.5) * ChunkWorld));
+
+                    // A finer chunk inside a volume a coarser chunk still meshes is the only way that
+                    // coarse chunk can be released (the unload rule waits for every child to exist), so
+                    // those requests go first. Otherwise both meshes cover the same volume until the
+                    // window happens to be filled by distance order, which is what the overlap check
+                    // reports.
+                    int32 Priority = 0;
+                    if (L + 1 < Windows.Num())
+                    {
+                        const FChunkKey Parent(
+                            VoxelLOD::FloorDiv(X, 2),
+                            VoxelLOD::FloorDiv(Y, 2),
+                            VoxelLOD::FloorDiv(Z, 2),
+                            L + 1);
+                        if (ChunkMeshes.Contains(Parent) || RequestedChunks.Contains(Parent)) Priority = 1;
+                    }
+
+                    Candidates.Add({ (float)FVector::DistSquared(Center, CamLoc), Priority, Key });
+                }
+            }
         }
 
-        const int32 Count = FMath::Min(Candidates.Num(), MaxRequestsPerTick);
+        if (Candidates.Num() == 0) continue;
+
+        Candidates.Sort([](const FLoadCandidate& A, const FLoadCandidate& B)
+            {
+                if (A.Priority != B.Priority) return A.Priority > B.Priority;
+                return A.DistSq < B.DistSq;
+            });
+
+        // Coarse shells are cheap, so they get their own slice of the per-tick budget.
+        const int32 Budget = (L == 0) ? MaxRequestsPerTick : FMath::Max(8, MaxRequestsPerTick);
+        const int32 Count = FMath::Min(Candidates.Num(), Budget);
+
         for (int32 i = 0; i < Count; ++i)
         {
             const FChunkKey& Key = Candidates[i].Key;
+
+            TSharedPtr<FChunkMeshJob> Job;
+            if (Key.LOD > 0)
+            {
+                Job = MakeShared<FChunkMeshJob>();
+                if (!BuildChunkMeshJob(Key, *Job))
+                {
+                    continue;   // finer neighbour still in flight, retry next tick
+                }
+            }
+
             RequestedChunks.Add(Key);
-            const int32 CurrentVersion = ChunkVersions.FindRef(Key);
-            SpawnChunkAsyncTask(Key, CurrentVersion);
+            const int32 CurrentVersion = ChunkVersions.FindOrAdd(Key);
+            SpawnChunkAsyncTask(Key, CurrentVersion, Job);
         }
     }
 
-    // ============ 卸载 ============
-    const float UnloadRadiusXY = (LOD0RadiusChunksXY + 1) * BaseChunkSize;
-    const float UnloadRadiusZ = (LOD0RadiusChunksZ + 1) * BaseChunkSize;
+    // ============ 卸载：掉出自己那一级的窗口（放宽一格）超过 UnloadDelay 才回收 ============
+    LocalBounds = FBox(ForceInit);
+
+    // A coarse chunk that the finer window now covers completely is redundant. It still has to
+    // stay until the finer chunks around it are actually there, otherwise we would punch a hole.
+    auto FinerChunksPresent = [&](const FChunkKey& Key) -> bool
+    {
+        if (Key.LOD <= 0) return false;
+
+        for (int32 dx = 0; dx < 2; ++dx)
+        {
+            for (int32 dy = 0; dy < 2; ++dy)
+            {
+                for (int32 dz = 0; dz < 2; ++dz)
+                {
+                    const FChunkKey Fine(Key.X * 2 + dx, Key.Y * 2 + dy, Key.Z * 2 + dz, Key.LOD - 1);
+                    if (!ChunkMeshes.Contains(Fine) && !RequestedChunks.Contains(Fine)) return false;
+                }
+            }
+        }
+        return true;
+    };
 
     TArray<FChunkKey> ToUnload;
     for (auto& Pair : ChunkMeshes)
     {
         const FChunkKey& Key = Pair.Key;
-        
 
-        const FVector ChunkCenter(
-            (Key.X + 0.5f) * BaseChunkSize,
-            (Key.Y + 0.5f) * BaseChunkSize,
-            (Key.Z + 0.5f) * BaseChunkSize);
+        const int32 L = FMath::Clamp(Key.LOD, 0, Windows.Num() - 1);
+        const VoxelLOD::FLODWindow& W = Windows[L];
 
-        const FVector AbsDelta = (ChunkCenter - CamLoc).GetAbs();
+        bool bInsideWindow = true;
+        bool bStrictlyInside = true;
+        for (int32 a = 0; a < 3; ++a)
+        {
+            const int32 Idx = VoxelLOD::AxisIndex(Key, a);
+            // Tested before the slack test below, which may break out of the loop: a chunk that is outside
+            // the window at all is never "strictly inside" it.
+            if (Idx < W.Lo[a] || Idx >= W.Hi[a]) bStrictlyInside = false;
+            if (Idx < W.Lo[a] - 1 || Idx >= W.Hi[a] + 1) { bInsideWindow = false; break; }
+        }
 
-        const bool bKeep =
-            AbsDelta.X < UnloadRadiusXY &&
-            AbsDelta.Y < UnloadRadiusXY &&
-            AbsDelta.Z < UnloadRadiusZ;
-        if (bKeep) {
-            LocalBounds += Pair.Value->Bounds;
+        // The one chunk of unload slack is a thrash guard. A chunk kept only by that slack can be a child of
+        // a coarser chunk whose own window still wants it - the two meshes then cover the same volume, and the
+        // parent is only released once every child exists, so slack is not allowed to survive a resident
+        // parent. Slack that has no resident parent only lasts UnloadDelay (see the idle timer below).
+        //
+        // This applies at LOD0 as well: after the view moves, the row of LOD0 chunks left over in the one
+        // chunk of slack keeps meshing ground that its LOD1 parent already covers (the overlap check counts
+        // it as a partial overlap), and because a window only ever requests cells strictly inside itself,
+        // the neighbours that row would need to stay continuous are never requested - so the same stub is
+        // also where the watertight check finds its cracks. Dropping a slack-only child is safe: the parent
+        // covers its volume, and coverage alignment means a transitioned face group can never contain such
+        // a child (a group spans indices {2k, 2k+1} while a slack cell sits at Lo-1 or Hi, which are odd),
+        // so no seam loses half its backing. RebuildChunksWithChangedTransitionMask re-meshes any parent
+        // whose mask changes as a result.
+        bool bInsideResidentParent = false;
+        if (!bStrictlyInside && Key.LOD + 1 < Windows.Num())
+        {
+            const FChunkKey Parent(
+                VoxelLOD::FloorDiv(Key.X, 2),
+                VoxelLOD::FloorDiv(Key.Y, 2),
+                VoxelLOD::FloorDiv(Key.Z, 2),
+                Key.LOD + 1);
+            bInsideResidentParent = ChunkMeshes.Contains(Parent);
+        }
+
+        // Rule 1 on the way out as well: keeping a covered coarse chunk meshes the same volume
+        // twice, which is what the watertight check reports as an overlap.
+        if (VoxelLOD::IsCoveredByFiner(Key, Windows) && FinerChunksPresent(Key))
+        {
+            ToUnload.Add(Key);
             continue;
         }
+
+        // Strictly inside its own window: keep unconditionally. Kept only by the one chunk of slack: keep it
+        // while it was actually needed recently, otherwise reclaim it. A slack shell that never expires is a
+        // permanent ring of meshed ground outside every window; at the outermost LOD there is no coarser
+        // parent to take the volume over, so such a ring survives every tick forever, which both wastes
+        // triangles and stops the outer skin of the resident set from being a box - the watertight check then
+        // counts the open faces at the edge of the streamed region as cracks, because they are no longer on
+        // the skin of the set it is looking at.
+        if (bInsideWindow && bStrictlyInside && !bInsideResidentParent)
+        {
+            if (Pair.Value.IsValid() && Pair.Value->Bounds.IsValid) LocalBounds += Pair.Value->Bounds;
+            continue;
+        }
+
+        // Anything else - slack-only, or already beyond the slack - is decided by the idle timer, so a window
+        // that jitters back over the chunk does not pay for a second generation.
         if (const double* LastTime = ChunkLastActiveTime.Find(Key))
         {
             if (Now - *LastTime < UnloadDelay)
             {
-                LocalBounds += Pair.Value->Bounds;
+                if (Pair.Value.IsValid() && Pair.Value->Bounds.IsValid) LocalBounds += Pair.Value->Bounds;
                 continue;
             }
         }
@@ -607,8 +1109,8 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         ChunkMeshes.Remove(Key);
         ChunkVoxelData.Remove(Key);   // ⭐ 清理体素缓存
         ChunkLastActiveTime.Remove(Key);
+        ChunkTransitionMasks.Remove(Key);
         RequestedChunks.Remove(Key);
-        //PendingPushToSceneProxy.Remove(Key);
         ChunkVersions.Remove(Key);
 
         RemoveCollisionForChunk(Key);
@@ -624,24 +1126,57 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         }
     }
 
-    //if (ToUnload.Num() > 0)
-    //{
-    //    LocalBounds = FBox(ForceInit);
-    //    for (const auto& Pair : ChunkMeshes)
-    //    {
-    //        if (Pair.Value.IsValid() && Pair.Value->Bounds.IsValid)
-    //            LocalBounds += Pair.Value->Bounds;
-    //    }
-    //    bBoundsDirty = true;
-    //}
+    if (BenchEditIterations > 0 && Now >= BenchEditDueTime)
+    {
+        const float BenchRadius = BenchEditRadius;
+        const int32 BenchSteps = BenchEditIterations;
+        BenchEditIterations = 0;
+        BenchEditDueTime = -1.0;
+        RunBenchEdit(BenchRadius, BenchSteps);
+    }
 
-    //if (bBoundsDirty)
-    //{
-    //    bBoundsDirty = false;
-    //    UpdateBounds();
-    //    MarkRenderTransformDirty();
-    //}
+    if (bAutoSelfTest && AutoSelfTestRunsLeft > 0 && Now >= SelfTestDueTime)
+    {
+        UE_LOG(LogVoxelTerrain, Display, TEXT("SelfTest: auto run, %d left, resident chunks=%d"),
+            AutoSelfTestRunsLeft, ChunkMeshes.Num());
+        RunVolumeOverlapCheck();
+        for (int32 L = 0; L <= SelfTestMaxLOD; ++L)
+        {
+            RunWatertightCheck(L, SelfTestDetail);
+        }
+        --AutoSelfTestRunsLeft;
+        SelfTestDueTime = Now + 6.0;
 
+        // Queued patch dumps run once, after the last self-test pass, so they see the same settled
+        // chunk set the watertight report was measured on.
+        if (AutoSelfTestRunsLeft <= 0 && (PendingDumps.Num() > 0 || bPendingNormalCheck))
+        {
+            for (const FDumpRequest& Request : PendingDumps)
+            {
+                if (Request.bCells)
+                {
+                    DumpChunkCells(Request.Key, Request.X0, Request.X1, Request.Y0, Request.Y1,
+                        Request.Z0, Request.Z1);
+                }
+                else
+                {
+                    DumpTransitionPatch(Request.Key, Request.Face, Request.U0, Request.U1,
+                        Request.V0, Request.V1);
+                }
+            }
+            PendingDumps.Reset();
+
+            if (bPendingNormalCheck)
+            {
+                bPendingNormalCheck = false;
+                RunNormalCheck(PendingNormalCheckLod, PendingNormalCheckDetail);
+            }
+        }
+    }
+
+    // A finer neighbour appearing or disappearing changes a coarse chunk's transition mask; the
+    // chunk has to be re-meshed, otherwise the slab and the regular cells disagree.
+    RebuildChunksWithChangedTransitionMask();
 }
 
 // ============================================================
@@ -1049,6 +1584,10 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
             }
         }
     }
+
+    // Coarse shells meet this region through the halo of the LOD0 chunks just edited, so the
+    // high-resolution plane data a neighbouring transition layer was built from is now stale.
+    InvalidateCoarseChunksInBox(MinGrid, MaxGrid);
 }
 
 
@@ -1618,3 +2157,1817 @@ void UVoxelTerrainComponent::ReturnHISM(UHierarchicalInstancedStaticMeshComponen
     HISMPool.Add(HISM); // 放回池子
 }
 
+// ============================================================
+// SelfTestWatertight
+//
+// Debug mirror of the offline proof in Tools/tv_lod3.py::check(): it walks every resident
+// chunk mesh, i.e. the union of the LOD0 window and all coarse shells, and counts each
+// undirected triangle edge. Inside the loaded region a manifold surface uses every edge
+// exactly twice, once in each direction. Anything else is a crack (count 1), an overlap
+// (count > 2) or a winding mismatch (twice, same direction).
+//
+// Edges whose two endpoints both sit on the outer skin of the loaded region are skipped:
+// there is no neighbour beyond the streaming window yet, so an open edge there is expected.
+// Positions are compared on a fixed quantum (1/1024 of a voxel); vertices shared between a
+// coarse chunk and its finer neighbours are produced by two different code paths, and a
+// genuine seam mismatch shows up as a much larger distance than that quantum.
+// ============================================================
+
+namespace
+{
+    /**
+     * Quantized world position used as an edge endpoint key, stored as steps from the corner of
+     * the checked region rather than as absolute world coordinates.
+     *
+     * The edge map is by far the largest allocation this check makes - tens of millions of
+     * entries - and TSparseArray doubles its storage when it runs out of slots, so the peak sits
+     * near twice what the entries themselves need. With 64-bit coordinates an entry is 56 bytes
+     * and a LOD<=2 pass over a NormalSource 1 world grew the map by 1235 MiB in a single step and
+     * hit the page file limit. The same positions as 32-bit region-relative steps cost 32 bytes:
+     * a 2.5 km region at the strict 1/1024 voxel quantum needs 19 bits per axis, so nothing is
+     * given up except on absurdly large regions, where RunWatertightCheck narrows the quantum and
+     * prints the tolerance it ended up with.
+     */
+    struct FQuantizedPos
+    {
+        int32 X = 0;
+        int32 Y = 0;
+        int32 Z = 0;
+
+        FORCEINLINE bool operator==(const FQuantizedPos& Other) const
+        {
+            return X == Other.X && Y == Other.Y && Z == Other.Z;
+        }
+
+        friend uint32 GetTypeHash(const FQuantizedPos& K)
+        {
+            return HashCombine(HashCombine(GetTypeHash(K.X), GetTypeHash(K.Y)), GetTypeHash(K.Z));
+        }
+    };
+
+    struct FEdgeKey
+    {
+        FQuantizedPos A;
+        FQuantizedPos B;
+
+        FORCEINLINE bool operator==(const FEdgeKey& Other) const
+        {
+            return A == Other.A && B == Other.B;
+        }
+
+        friend uint32 GetTypeHash(const FEdgeKey& K)
+        {
+            return HashCombine(GetTypeHash(K.A), GetTypeHash(K.B));
+        }
+    };
+
+    struct FEdgeStat
+    {
+        int32 Count = 0;
+        int32 DirectionSum = 0;
+    };
+}
+
+int32 UVoxelTerrainComponent::SelfTestWatertight() const
+{
+	return RunWatertightCheck(VoxelLOD::MaxLOD);
+}
+
+// How far the resident set is from a settled one. A chunk that is missing or on its way out is a
+// streaming state, not a mesh defect, and the watertight verdict has to say which of the two it is
+// looking at.
+int64 UVoxelTerrainComponent::CountUnsettledChunks(int32 MaxLODToCheck, int64 OutMissing[VoxelLOD::MaxLOD + 1], int64 OutPendingUnload[VoxelLOD::MaxLOD + 1]) const
+{
+	int64 Total = 0;
+	if (OutMissing)
+	{
+		for (int32 i = 0; i <= VoxelLOD::MaxLOD; ++i) OutMissing[i] = 0;
+	}
+	if (OutPendingUnload)
+	{
+		for (int32 i = 0; i <= VoxelLOD::MaxLOD; ++i) OutPendingUnload[i] = 0;
+	}
+
+	// Window cells nothing meshes yet.
+	for (const VoxelLOD::FLODWindow& W : CachedWindows)
+	{
+		if (W.LOD > MaxLODToCheck) continue;
+
+		int64 Missing = 0;
+		for (int32 X = W.Lo[0]; X < W.Hi[0]; ++X)
+		{
+			for (int32 Y = W.Lo[1]; Y < W.Hi[1]; ++Y)
+			{
+				for (int32 Z = W.Lo[2]; Z < W.Hi[2]; ++Z)
+				{
+					const FChunkKey Key(X, Y, Z, W.LOD);
+					if (ChunkMeshes.Contains(Key)) continue;
+					if (RequestedChunks.Contains(Key)) continue;
+					if (VoxelLOD::IsCoveredByFiner(Key, CachedWindows)) continue;
+					++Missing;
+				}
+			}
+		}
+
+		if (OutMissing) OutMissing[FMath::Clamp(W.LOD, 0, VoxelLOD::MaxLOD)] = Missing;
+		Total += Missing;
+	}
+
+	// Resident chunks their own window no longer wants. StreamTick keeps them until UnloadDelay has
+	// passed, so for a few seconds they sit on top of the finer chunks that replaced them - which shows
+	// up as overlaps, and as cracks once they are gone but their coarse neighbour still carries a
+	// transition mask pointing at them.
+	for (const auto& Pair : ChunkMeshes)
+	{
+		const FChunkKey& Key = Pair.Key;
+		if (Key.LOD > MaxLODToCheck) continue;
+
+		const int32 L = FMath::Clamp(Key.LOD, 0, VoxelLOD::MaxLOD);
+		if (L >= CachedWindows.Num()) continue;
+		const VoxelLOD::FLODWindow& W = CachedWindows[L];
+
+		bool bInsideWindow = true;
+		for (int32 a = 0; a < 3; ++a)
+		{
+			const int32 Idx = VoxelLOD::AxisIndex(Key, a);
+			if (Idx < W.Lo[a] - 1 || Idx >= W.Hi[a] + 1) { bInsideWindow = false; break; }
+		}
+
+		if (bInsideWindow && !VoxelLOD::IsCoveredByFiner(Key, CachedWindows)) continue;
+
+		if (OutPendingUnload) ++OutPendingUnload[L];
+		++Total;
+	}
+
+	return Total;
+}
+
+// Overload used by the console commands so a single LOD interface can be isolated:
+// MaxLODToCheck = 0 checks only LOD0 (must always be clean), 1 adds the LOD0/LOD1 seams, etc.
+int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports) const
+{
+	MaxLODToCheck = FMath::Clamp(MaxLODToCheck, 0, VoxelLOD::MaxLOD);
+
+	const double VoxelSize = VoxelConfig::VoxelSize;
+	if (VoxelSize <= 0.0) return -1;
+
+	// Vertex identity tolerance. Each side of an LOD interface re-derives the same interpolated
+	// crossing through different arithmetic; measurements show they can disagree by ~1e-3 cm
+	// (10 micron). At 1/1024 voxel such a pair can fall on opposite sides of a rounding boundary
+	// and be reported as a crack, so the tolerance is configurable: 1024 is the strict probe,
+	// 64 merges float noise and is still orders of magnitude below any real crack.
+	// Vertex identity tolerance. Each side of an LOD interface re-derives the same interpolated
+	// crossing through different arithmetic; measurements show they can disagree by ~1e-3 cm
+	// (10 micron). At 1/1024 voxel such a pair can fall on opposite sides of a rounding boundary
+	// and be reported as a crack, so the tolerance is configurable: 1024 is the strict probe,
+	// 64 merges float noise and is still orders of magnitude below any real crack.
+	const double RequestedQuantum = (double)FMath::Max(1, SelfTestQuantumPerVoxel) / VoxelSize;
+
+	FBox Region(ForceInit);
+	int64 ChunksPerLod[VoxelLOD::MaxLOD + 1] = { 0 };
+	int64 TrisPerLod[VoxelLOD::MaxLOD + 1] = { 0 };
+
+	for (const auto& Pair : ChunkMeshes)
+	{
+		if (Pair.Key.LOD > MaxLODToCheck) continue;
+		if (!Pair.Value.IsValid() || !Pair.Value->Bounds.IsValid) continue;
+
+		Region += Pair.Value->Bounds;
+		const int32 L = FMath::Clamp(Pair.Key.LOD, 0, VoxelLOD::MaxLOD);
+		++ChunksPerLod[L];
+		TrisPerLod[L] += (int64)Pair.Value->Indices.Num() / 3;
+	}
+
+	if (!Region.IsValid)
+	{
+		UE_LOG(LogVoxelTerrain, Warning, TEXT("SelfTest: no resident chunk meshes at LOD <= %d."), MaxLODToCheck);
+		return -1;
+	}
+
+	// Quantized positions are steps from the region corner, so the widest span in the region has
+	// to fit the int32 range with room left over for a vertex sitting just outside the bounds. If
+	// it does not, the quantum is narrowed to whatever does fit and the effective tolerance is
+	// printed out: a coarser tolerance merges candidate cracks, so that is a measurement the
+	// caller has to see rather than something to do quietly.
+	const double MaxSpan = FMath::Max(FMath::Abs(Region.Max.X - Region.Min.X),
+		FMath::Max(FMath::Abs(Region.Max.Y - Region.Min.Y), FMath::Abs(Region.Max.Z - Region.Min.Z)));
+	double Quantum = RequestedQuantum;
+	const double Headroom = (double)MAX_int32 * 0.25;
+	if (MaxSpan * Quantum > Headroom)
+	{
+		Quantum = Headroom / FMath::Max(1.0, MaxSpan);
+		UE_LOG(LogVoxelTerrain, Warning,
+			TEXT("SelfTest: region spans %.0f cm, quantum narrowed from %d to %.0f steps per voxel to fit the 32-bit edge keys (effective tolerance %.6f cm)."),
+			MaxSpan, FMath::Max(1, SelfTestQuantumPerVoxel), Quantum * VoxelSize, 1.0 / Quantum);
+	}
+
+	const FVector3f Origin((float)Region.Min.X, (float)Region.Min.Y, (float)Region.Min.Z);
+
+	auto Quantize = [&](const FVector3f& P) -> FQuantizedPos
+	{
+		FQuantizedPos K;
+		K.X = (int32)FMath::RoundToDouble(((double)P.X - (double)Origin.X) * Quantum);
+		K.Y = (int32)FMath::RoundToDouble(((double)P.Y - (double)Origin.Y) * Quantum);
+		K.Z = (int32)FMath::RoundToDouble(((double)P.Z - (double)Origin.Z) * Quantum);
+		return K;
+	};
+
+	auto UnQuantize = [&](const FQuantizedPos& K) -> FVector
+	{
+		return FVector((double)Origin.X + (double)K.X / Quantum,
+			(double)Origin.Y + (double)K.Y / Quantum,
+			(double)Origin.Z + (double)K.Z / Quantum);
+	};
+
+	const double Eps = Quantum * 2.0;
+	auto OnSkin = [&](const FQuantizedPos& K) -> bool
+	{
+		const FVector W = UnQuantize(K);
+		const bool bMin = (FMath::Abs(W.X - Region.Min.X) < Eps) || (FMath::Abs(W.Y - Region.Min.Y) < Eps)
+			|| (FMath::Abs(W.Z - Region.Min.Z) < Eps);
+		const bool bMax = (FMath::Abs(W.X - Region.Max.X) < Eps) || (FMath::Abs(W.Y - Region.Max.Y) < Eps)
+			|| (FMath::Abs(W.Z - Region.Max.Z) < Eps);
+		return bMin || bMax;
+	};
+
+	TMap<FEdgeKey, FEdgeStat> Edges;
+	{
+		int64 TotalTris = 0;
+		for (int32 L = 0; L <= MaxLODToCheck; ++L) TotalTris += TrisPerLod[L];
+		// A closed triangulated surface has about 1.5 edges per triangle. The estimate only has to
+		// be in the right ballpark: undershooting costs one more growth step, overshooting wastes
+		// the very memory this is trying to keep down.
+		const int64 EstimatedEdges = (TotalTris * 3) / 2;
+		const int64 EstimatedBytes = EstimatedEdges * (int64)(sizeof(FEdgeKey) + sizeof(FEdgeStat)) * 2;
+		const int64 FitsBytes = (int64)((double)FPlatformMemory::GetStats().AvailableVirtual * 0.5);
+
+		// Saying so here is the point: on a small page file the map growth is what dies, and an
+		// allocation failure with no context reads like a mesher bug rather than a machine limit.
+		if (EstimatedBytes > FitsBytes)
+		{
+			UE_LOG(LogVoxelTerrain, Warning,
+				TEXT("SelfTest watertight: edge table needs an estimated %.2f GiB, only %.2f GiB of commit available - this check may not fit on this machine (triangles=%lld, LOD<=%d; reduce StreamingMaxLOD or the streaming radius, or grow the page file)"),
+				(double)EstimatedBytes / (1024.0 * 1024.0 * 1024.0),
+				(double)FPlatformMemory::GetStats().AvailableVirtual / (1024.0 * 1024.0 * 1024.0),
+				TotalTris, MaxLODToCheck);
+		}
+
+		const int64 ReserveCap = FMath::Min((int64)32000000, FMath::Max((int64)65536, FitsBytes / (int64)(sizeof(FEdgeKey) + sizeof(FEdgeStat))));
+		Edges.Reserve((int32)FMath::Clamp(EstimatedEdges, (int64)65536, ReserveCap));
+	}
+
+	int32 SkippedBoundary = 0;
+
+	for (const auto& Pair : ChunkMeshes)
+	{
+		if (Pair.Key.LOD > MaxLODToCheck) continue;
+		if (!Pair.Value.IsValid()) continue;
+
+		const FVoxelMeshData& Mesh = *Pair.Value;
+		const int32 NumTris = Mesh.Indices.Num() / 3;
+
+		for (int32 t = 0; t < NumTris; ++t)
+		{
+			const int32 I0 = Mesh.Indices[t * 3 + 0];
+			const int32 I1 = Mesh.Indices[t * 3 + 1];
+			const int32 I2 = Mesh.Indices[t * 3 + 2];
+			if (!Mesh.Positions.IsValidIndex(I0) || !Mesh.Positions.IsValidIndex(I1) || !Mesh.Positions.IsValidIndex(I2))
+			{
+				continue;
+			}
+
+			const FQuantizedPos P[3] = {
+				Quantize(Mesh.Positions[I0]),
+				Quantize(Mesh.Positions[I1]),
+				Quantize(Mesh.Positions[I2])
+			};
+
+			if (P[0] == P[1] || P[1] == P[2] || P[0] == P[2]) continue;
+
+			const int32 Loop[3][2] = { { 0, 1 }, { 1, 2 }, { 2, 0 } };
+
+			for (int32 e = 0; e < 3; ++e)
+			{
+				const FQuantizedPos& PA = P[Loop[e][0]];
+				const FQuantizedPos& PB = P[Loop[e][1]];
+
+				const bool bForward = (PA.X < PB.X)
+					|| (PA.X == PB.X && PA.Y < PB.Y)
+					|| (PA.X == PB.X && PA.Y == PB.Y && PA.Z <= PB.Z);
+
+				FEdgeKey Key;
+				Key.A = bForward ? PA : PB;
+				Key.B = bForward ? PB : PA;
+
+				if (OnSkin(Key.A) && OnSkin(Key.B))
+				{
+					++SkippedBoundary;
+					continue;
+				}
+
+				FEdgeStat& Stat = Edges.FindOrAdd(Key);
+				++Stat.Count;
+				Stat.DirectionSum += bForward ? 1 : -1;
+			}
+		}
+	}
+
+	// Attribute every problem edge to the chunks that own it, so a fault shows up as a handful of
+	// chunk keys instead of a global number.
+	TMap<FChunkKey, int32> ProblemChunks;
+	int32 Cracks = 0;
+	int32 Overlaps = 0;
+	int32 BadWinding = 0;
+	FVector FirstProblemPos(0, 0, 0);
+	bool bHaveProblem = false;
+
+	// Problem edges worth dumping in full (each one costs a second mesh traversal entry, so the
+	// caller caps them).
+	TMap<FEdgeKey, FEdgeStat> Detailed;
+
+	for (const auto& Pair : Edges)
+	{
+		const FEdgeStat& S = Pair.Value;
+
+		if (S.Count == 1) ++Cracks;
+		else if (S.Count > 2) ++Overlaps;
+		else if (S.DirectionSum != 0) ++BadWinding;
+		else continue;
+
+		const FVector Mid = (UnQuantize(Pair.Key.A) + UnQuantize(Pair.Key.B)) * 0.5;
+
+		for (int32 L = 0; L <= MaxLODToCheck; ++L)
+		{
+			const double ChunkWorld = VoxelLOD::ChunkWorldSize(L);
+			const FChunkKey Candidate(
+				(int32)VoxelLOD::FloorDiv((int64)FMath::FloorToDouble(Mid.X / ChunkWorld), 1),
+				(int32)VoxelLOD::FloorDiv((int64)FMath::FloorToDouble(Mid.Y / ChunkWorld), 1),
+				(int32)VoxelLOD::FloorDiv((int64)FMath::FloorToDouble(Mid.Z / ChunkWorld), 1),
+				L);
+
+			if (ChunkMeshes.Contains(Candidate))
+			{
+				++ProblemChunks.FindOrAdd(Candidate);
+			}
+		}
+
+		if (!bHaveProblem)
+		{
+			FirstProblemPos = Mid;
+			bHaveProblem = true;
+		}
+
+		if (MaxDetailReports > 0 && Detailed.Num() < MaxDetailReports)
+		{
+			Detailed.Add(Pair.Key, S);
+		}
+	}
+
+	const int32 Problems = Cracks + Overlaps + BadWinding;
+
+	int64 MissingPerLod[VoxelLOD::MaxLOD + 1] = { 0 };
+	int64 PendingUnloadPerLod[VoxelLOD::MaxLOD + 1] = { 0 };
+	const int64 UnsettledTotal = CountUnsettledChunks(MaxLODToCheck, MissingPerLod, PendingUnloadPerLod);
+
+	// How much the windows demand versus what is actually resident: a window that is still filling, or
+	// one whose chunks have not been reclaimed yet, is a streaming problem, not a mesher problem.
+	for (int32 L = 0; L <= MaxLODToCheck; ++L)
+	{
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SelfTest  LOD%d: resident chunks=%lld tris=%lld requested=%d unfilled window cells=%lld pending-unload resident=%lld"),
+			L, ChunksPerLod[L], TrisPerLod[L], RequestedChunks.Num(), MissingPerLod[L], PendingUnloadPerLod[L]);
+	}
+
+	// How far the resident set actually reaches, in that LOD's own chunk indices, and how many resident
+	// chunks sit outside the strict window (kept by the one chunk of unload slack, or by an idle timer that
+	// has not expired yet). A stub outside the window pushes the region skin outward, which is what turns an
+	// open shell face at the edge of a window from "boundary, ignored" into "crack": the open face is no
+	// longer on the outer skin of the checked set. Comparing the index range with the StreamDiag window is
+	// how a stub is told apart from a genuine seam fault.
+	for (int32 L = 0; L <= MaxLODToCheck; ++L)
+	{
+		if (ChunksPerLod[L] == 0) continue;
+
+		int32 Lo[3], Hi[3];
+		for (int32 a = 0; a < 3; ++a) { Lo[a] = MAX_int32; Hi[a] = -MAX_int32; }
+		int64 OutsideStrict = 0;
+
+		for (const auto& Pair : ChunkMeshes)
+		{
+			if (Pair.Key.LOD != L || !Pair.Value.IsValid()) continue;
+
+			bool bStrict = true;
+			for (int32 a = 0; a < 3; ++a)
+			{
+				const int32 Idx = VoxelLOD::AxisIndex(Pair.Key, a);
+				if (Idx < Lo[a]) Lo[a] = Idx;
+				if (Idx > Hi[a]) Hi[a] = Idx;
+				if (L < CachedWindows.Num())
+				{
+					const VoxelLOD::FLODWindow& W = CachedWindows[L];
+					if (Idx < W.Lo[a] || Idx >= W.Hi[a]) bStrict = false;
+				}
+			}
+			if (!bStrict) ++OutsideStrict;
+		}
+
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SelfTest  LOD%d: resident index range [%d..%d)x[%d..%d)x[%d..%d), resident outside its window=%lld"),
+			L, Lo[0], Hi[0], Lo[1], Hi[1], Lo[2], Hi[2], OutsideStrict);
+	}
+
+	UE_LOG(LogVoxelTerrain, Display,
+		TEXT("SelfTest watertight (LOD<=%d, vertex tolerance 1/%d voxel): internal edges=%d skipped boundary edges=%d"),
+		MaxLODToCheck, FMath::Max(1, SelfTestQuantumPerVoxel), Edges.Num(), SkippedBoundary);
+
+	if (Problems == 0)
+	{
+		UE_LOG(LogVoxelTerrain, Display, TEXT("SelfTest watertight: RESULT WATERTIGHT"));
+		if (UnsettledTotal > 0)
+		{
+			UE_LOG(LogVoxelTerrain, Warning,
+				TEXT("  note: streaming is not settled yet, %lld chunk(s) are missing or pending unload - this verdict only covers what is resident."),
+				UnsettledTotal);
+		}
+	}
+	else
+	{
+		UE_LOG(LogVoxelTerrain, Error,
+			TEXT("SelfTest watertight: cracks=%d overlaps=%d winding=%d -> %s"),
+			Cracks, Overlaps, BadWinding,
+			(UnsettledTotal > 0) ? TEXT("RESULT BROKEN (STREAMING NOT SETTLED)") : TEXT("RESULT BROKEN"));
+
+		if (UnsettledTotal > 0)
+		{
+			UE_LOG(LogVoxelTerrain, Error,
+				TEXT("  streaming is mid-move: %lld demanded chunk(s) at LOD<=%d are neither resident, requested nor covered, and %lld resident chunk(s) are outside their window or covered by a finer one and only waiting for UnloadDelay. Re-run once the StreamDiag resident counts stop changing before reading this as a mesh defect."),
+				MissingPerLod[0] + MissingPerLod[1] + MissingPerLod[2] + MissingPerLod[3], MaxLODToCheck,
+				PendingUnloadPerLod[0] + PendingUnloadPerLod[1] + PendingUnloadPerLod[2] + PendingUnloadPerLod[3]);
+		}
+
+		UE_LOG(LogVoxelTerrain, Error, TEXT("  first problem edge midpoint at (%.1f, %.1f, %.1f)"),
+			FirstProblemPos.X, FirstProblemPos.Y, FirstProblemPos.Z);
+
+		TArray<TPair<FChunkKey, int32>> Sorted;
+		Sorted.Reserve(ProblemChunks.Num());
+		for (const auto& P : ProblemChunks) Sorted.Add(P);
+		Sorted.Sort([](const TPair<FChunkKey, int32>& A, const TPair<FChunkKey, int32>& B)
+			{
+				return A.Value > B.Value;
+			});
+
+		// Which triangles actually touch the reported edges. A crack shows one triangle, an
+		// overlap shows several, and identical triangles mean the same cell was meshed twice.
+		// Records are self-contained (positions copied out) so nothing has to be looked up again.
+		if (MaxDetailReports > 0 && Detailed.Num() > 0)
+		{
+			struct FTriRef
+			{
+				FChunkKey Chunk;
+				int32     Tri = 0;
+				FVector3f V[3];
+				int32     Next = -1;
+			};
+
+			TArray<FTriRef> Refs;
+			TMap<FEdgeKey, int32> UserHead;
+			for (const auto& P : Detailed) UserHead.Add(P.Key, -1);
+
+			for (const auto& ChunkPair : ChunkMeshes)
+			{
+				if (ChunkPair.Key.LOD > MaxLODToCheck) continue;
+				if (!ChunkPair.Value.IsValid()) continue;
+
+				const FVoxelMeshData& Mesh = *ChunkPair.Value;
+				const int32 NumTris = Mesh.Indices.Num() / 3;
+
+				for (int32 t = 0; t < NumTris; ++t)
+				{
+					const int32 Idx[3] = { Mesh.Indices[t * 3], Mesh.Indices[t * 3 + 1], Mesh.Indices[t * 3 + 2] };
+					if (!Mesh.Positions.IsValidIndex(Idx[0]) || !Mesh.Positions.IsValidIndex(Idx[1])
+						|| !Mesh.Positions.IsValidIndex(Idx[2])) continue;
+
+					const FQuantizedPos P[3] = { Quantize(Mesh.Positions[Idx[0]]), Quantize(Mesh.Positions[Idx[1]]), Quantize(Mesh.Positions[Idx[2]]) };
+					if (P[0] == P[1] || P[1] == P[2] || P[0] == P[2]) continue;
+
+					const int32 Loop[3][2] = { { 0, 1 }, { 1, 2 }, { 2, 0 } };
+					for (int32 e = 0; e < 3; ++e)
+					{
+						const FQuantizedPos& PA = P[Loop[e][0]];
+						const FQuantizedPos& PB = P[Loop[e][1]];
+
+						const bool bForward = (PA.X < PB.X)
+							|| (PA.X == PB.X && PA.Y < PB.Y)
+							|| (PA.X == PB.X && PA.Y == PB.Y && PA.Z <= PB.Z);
+
+						FEdgeKey Key;
+						Key.A = bForward ? PA : PB;
+						Key.B = bForward ? PB : PA;
+
+						int32* Head = UserHead.Find(Key);
+						if (!Head) continue;
+
+						FTriRef Ref;
+						Ref.Chunk = ChunkPair.Key;
+						Ref.Tri = t;
+						Ref.V[0] = Mesh.Positions[Idx[0]];
+						Ref.V[1] = Mesh.Positions[Idx[1]];
+						Ref.V[2] = Mesh.Positions[Idx[2]];
+						Ref.Next = *Head;
+						*Head = Refs.Num();
+						Refs.Add(Ref);
+					}
+				}
+			}
+
+			UE_LOG(LogVoxelTerrain, Error, TEXT("  detail dump for %d problem edge(s):"), Detailed.Num());
+
+			for (const auto& P : Detailed)
+			{
+				const FVector Pa = UnQuantize(P.Key.A);
+				const FVector Pb = UnQuantize(P.Key.B);
+
+				int32 NumUsers = 0;
+				for (int32 It = UserHead.Contains(P.Key) ? UserHead[P.Key] : -1; It >= 0; It = Refs[It].Next) ++NumUsers;
+
+				UE_LOG(LogVoxelTerrain, Error,
+					TEXT("    edge (%.4f, %.4f, %.4f) - (%.4f, %.4f, %.4f): used %d time(s), direction sum %d, %d triangle(s) listed"),
+					Pa.X, Pa.Y, Pa.Z, Pb.X, Pb.Y, Pb.Z, P.Value.Count, P.Value.DirectionSum, NumUsers);
+
+				for (int32 It = UserHead.Contains(P.Key) ? UserHead[P.Key] : -1; It >= 0; It = Refs[It].Next)
+				{
+					const FTriRef& R = Refs[It];
+					const float Area = FVector3f::CrossProduct(R.V[1] - R.V[0], R.V[2] - R.V[0]).Size() * 0.5f;
+
+					UE_LOG(LogVoxelTerrain, Error,
+						TEXT("      chunk (%d, %d, %d) LOD%d tri %d: (%.4f, %.4f, %.4f) (%.4f, %.4f, %.4f) (%.4f, %.4f, %.4f) area=%.4f"),
+						R.Chunk.X, R.Chunk.Y, R.Chunk.Z, R.Chunk.LOD, R.Tri,
+						R.V[0].X, R.V[0].Y, R.V[0].Z, R.V[1].X, R.V[1].Y, R.V[1].Z,
+						R.V[2].X, R.V[2].Y, R.V[2].Z, Area);
+				}
+			}
+		}
+
+		const int32 Show = FMath::Min(10, Sorted.Num());
+		UE_LOG(LogVoxelTerrain, Error, TEXT("  problem chunks: %d (showing %d)"), Sorted.Num(), Show);
+		for (int32 i = 0; i < Show; ++i)
+		{
+			const FChunkKey& K = Sorted[i].Key;
+			const double ChunkWorld = VoxelLOD::ChunkWorldSize(K.LOD);
+			UE_LOG(LogVoxelTerrain, Error,
+				TEXT("    chunk (%d, %d, %d) LOD%d: %d problem edges, world origin (%.0f, %.0f, %.0f), mask=%d"),
+				K.X, K.Y, K.Z, K.LOD, Sorted[i].Value,
+				(double)K.X * ChunkWorld, (double)K.Y * ChunkWorld, (double)K.Z * ChunkWorld,
+				ChunkTransitionMasks.Contains(K) ? (int32)ChunkTransitionMasks[K] : -1);
+		}
+	}
+
+	return Problems;
+}
+
+// Console entry so the check can be run in a live game or editor session:
+//   VoxelTerrain.SelfTest
+// ============================================================================
+// RunVolumeOverlapCheck
+//
+// Structural duplicate test that does not look at triangles at all: a resident chunk must never
+// share volume with a resident chunk of a finer LOD. With windows aligned to 2, a coarse chunk is
+// either fully inside a finer window (then it is dropped) or fully outside it, so *any* finer
+// resident descendant inside a coarse chunk's volume means the same ground is meshed twice - which
+// is exactly what "LOD1 and LOD2 look overlapped" looks like from the outside.
+// ============================================================================
+int32 UVoxelTerrainComponent::RunVolumeOverlapCheck() const
+{
+	int32 FullyRedundant = 0;
+	int32 PartialOverlap = 0;
+	int32 StuckUnderFinerWindow = 0;
+
+	TArray<FChunkKey> Examples;
+	const int32 MaxExamples = 10;
+
+		// Is this chunk inside the LOD window that wants it (with the one chunk of slack the unload rule
+	// allows)? Naming a duplicate finer chunk is only half the story - whether its own window still
+	// wants it says whether the duplicate is settling residue or a request that should never have happened.
+	auto InOwnWindow = [&](const FChunkKey& Key) -> bool
+	{
+		const int32 L = FMath::Clamp(Key.LOD, 0, VoxelLOD::MaxLOD);
+		if (L >= CachedWindows.Num()) return false;
+		const VoxelLOD::FLODWindow& W = CachedWindows[L];
+		for (int32 a = 0; a < 3; ++a)
+		{
+			const int32 Idx = VoxelLOD::AxisIndex(Key, a);
+			if (Idx < W.Lo[a] - 1 || Idx >= W.Hi[a] + 1) return false;
+		}
+		return true;
+	};
+
+	auto DescribeFinerInside = [&](const FChunkKey& Coarse) -> FString
+	{
+		FString List;
+		int32 Listed = 0;
+		for (int32 bit = 0; bit < 8 && Listed < 4; ++bit)
+		{
+			const FChunkKey Child(
+				Coarse.X * 2 + (bit & 1),
+				Coarse.Y * 2 + ((bit >> 1) & 1),
+				Coarse.Z * 2 + ((bit >> 2) & 1),
+				Coarse.LOD - 1);
+
+			if (!ChunkMeshes.Contains(Child)) continue;
+			++Listed;
+			List += FString::Printf(TEXT(" (%d, %d, %d) LOD%d%s"),
+				Child.X, Child.Y, Child.Z, Child.LOD,
+				InOwnWindow(Child) ? TEXT(" in-window") : TEXT(" OUTSIDE-its-window"));
+		}
+		return List;
+	};
+
+	auto ResidentFinerInside = [&](const FChunkKey& Coarse) -> int32
+	{
+		for (int32 ChildLOD = Coarse.LOD - 1; ChildLOD >= 0; --ChildLOD)
+		{
+			const int32 F = 1 << (Coarse.LOD - ChildLOD);
+			int32 Found = 0;
+
+			for (int32 dx = 0; dx < F; ++dx)
+			{
+				for (int32 dy = 0; dy < F; ++dy)
+				{
+					for (int32 dz = 0; dz < F; ++dz)
+					{
+						if (ChunkMeshes.Contains(FChunkKey(Coarse.X * F + dx, Coarse.Y * F + dy, Coarse.Z * F + dz, ChildLOD)))
+						{
+							++Found;
+						}
+					}
+				}
+			}
+
+			if (Found > 0) return Found;
+		}
+
+		return 0;
+	};
+
+	auto DirectChildrenResident = [&](const FChunkKey& Coarse) -> int32
+	{
+		int32 Found = 0;
+		for (int32 bit = 0; bit < 8; ++bit)
+		{
+			const FChunkKey Child(
+				Coarse.X * 2 + (bit & 1),
+				Coarse.Y * 2 + ((bit >> 1) & 1),
+				Coarse.Z * 2 + ((bit >> 2) & 1),
+				Coarse.LOD - 1);
+
+			if (ChunkMeshes.Contains(Child)) ++Found;
+		}
+		return Found;
+	};
+
+	for (const auto& Pair : ChunkMeshes)
+	{
+		const FChunkKey& Key = Pair.Key;
+		if (Key.LOD <= 0) continue;
+
+		const int32 Children = DirectChildrenResident(Key);
+		const int32 FinerInside = (Children > 0) ? Children : ResidentFinerInside(Key);
+
+		if (FinerInside > 0)
+		{
+			if (Children == 8) ++FullyRedundant;
+			else ++PartialOverlap;
+
+			if (Examples.Num() < MaxExamples) Examples.Add(Key);
+
+			UE_LOG(LogVoxelTerrain, Error,
+				TEXT("Overlap: chunk (%d, %d, %d) LOD%d also meshed by %d finer resident chunk(s), mask=%d, finer:%s"),
+				Key.X, Key.Y, Key.Z, Key.LOD, FinerInside, ChunkTransitionMasks.Contains(Key) ? ChunkTransitionMasks[Key] : 0,
+				*DescribeFinerInside(Key));
+		}
+		else if (CachedWindows.Num() > 0 && VoxelLOD::IsCoveredByFiner(Key, CachedWindows))
+		{
+			// Inside a finer window but unable to be dropped because its finer children never
+			// arrived: such a chunk can never be unloaded, so it stays as a duplicate forever.
+			++StuckUnderFinerWindow;
+
+			if (Examples.Num() < MaxExamples) Examples.Add(Key);
+
+			UE_LOG(LogVoxelTerrain, Error,
+				TEXT("Overlap: chunk (%d, %d, %d) LOD%d is covered by a finer window but its finer children are missing (children resident=%d)"),
+				Key.X, Key.Y, Key.Z, Key.LOD, DirectChildrenResident(Key));
+		}
+	}
+
+	const int32 Total = FullyRedundant + PartialOverlap + StuckUnderFinerWindow;
+
+	if (Total > 0)
+	{
+		UE_LOG(LogVoxelTerrain, Error,
+			TEXT("Volume overlap: fully redundant=%d, partially overlapped=%d, stuck under finer window=%d (resident chunks=%d) -> RESULT OVERLAP"),
+			FullyRedundant, PartialOverlap, StuckUnderFinerWindow, ChunkMeshes.Num());
+	}
+	else
+	{
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("Volume overlap: none (resident chunks=%d) -> RESULT CLEAN"),
+			ChunkMeshes.Num());
+	}
+
+	return Total;
+}
+
+// ============================================================================
+// Shading quality pass (VoxelTerrain.NormalCheck)
+//
+// A watertight mesh can still shade badly: the watertight test proves that triangles meet, it
+// says nothing about whether the normal stored at each vertex agrees with the triangles that use
+// it. These are the numbers that correlate with what a stripe / band pattern on screen is made of.
+// ============================================================================
+namespace
+{
+    /** Fingerprint of a finite difference of clamped int8 densities: components land on 0, 1 or 1/sqrt(3). */
+    FORCEINLINE bool IsLatticeAlignedComponent(double C)
+    {
+        const double A = FMath::Abs(C);
+        return (A < 1e-3) || (FMath::Abs(A - 1.0) < 1e-3) || (FMath::Abs(A - 0.5773502692) < 1e-3);
+    }
+
+    FORCEINLINE double AngleBetweenDegrees(const FVector& A, const FVector& B)
+    {
+        const double D = FMath::Clamp(FVector::DotProduct(A, B), -1.0, 1.0);
+        return FMath::RadiansToDegrees(FMath::Acos(D));
+    }
+}
+
+void UVoxelTerrainComponent::RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports) const
+{
+	MaxLODToCheck = FMath::Clamp(MaxLODToCheck, 0, VoxelLOD::MaxLOD);
+	MaxDetailReports = FMath::Clamp(MaxDetailReports, 0, 64);
+
+	const int32 MaxL = VoxelLOD::MaxLOD;
+
+	int64 NumChunks[8] = { 0 }, NumVerts[8] = { 0 }, NumTris[8] = { 0 };
+	// Stored normal vs the geometry that uses it.
+	int64 VertBucket[8][4] = { { 0 } };        // <5, <15, <30, >=30 degrees
+	int64 GeometryExact[8] = { 0 };            // stored normal == its own face average (< 0.01 deg)
+	int64 UpFallback[8] = { 0 };               // stored normal exactly (0,0,1): never touched by a pass
+	int64 ChunksAllExact[8] = { 0 };           // chunks whose every vertex is geometry exact
+	int64 ChunksNoExact[8] = { 0 };            // chunks whose first vertex already disagrees
+	int32 NoneExactSamples[8] = { 0 };         // how many of those chunks got a printed sample
+	int64 AlignedNormal[8] = { 0 };            // lattice aligned components (quantised gradient)
+	// Across mesh edges: geometry flatness against the step in the normal field.
+	int64 FlatEdge[8][3] = { { 0 } };          // faces within 5 deg: normal step <5, <15, >=15 deg
+	int64 CreaseEdge[8] = { 0 };               // faces further apart than 5 deg (real geometry)
+	double SumVertAngle[8] = { 0.0 }, SumFlatJump[8] = { 0.0 };
+	int64 FlatEdgeTotal[8] = { 0 };
+	// Slope census. CalculateVegetationForChunk drops a vertex whose stored normal has
+	// Normals[i].Z <= 0.5f (a surface tilted more than 60 degrees from flat), so what that filter
+	// acts on is the stored normal field, not the geometry. Counting both together is the only way
+	// to see whether a change of normal source moves the vegetation line.
+	int64 SlopeReject[8] = { 0 };   // stored normal Z <= 0.5  (more than 60 deg from flat)
+	int64 SlopeSteep[8] = { 0 };    // stored normal Z <= 0.25 (more than 75 deg from flat)
+	int64 SlopeDown[8] = { 0 };     // stored normal Z <= 0    (facing down or sideways)
+
+	struct FReport
+	{
+		double Flatness = 0.0;
+		double Jump = 0.0;
+		double VertAngle = 0.0;
+		FChunkKey Key;
+		FVector At = FVector::ZeroVector;
+	};
+	TArray<FReport> Worst;
+
+	TArray<FVector> Accum;
+	TArray<FVector> FaceNormal;
+	TMap<uint64, int32> EdgeFirst;
+
+	for (const auto& Pair : ChunkMeshes)
+	{
+		if (Pair.Key.LOD > MaxLODToCheck) continue;
+		if (!Pair.Value.IsValid()) continue;
+
+		const FVoxelMeshData& M = *Pair.Value;
+		const int32 NumV = M.Positions.Num();
+		const int32 NumI = M.Indices.Num();
+		if (NumV < 3 || NumI < 3 || M.Normals.Num() != NumV) continue;
+
+		const int32 L = FMath::Clamp(Pair.Key.LOD, 0, MaxL);
+		++NumChunks[L];
+		NumVerts[L] += NumV;
+		NumTris[L] += NumI / 3;
+
+		const FVector3f* Pos = M.Positions.GetData();
+		const FVector3f* Nrm = M.Normals.GetData();
+		const uint32* Idx = M.Indices.GetData();
+
+		const int32 NumT = NumI / 3;
+		// Init, not SetNumZeroed: SetNumZeroed only zeroes the elements it *adds*, so a chunk that is
+		// smaller than the previous one would inherit that chunk's accumulator and be measured against
+		// somebody else's geometry.
+		Accum.Init(FVector::ZeroVector, NumV);
+		FaceNormal.SetNumUninitialized(NumT);
+
+		int64 ChunkExactCount = 0;
+		struct FSample { int32 V; FVector Stored; FVector Geo; double Ang; };
+		TArray<FSample> Samples;
+
+		for (int32 t = 0; t < NumT; ++t)
+		{
+			const int32 i0 = (int32)Idx[t * 3 + 0];
+			const int32 i1 = (int32)Idx[t * 3 + 1];
+			const int32 i2 = (int32)Idx[t * 3 + 2];
+			if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= NumV || i1 >= NumV || i2 >= NumV) continue;
+
+			const FVector P0(Pos[i0]);
+			const FVector P1(Pos[i1]);
+			const FVector P2(Pos[i2]);
+
+			// Same winding the meshers emit. Every generation path writes the front side of the
+			// surface - (I0, I2, I1) in the regular mesher, flipped by the table bit in the transition
+			// one - and the density is negative inside the solid, so the outward plane normal of that
+			// triangle is Cross(P2 - P0, P1 - P0). Cross(P1 - P0, P2 - P0) points *into* the solid and
+			// makes even a perfectly consistent mesh read as reversed: it is why the density-gradient
+			// normals reported a mean of 139.8 degrees here while the surface itself looked fine.
+			FVector Face = FVector::CrossProduct(P2 - P0, P1 - P0);
+			const double Area2 = Face.Size();
+			if (Area2 < 1e-9)
+			{
+				FaceNormal[t] = FVector::ZeroVector;
+				continue;
+			}
+			Face /= Area2;                    // unit face normal
+			FaceNormal[t] = Face;
+
+			Accum[i0] += Face * Area2;      // area weighted, so a sliver cannot outvote a real triangle
+			Accum[i1] += Face * Area2;
+			Accum[i2] += Face * Area2;
+		}
+
+		// ---------------- vertex normal vs its own geometry ----------------
+		for (int32 v = 0; v < NumV; ++v)
+		{
+			FVector Geo = Accum[v];
+			if (Geo.SizeSquared() < 1e-12) continue;
+			Geo.Normalize();
+
+			FVector N(Nrm[v]);
+			if (N.SizeSquared() < 1e-12) continue;
+			N.Normalize();
+
+			const double Ang = AngleBetweenDegrees(N, Geo);
+			SumVertAngle[L] += Ang;
+
+			if (Ang < 0.01)
+			{
+				++GeometryExact[L];
+				++ChunkExactCount;
+			}
+			else if (Ang >= 30.0 && Samples.Num() < 3)
+			{
+				Samples.Add({ v, N, Geo, Ang });
+			}
+			if (N.X == 0.0 && N.Y == 0.0 && N.Z == 1.0) ++UpFallback[L];
+
+			if (N.Z <= 0.5) ++SlopeReject[L];
+			if (N.Z <= 0.25) ++SlopeSteep[L];
+			if (N.Z <= 0.0) ++SlopeDown[L];
+
+			if (Ang < 5.0) ++VertBucket[L][0];
+			else if (Ang < 15.0) ++VertBucket[L][1];
+			else if (Ang < 30.0) ++VertBucket[L][2];
+			else ++VertBucket[L][3];
+
+			if (IsLatticeAlignedComponent(N.X) && IsLatticeAlignedComponent(N.Y) && IsLatticeAlignedComponent(N.Z))
+			{
+				++AlignedNormal[L];
+			}
+		}
+
+		// ---------------- across edges: flat geometry, stepping normals ----------------
+		EdgeFirst.Empty(NumT * 3);
+		for (int32 t = 0; t < NumT; ++t)
+		{
+			if (FaceNormal[t].SizeSquared() < 0.5) continue;
+
+			for (int32 e = 0; e < 3; ++e)
+			{
+				const int32 a = (int32)Idx[t * 3 + e];
+				const int32 b = (int32)Idx[t * 3 + (e + 1) % 3];
+				if (a < 0 || b < 0 || a >= NumV || b >= NumV) continue;
+
+				const int32 Lo = FMath::Min(a, b);
+				const int32 Hi = FMath::Max(a, b);
+				const uint64 Key = ((uint64)(uint32)Lo << 32) | (uint32)Hi;
+
+				if (int32* Other = EdgeFirst.Find(Key))
+				{
+					const int32 t2 = *Other;
+					if (t2 < 0 || t2 >= NumT || FaceNormal[t2].SizeSquared() < 0.5) continue;
+
+					const double Dihedral = AngleBetweenDegrees(FaceNormal[t], FaceNormal[t2]);
+					const double JumpA = AngleBetweenDegrees(FVector(Nrm[a]), FVector(Nrm[b]));
+
+					if (Dihedral <= 5.0)
+					{
+						++FlatEdgeTotal[L];
+						SumFlatJump[L] += JumpA;
+						if (JumpA < 5.0) ++FlatEdge[L][0];
+						else if (JumpA < 15.0) ++FlatEdge[L][1];
+						else ++FlatEdge[L][2];
+
+						if (MaxDetailReports > 0 && Worst.Num() < MaxDetailReports * 8)
+						{
+							FReport R;
+							R.Flatness = Dihedral;
+							R.Jump = JumpA;
+							R.Key = Pair.Key;
+							R.At = (FVector(Pos[a]) + FVector(Pos[b])) * 0.5;
+							Worst.Add(R);
+						}
+					}
+					else
+					{
+						++CreaseEdge[L];
+					}
+
+					EdgeFirst.Remove(Key);
+				}
+				else
+				{
+					EdgeFirst.Add(Key, t);
+				}
+			}
+		}
+		// Per chunk, because a chunk the geometry pass never touched and a chunk it covered
+		// partially both look like an average disagreement in the per-LOD numbers above.
+		if (ChunkExactCount == NumV)
+		{
+			++ChunksAllExact[L];
+		}
+		else if (ChunkExactCount == 0)
+		{
+			++ChunksNoExact[L];
+			if (NoneExactSamples[L] < 3)
+			{
+				++NoneExactSamples[L];
+				for (const FSample& S : Samples)
+				{
+					UE_LOG(LogVoxelTerrain, Display,
+						TEXT("  unexact chunk (%d, %d, %d) LOD%d vert %d: stored (%.4f, %.4f, %.4f)  face average (%.4f, %.4f, %.4f)  %.1f deg"),
+						Pair.Key.X, Pair.Key.Y, Pair.Key.Z, Pair.Key.LOD, S.V,
+						S.Stored.X, S.Stored.Y, S.Stored.Z, S.Geo.X, S.Geo.Y, S.Geo.Z, S.Ang);
+				}
+			}
+		}
+	}
+
+	int64 TotalFlat = 0, TotalBadFlat = 0, TotalAligned = 0;
+	int64 ChunksNoExactTotal = 0;
+	for (int32 L = 0; L <= MaxLODToCheck; ++L) ChunksNoExactTotal += ChunksNoExact[L];
+	Worst.Sort([](const FReport& A, const FReport& B) { return A.Jump < B.Jump; });
+	for (int32 L = 0; L <= MaxLODToCheck; ++L)
+	{
+		if (NumChunks[L] == 0) continue;
+
+		const double MeanVert = NumVerts[L] ? SumVertAngle[L] / (double)NumVerts[L] : 0.0;
+		const double MeanJump = FlatEdgeTotal[L] ? SumFlatJump[L] / (double)FlatEdgeTotal[L] : 0.0;
+
+		TotalFlat += FlatEdgeTotal[L];
+		TotalBadFlat += FlatEdge[L][2];
+		TotalAligned += AlignedNormal[L];
+
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("NormalCheck LOD%d: chunks=%lld verts=%lld tris=%lld | normal-vs-geometry mean=%.2f deg  <5=%lld  5-15=%lld  15-30=%lld  >=30=%lld"),
+			L, NumChunks[L], NumVerts[L], NumTris[L], MeanVert,
+			VertBucket[L][0], VertBucket[L][1], VertBucket[L][2], VertBucket[L][3]);
+
+		// Tells the two failure modes apart: a normal that equals its own face average means the
+		// geometry pass ran on this chunk; an untouched (0,0,1) means no pass reached it at all.
+		// The per-chunk split matters because "the pass does not run" and "the pass only covers part
+		// of the mesh" look identical in a per-LOD average.
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("NormalCheck LOD%d: geometry-exact normals=%lld  untouched up-vector normals=%lld  chunks fully exact=%lld  chunks with no exact normal=%lld  (normal source = %d: 0 face, 1 flat face, 2 density gradient)"),
+			L, GeometryExact[L], UpFallback[L], ChunksAllExact[L], ChunksNoExact[L],
+			(int32)FTransvoxelMesher::GetNormalSource());
+
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("NormalCheck LOD%d: flat edges=%lld (step <5=%lld  5-15=%lld  >=15=%lld) mean step=%.2f deg  real creases=%lld  lattice-aligned normals=%lld"),
+			L, FlatEdgeTotal[L], FlatEdge[L][0], FlatEdge[L][1], FlatEdge[L][2], MeanJump,
+			CreaseEdge[L], AlignedNormal[L]);
+
+		// What the vegetation slope filter (Normals[i].Z <= 0.5f) would drop on this LOD. The
+		// vegetation pipeline is not wired up yet (DispatchVegetationTask is still commented out at
+		// its call site), so this measures the input the filter will get, not a shipping behaviour.
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("NormalCheck LOD%d: slope census of stored normals: rejected Z<=0.5=%lld (%.2f%%)  Z<=0.25=%lld  Z<=0=%lld"),
+			L, SlopeReject[L], NumVerts[L] ? 100.0 * (double)SlopeReject[L] / (double)NumVerts[L] : 0.0,
+			SlopeSteep[L], SlopeDown[L]);
+	}
+
+	const double BadRatio = TotalFlat ? (100.0 * (double)TotalBadFlat / (double)TotalFlat) : 0.0;
+
+	// Two different things, and only the first one is a normal bug:
+	//   - a stored normal that disagrees with the triangles using it: fixable, and what the
+	//     density gradient used to do (about 40 deg off even on a plane);
+	//   - a vertex-normal step across an edge whose two faces are coplanar: at voxel scale the
+	//     surface is a staircase, so the fan of triangles around one vertex and around its neighbour
+	//     are simply different fans. No normal source removes that; only a coarser mesh does.
+	// The old verdict called the second one BANDED with a 1 % limit that no normal source can reach
+	// (6.63 % for the gradient, 4.45 % for face normals), which hid the improvement.
+	int64 TotalVerts = 0, TotalExact = 0;
+	double TotalAngle = 0.0;
+	for (int32 L = 0; L <= MaxLODToCheck; ++L)
+	{
+		TotalVerts += NumVerts[L];
+		TotalExact += GeometryExact[L];
+		TotalAngle += SumVertAngle[L];
+	}
+	const double MeanAll = TotalVerts ? TotalAngle / (double)TotalVerts : 0.0;
+	const double ExactRatio = TotalVerts ? (100.0 * (double)TotalExact / (double)TotalVerts) : 0.0;
+	const bool bGeometryTrue = (MeanAll <= 1.0) && (ChunksNoExactTotal == 0);
+
+	UE_LOG(LogVoxelTerrain, Display,
+		TEXT("NormalCheck summary: stored normals vs geometry mean=%.3f deg, %.2f %% of vertices equal their own face average, %lld chunks never touched; surface steps (coplanar faces, >=15 deg normal step)=%lld / %lld (%.2f %%); lattice-aligned normals=%lld -> RESULT %s"),
+		MeanAll, ExactRatio, ChunksNoExactTotal, TotalBadFlat, TotalFlat, BadRatio, TotalAligned,
+		bGeometryTrue ? TEXT("NORMALS ARE GEOMETRY-TRUE") : TEXT("NORMALS DO NOT MATCH GEOMETRY"));
+
+	// Resident cost of everything the check just walked over, so a mode change (a normal source that
+	// duplicates vertices, a wider LOD window) can be read straight off the same log line pair instead of
+	// only showing up later as an allocation failure.
+	{
+		const auto Mem = FPlatformMemory::GetStats();
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("NormalCheck memory: resident meshes=%d  verts=%lld  used %.2f GiB physical, peak %.2f GiB virtual, available %.2f GiB virtual"),
+			ChunkMeshes.Num(), TotalVerts,
+			(double)Mem.UsedPhysical / (1024.0 * 1024.0 * 1024.0),
+			(double)Mem.PeakUsedVirtual / (1024.0 * 1024.0 * 1024.0),
+			(double)Mem.AvailableVirtual / (1024.0 * 1024.0 * 1024.0));
+	}
+
+	for (int32 i = Worst.Num() - 1; i >= 0 && i >= Worst.Num() - 12; --i)
+	{
+		const FReport& R = Worst[i];
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("  band edge at (%.1f, %.1f, %.1f) chunk (%d, %d, %d) LOD%d: faces %.2f deg apart, normals %.2f deg apart"),
+			R.At.X, R.At.Y, R.At.Z, R.Key.X, R.Key.Y, R.Key.Z, R.Key.LOD, R.Flatness, R.Jump);
+	}
+}
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainNormalCheckCmd(
+    TEXT("VoxelTerrain.NormalCheck"),
+    TEXT("VoxelTerrain.NormalCheck [maxLod] [detail] : measure how well the stored vertex normals agree with the mesh."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        int32 RunCount = 0;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            const int32 MaxLod = Args.Num() > 0 ? FMath::Clamp(FCString::Atoi(*Args[0]), 0, VoxelLOD::MaxLOD)
+                : VoxelLOD::MaxLOD;
+            const int32 Detail = Args.Num() > 1 ? FMath::Clamp(FCString::Atoi(*Args[1]), 0, 64) : 8;
+            Comp->RunNormalCheck(MaxLod, Detail);
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.NormalCheck: no UVoxelTerrainComponent instance in this world."));
+        }
+    }));
+
+// Console entry: VoxelTerrain.RebuildChunks - drop and re-request every resident chunk mesh.
+// The normal source itself is the console variable VoxelTerrain.NormalSource (0 / 1 / 2), so it
+// is set the usual way: `VoxelTerrain.NormalSource 1`, or -VoxelTerrain.NormalSource=1 on the
+// command line. It cannot be a console command as well - the console manager aborts when a name
+// is registered twice as two different object types.
+static FAutoConsoleCommandWithWorld GVoxelTerrainRebuildChunksCmd(
+    TEXT("VoxelTerrain.RebuildChunks"),
+    TEXT("VoxelTerrain.RebuildChunks : drop and re-request every resident chunk mesh of every voxel terrain in this world."),
+    FConsoleCommandWithWorldDelegate::CreateLambda([](UWorld* World)
+    {
+        if (!World) return;
+
+        UE_LOG(LogVoxelTerrain, Display, TEXT("VoxelTerrain.RebuildChunks: normal source = %d (0 face, 1 flat face, 2 density gradient)"),
+            (int32)FTransvoxelMesher::GetNormalSource());
+
+        int32 RunCount = 0;
+        int32 Rebuilt = 0;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            Rebuilt += Comp->RebuildResidentChunks();
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.RebuildChunks: no UVoxelTerrainComponent instance in this world."));
+        }
+        else
+        {
+            UE_LOG(LogVoxelTerrain, Display, TEXT("VoxelTerrain.RebuildChunks: re-requested %d chunk meshes (%d component(s))."), Rebuilt, RunCount);
+        }
+    }));
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainStreamRadiusCmd(
+    TEXT("VoxelTerrain.StreamRadius"),
+    TEXT("VoxelTerrain.StreamRadius <xyChunks> [zChunks] [shell] [maxLod] : change the load radii of every voxel terrain in this world, and optionally how many LOD levels it streams. Use odd values to test that the LOD windows stay coverage-aligned; maxLod 3 measures what the fourth level costs."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        const int32 XY   = (Args.Num() > 0) ? FCString::Atoi(*Args[0]) : 8;
+        const int32 Z    = (Args.Num() > 1) ? FCString::Atoi(*Args[1]) : 2;
+        const int32 Shell = (Args.Num() > 2) ? FCString::Atoi(*Args[2]) : 2;
+        const int32 MaxLod = (Args.Num() > 3) ? FMath::Clamp(FCString::Atoi(*Args[3]), 0, VoxelLOD::MaxLOD) : -1;
+
+        int32 RunCount = 0;
+        int32 AppliedMaxLod = MaxLod;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            Comp->LOD0RadiusChunksXY = FMath::Max(1, XY);
+            Comp->LOD0RadiusChunksZ  = FMath::Max(1, Z);
+            Comp->LODShellChunks     = FMath::Max(1, Shell);
+            if (MaxLod >= 0)       Comp->StreamingMaxLOD = MaxLod;
+            else if (RunCount == 0) AppliedMaxLod = Comp->StreamingMaxLOD;
+            ++RunCount;
+        }
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("VoxelTerrain.StreamRadius: LOD0 radius %d x %d chunks, shell %d, streaming max LOD %d (%d component(s))."),
+            FMath::Max(1, XY), FMath::Max(1, Z), FMath::Max(1, Shell), AppliedMaxLod, RunCount);
+    }));
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainSelfTestCmd(
+    TEXT("VoxelTerrain.SelfTest"),
+    TEXT("VoxelTerrain.SelfTest [maxLod] : run the manifold / watertight check over the resident chunk meshes."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        int32 RunCount = 0;
+
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            // Skip default objects / templates and components that do not belong to this world.
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            const int32 MaxLod = Args.Num() > 0 ? FMath::Clamp(FCString::Atoi(*Args[0]), 0, VoxelLOD::MaxLOD)
+                : VoxelLOD::MaxLOD;
+            const int32 Detail = Args.Num() > 1 ? FMath::Clamp(FCString::Atoi(*Args[1]), 0, 64) : 0;
+            if (Args.Num() > 2) Comp->SelfTestQuantumPerVoxel = FMath::Clamp(FCString::Atoi(*Args[2]), 1, 4096);
+            Comp->RunWatertightCheck(MaxLod, Detail);
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.SelfTest: no UVoxelTerrainComponent instance in this world."));
+        }
+
+    }));
+
+// Console entry: VoxelTerrain.AutoSelfTest [delaySeconds] [runs]
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainOverlapCheckCmd(
+    TEXT("VoxelTerrain.OverlapCheck"),
+    TEXT("VoxelTerrain.OverlapCheck : report resident chunks whose volume is duplicated by finer resident chunks."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            Comp->RunVolumeOverlapCheck();
+            return;
+        }
+
+        UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.OverlapCheck: no UVoxelTerrainComponent in the world."));
+    }));
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoSelfTestCmd(
+	TEXT("VoxelTerrain.AutoSelfTest"),
+	TEXT("Schedules the watertight self-test on the first VoxelTerrain component found, so it can be driven from a command line."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (!World) return;
+
+		const float Delay = Args.Num() > 0 ? FCString::Atof(*Args[0]) : 15.f;
+
+		const int32 Runs = Args.Num() > 1 ? FCString::Atoi(*Args[1]) : 3;
+		const int32 MaxLod = Args.Num() > 2 ? FCString::Atoi(*Args[2]) : VoxelLOD::MaxLOD;
+		const int32 Detail = Args.Num() > 3 ? FMath::Clamp(FCString::Atoi(*Args[3]), 0, 64) : 0;
+		const int32 Quantum = Args.Num() > 4 ? FMath::Clamp(FCString::Atoi(*Args[4]), 1, 4096) : 0;
+
+		int32 Scheduled = 0;
+
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+			if (Quantum > 0) Comp->SelfTestQuantumPerVoxel = Quantum;
+			Comp->ScheduleSelfTest(Delay, Runs, MaxLod, Detail);
+			++Scheduled;
+		}
+
+		if (Scheduled == 0)
+		{
+			UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoSelfTest: no UVoxelTerrainComponent in the world."));
+		}
+	}));
+
+// ============================================================================
+// Debug patch dumps (VoxelTerrain.DumpPatch / VoxelTerrain.DumpCells)
+//
+// RunWatertightCheck can name a crack but not say why. These dumps print the mesher's own
+// input for a small window of one chunk: weights, case index, table class, the table edge
+// list and the world position of every crossing. A named crack can then be rebuilt line by
+// line in Tools/tv_lod3.py. The data path here mirrors the mesher's, it is not a re-derivation.
+// ============================================================================
+namespace
+{
+	// Mirrors of the constants in TransvoxelMesher.cpp / TransvoxelTransition.cpp.
+	const int32 DumpGridBit[9] = { 0, 1, 2, 7, 8, 3, 6, 5, 4 };
+	const int32 DumpCoarseSource[4] = { 0, 2, 6, 8 };
+
+	const FIntVector DumpCornerOffsets[8] = {
+		{ 0,0,0 }, { 1,0,0 }, { 0,1,0 }, { 1,1,0 },
+		{ 0,0,1 }, { 1,0,1 }, { 0,1,1 }, { 1,1,1 }
+	};
+
+	const TCHAR* DumpFaceName(int32 Face)
+	{
+		static const TCHAR* const Names[VoxelLOD::FaceCount] =
+			{ TEXT("-X"), TEXT("+X"), TEXT("-Y"), TEXT("+Y"), TEXT("-Z"), TEXT("+Z") };
+		return (Face >= 0 && Face < VoxelLOD::FaceCount) ? Names[Face] : TEXT("?");
+	}
+
+	int32 DumpInt(const TArray<FString>& Args, int32 Index, int32 Default)
+	{
+		return Args.IsValidIndex(Index) ? FCString::Atoi(*Args[Index]) : Default;
+	}
+}
+
+// ============================================================
+void UVoxelTerrainComponent::DumpTransitionPatch(const FChunkKey& Key, int32 Face,
+    int32 Cu0, int32 Cu1, int32 Cv0, int32 Cv1) const
+{
+	if (Key.LOD <= 0)
+	{
+		UE_LOG(LogVoxelTerrain, Error, TEXT("DumpPatch: LOD must be > 0."));
+		return;
+	}
+
+	int32 Axis, Sign;
+	VoxelLOD::AxisAndSign(Face, Axis, Sign);
+	int32 UAxis, VAxis;
+	VoxelLOD::TangentAxes(Face, UAxis, VAxis);
+
+	const int32 N = VoxelConfig::ChunkSize;
+	const int32 S = VoxelLOD::Step(Key.LOD);
+	const int32 FS = S >> 1;
+	const int32 FaceLat = (Sign > 0) ? N : 0;
+	const double PlaneL0 = (Sign > 0) ? (double)(N * S) : 0.0;
+	const double ChunkSizeWorld = VoxelLOD::ChunkWorldSize(Key.LOD);
+	const double Origin[3] = { Key.X * ChunkSizeWorld, Key.Y * ChunkSizeWorld, Key.Z * ChunkSizeWorld };
+
+	const uint8* StoredMask = ChunkTransitionMasks.Find(Key);
+	const uint8 Mask = StoredMask ? *StoredMask : 0;
+
+	UE_LOG(LogVoxelTerrain, Display,
+		TEXT("DumpPatch chunk (%d, %d, %d) LOD%d face %d(%s) mask=%d axis=%d sign=%d U=%d V=%d FaceLat=%d Step=%d"),
+		Key.X, Key.Y, Key.Z, Key.LOD, Face, DumpFaceName(Face), Mask, Axis, Sign, UAxis, VAxis, FaceLat, S);
+
+	FChunkKey FineKeys[4];
+	VoxelLOD::FineFaceChunks(Key, Face, FineKeys);
+	const FVoxelChunkData* Fine[4] = { nullptr, nullptr, nullptr, nullptr };
+
+	for (int32 i = 0; i < 4; ++i)
+	{
+		if (const TSharedPtr<FVoxelChunkData>* P = ChunkVoxelData.Find(FineKeys[i]))
+		{
+			Fine[i] = P->Get();
+		}
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("  fine[%d] = chunk (%d, %d, %d) LOD%d : %s"),
+			i, FineKeys[i].X, FineKeys[i].Y, FineKeys[i].Z, FineKeys[i].LOD,
+			Fine[i] ? TEXT("resident") : TEXT("MISSING"));
+	}
+
+	VoxelLOD::FTransitionFaceData Faces;
+	if (!VoxelLOD::BuildFineFace(Key, Face, Fine, Faces.Face[Face]))
+	{
+		UE_LOG(LogVoxelTerrain, Error, TEXT("DumpPatch: BuildFineFace failed (the mesher skips this face)."));
+		return;
+	}
+	const VoxelLOD::FTransitionFineFace& Grid = Faces.Face[Face];
+
+	for (int32 cu = Cu0; cu <= Cu1; ++cu)
+	{
+		for (int32 cv = Cv0; cv <= Cv1; ++cv)
+		{
+			int32 W[13];
+			for (int32 k = 0; k < 9; ++k)
+			{
+				W[k] = Grid.Get(2 * cu + (k % 3), 2 * cv + (k / 3));
+			}
+			for (int32 m = 0; m < 4; ++m)
+			{
+				W[9 + m] = W[DumpCoarseSource[m]];
+			}
+
+			int32 Case = 0;
+			for (int32 k = 0; k < 9; ++k)
+			{
+				if (W[k] < 0) Case |= (1 << DumpGridBit[k]);
+			}
+
+			FString Weights;
+			for (int32 k = 0; k < 13; ++k)
+			{
+				Weights += FString::Printf(TEXT("%d "), W[k]);
+			}
+
+			if (Case == 0 || Case == 511)
+			{
+				UE_LOG(LogVoxelTerrain, Display, TEXT("cell cu=%d cv=%d case=%d uniform, no triangles W=[%s]"),
+					cu, cv, Case, *Weights);
+				continue;
+			}
+
+			const int32 Raw = transitionCellClass[Case];
+			const int32 Class = Raw & 7;
+			const int32 VCount = transitionCellData[Class].geometryCounts >> 4;
+			const int32 TCount = transitionCellData[Class].geometryCounts & 0x0F;
+
+			UE_LOG(LogVoxelTerrain, Display,
+				TEXT("cell cu=%d cv=%d case=%d raw=%d class=%d flip=%d verts=%d tris=%d W=[%s]"),
+				cu, cv, Case, Raw, Class, (Raw & 8) ? 1 : 0, VCount, TCount, *Weights);
+
+			// The table edge list in table order, exactly as the mesher walks it.
+			int32 Slot = 0;
+			for (int32 e = 0; e < 12; ++e)
+			{
+				const unsigned char Entry = transitionVertexData[Case][e];
+				if (Entry == 0) break;
+
+				const int32 A = (Entry >> 4) & 0xF;
+				const int32 B = Entry & 0xF;
+				const bool bAPlane = (A < 9);
+				const bool bBPlane = (B < 9);
+				FString Info;
+
+				if (bAPlane && bBPlane)
+				{
+					const int32 Au = 2 * cu + (A % 3), Av = 2 * cv + (A / 3);
+					const int32 Bu = 2 * cu + (B % 3), Bv = 2 * cv + (B / 3);
+					const double WA = (double)W[A], WB = (double)W[B];
+					const double T = (WB != WA) ? ((-WA) / (WB - WA)) : 0.5;   // same formula as the mesher
+
+					double Pos[3];
+					Pos[Axis] = PlaneL0;
+					Pos[UAxis] = (double)Au * FS + (double)(Bu - Au) * FS * T;
+					Pos[VAxis] = (double)Av * FS + (double)(Bv - Av) * FS * T;
+
+					Info = FString::Printf(
+						TEXT("P%d(%d,%d)-P%d(%d,%d) wA=%d wB=%d t=%.6f pos=(%.4f, %.4f, %.4f)"),
+						A, Au, Av, B, Bu, Bv, W[A], W[B], T,
+						Pos[0] * VoxelConfig::VoxelSize + Origin[0],
+						Pos[1] * VoxelConfig::VoxelSize + Origin[1],
+						Pos[2] * VoxelConfig::VoxelSize + Origin[2]);
+				}
+				else
+				{
+					const int32 Half = bAPlane ? B : A;
+					const int32 Other = bAPlane ? A : B;
+					const int32 Lu = cu + ((Half == 10 || Half == 12) ? 1 : 0);
+					const int32 Lv = cv + ((Half == 11 || Half == 12) ? 1 : 0);
+					const int32 Ou = 2 * cu + (Other % 3), Ov = 2 * cv + (Other / 3);
+
+					int32 Raw3[3], Pulled[3];
+					Raw3[Axis] = FaceLat;
+					Raw3[UAxis] = Lu;
+					Raw3[VAxis] = Lv;
+					for (int32 a = 0; a < 3; ++a) Pulled[a] = Raw3[a];
+					VoxelLOD::LatticeLocalL0(Raw3[0], Raw3[1], Raw3[2], Mask, Key.LOD, Pulled);
+
+					Info = FString::Printf(
+						TEXT("P%d(%d,%d)-H%d lat=(%d,%d,%d) pulled=(%d,%d,%d) wPlane=%d wHalf=%d"),
+						bAPlane ? A : -1, bAPlane ? Ou : -1, bAPlane ? Ov : -1, Half,
+						Raw3[0], Raw3[1], Raw3[2], Pulled[0], Pulled[1], Pulled[2], W[Other], W[Half]);
+				}
+
+				UE_LOG(LogVoxelTerrain, Display, TEXT("  edge %d: %s"), Slot, *Info);
+				++Slot;
+			}
+
+			FString Tris;
+			for (int32 t = 0; t < TCount; ++t)
+			{
+				const int32 i0 = t * 3;
+				Tris += FString::Printf(TEXT("(%d,%d,%d) "),
+					transitionCellData[Class].vertexIndex[i0],
+					transitionCellData[Class].vertexIndex[i0 + 1],
+					transitionCellData[Class].vertexIndex[i0 + 2]);
+			}
+			UE_LOG(LogVoxelTerrain, Display, TEXT("  tris: %s"), *Tris);
+		}
+	}
+}
+
+// ============================================================
+void UVoxelTerrainComponent::DumpChunkCells(const FChunkKey& Key,
+    int32 X0, int32 X1, int32 Y0, int32 Y1, int32 Z0, int32 Z1) const
+{
+	const TSharedPtr<FVoxelChunkData>* DataPtr = ChunkVoxelData.Find(Key);
+	if (!DataPtr)
+	{
+		UE_LOG(LogVoxelTerrain, Error, TEXT("DumpCells: chunk (%d, %d, %d) LOD%d is not resident."),
+			Key.X, Key.Y, Key.Z, Key.LOD);
+		return;
+	}
+	const FVoxelChunkData& Chunk = **DataPtr;
+
+	uint8 Mask = 0;
+	if (const uint8* StoredMask = ChunkTransitionMasks.Find(Key)) Mask = *StoredMask;
+
+	VoxelLOD::FTransitionFaceData Faces;
+	if (Key.LOD > 0 && Mask != 0)
+	{
+		for (int32 Face = 0; Face < VoxelLOD::FaceCount; ++Face)
+		{
+			if (!(Mask & (1u << Face))) continue;
+
+			FChunkKey FineKeys[4];
+			VoxelLOD::FineFaceChunks(Key, Face, FineKeys);
+			const FVoxelChunkData* Fine[4] = { nullptr, nullptr, nullptr, nullptr };
+			for (int32 i = 0; i < 4; ++i)
+			{
+				if (const TSharedPtr<FVoxelChunkData>* P = ChunkVoxelData.Find(FineKeys[i])) Fine[i] = P->Get();
+			}
+			if (!VoxelLOD::BuildFineFace(Key, Face, Fine, Faces.Face[Face]))
+			{
+				Mask &= (uint8)~(1u << Face);
+				Faces.Face[Face].Weights.Reset();
+			}
+		}
+	}
+
+	const int32 Off = VoxelConfig::PaddedOffset;
+	const double ChunkSizeWorld = VoxelLOD::ChunkWorldSize(Key.LOD);
+	const double Origin[3] = { Key.X * ChunkSizeWorld, Key.Y * ChunkSizeWorld, Key.Z * ChunkSizeWorld };
+
+	UE_LOG(LogVoxelTerrain, Display, TEXT("DumpCells chunk (%d, %d, %d) LOD%d mask=%d"),
+		Key.X, Key.Y, Key.Z, Key.LOD, Mask);
+
+	for (int32 x = X0; x <= X1; ++x)
+	{
+		for (int32 y = Y0; y <= Y1; ++y)
+		{
+			for (int32 z = Z0; z <= Z1; ++z)
+			{
+				int32 W[8];
+				bool bPlane[8];
+				for (int32 k = 0; k < 8; ++k)
+				{
+					const int32 C[3] = { x + DumpCornerOffsets[k].X, y + DumpCornerOffsets[k].Y, z + DumpCornerOffsets[k].Z };
+					int8 PlaneWeight = 0;
+					bPlane[k] = (Key.LOD > 0 && Mask != 0)
+						&& VoxelLOD::PlaneWeight(Faces, C, Mask, Key.LOD, PlaneWeight);
+					W[k] = bPlane[k] ? (int32)PlaneWeight
+						: (int32)Chunk.At(C[0], C[1], C[2]).Weight;
+				}
+
+				int32 Case = 0;
+				for (int32 k = 0; k < 8; ++k)
+				{
+					if (W[k] < 0) Case |= (1 << k);
+				}
+
+				FString Weights;
+				for (int32 k = 0; k < 8; ++k)
+				{
+					Weights += FString::Printf(TEXT("%s%d"), bPlane[k] ? TEXT("p") : TEXT(""), W[k]);
+					if (k < 7) Weights += TEXT(",");
+				}
+
+				if (Case == 0 || Case == 255)
+				{
+					UE_LOG(LogVoxelTerrain, Display, TEXT("cell (%d, %d, %d) case=%d uniform W=[%s]"), x, y, z, Case, *Weights);
+					continue;
+				}
+
+				const int32 Raw = regularCellClass[Case];
+				const int32 Class = Raw & 7;
+				const int32 VCount = regularCellData[Class].geometryCounts >> 4;
+				const int32 TCount = regularCellData[Class].geometryCounts & 0x0F;
+
+				UE_LOG(LogVoxelTerrain, Display,
+					TEXT("cell (%d, %d, %d) case=%d raw=%d class=%d verts=%d tris=%d W=[%s]"),
+					x, y, z, Case, Raw, Class, VCount, TCount, *Weights);
+
+				for (int32 v = 0; v < 12; ++v)
+				{
+					const unsigned short Entry = regularVertexData[Case][v];
+					if (Entry == 0) break;
+
+					const int32 A = (Entry >> 4) & 0x0F;
+					const int32 B = Entry & 0x0F;
+					if (A >= 8 || B >= 8) continue;
+
+					const FIntVector& OA = DumpCornerOffsets[A];
+					const FIntVector& OB = DumpCornerOffsets[B];
+
+					const double WA = (double)W[A], WB = (double)W[B];
+					const double T = (WB != WA) ? ((-WA) / (WB - WA)) : 0.5;   // same formula as the mesher
+
+					double Pos[3];
+					for (int32 a = 0; a < 3; ++a)
+					{
+						const int32 La = x + OA.X, Lb = x + OB.X;
+						const int32 Sa = (a == 0) ? La : (a == 1) ? y + OA.Y : z + OA.Z;
+						const int32 Sb = (a == 0) ? Lb : (a == 1) ? y + OB.Y : z + OB.Z;
+						Pos[a] = (double)Sa + (double)(Sb - Sa) * T;
+					}
+
+					UE_LOG(LogVoxelTerrain, Display,
+						TEXT("  edge %d c0=%d c1=%d wA=%d wB=%d t=%.6f pos=(%.4f, %.4f, %.4f)"),
+						v, A, B, W[A], W[B], T,
+						Pos[0] * VoxelConfig::VoxelSize + Origin[0],
+						Pos[1] * VoxelConfig::VoxelSize + Origin[1],
+						Pos[2] * VoxelConfig::VoxelSize + Origin[2]);
+				}
+
+				FString Tris;
+				for (int32 t = 0; t < TCount; ++t)
+				{
+					const int32 i0 = t * 3;
+					Tris += FString::Printf(TEXT("(%d,%d,%d) "),
+						regularCellData[Class].vertexIndex[i0],
+						regularCellData[Class].vertexIndex[i0 + 1],
+						regularCellData[Class].vertexIndex[i0 + 2]);
+				}
+				UE_LOG(LogVoxelTerrain, Display, TEXT("  tris: %s"), *Tris);
+			}
+		}
+	}
+}
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainDumpPatchCmd(
+	TEXT("VoxelTerrain.DumpPatch"),
+	TEXT("VoxelTerrain.DumpPatch x y z lod face u0 u1 v0 v1 : print the transition cells of one chunk face."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (!World) return;
+
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			// Same component selection as VoxelTerrain.SelfTest: skip the class default object and other worlds.
+			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+			Comp->DumpTransitionPatch(
+				FChunkKey(DumpInt(Args, 0, 0), DumpInt(Args, 1, 0), DumpInt(Args, 2, 0), DumpInt(Args, 3, 1)),
+				DumpInt(Args, 4, 1), DumpInt(Args, 5, 0), DumpInt(Args, 6, 0),
+				DumpInt(Args, 7, 0), DumpInt(Args, 8, 0));
+			return;
+		}
+
+		UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.DumpPatch: no UVoxelTerrainComponent in the world."));
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainDumpCellsCmd(
+	TEXT("VoxelTerrain.DumpCells"),
+	TEXT("VoxelTerrain.DumpCells x y z lod x0 x1 y0 y1 z0 z1 : print the regular cells of one chunk."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (!World) return;
+
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			// Same component selection as VoxelTerrain.SelfTest: skip the class default object and other worlds.
+			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+			Comp->DumpChunkCells(
+				FChunkKey(DumpInt(Args, 0, 0), DumpInt(Args, 1, 0), DumpInt(Args, 2, 0), DumpInt(Args, 3, 0)),
+				DumpInt(Args, 4, 0), DumpInt(Args, 5, 0), DumpInt(Args, 6, 0),
+				DumpInt(Args, 7, 0), DumpInt(Args, 8, 0), DumpInt(Args, 9, 0));
+			return;
+		}
+
+		UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.DumpCells: no UVoxelTerrainComponent in the world."));
+	}));
+
+// ============================================================
+void UVoxelTerrainComponent::QueueDumpAfterSelfTest(const FDumpRequest& Request)
+{
+    PendingDumps.Add(Request);
+
+    if (!bAutoSelfTest || AutoSelfTestRunsLeft <= 0)
+    {
+        UE_LOG(LogVoxelTerrain, Warning,
+            TEXT("Dump: queued but no SelfTest run is scheduled; run VoxelTerrain.AutoSelfTest first."));
+    }
+
+    UE_LOG(LogVoxelTerrain, Display, TEXT("Dump: queued %s for chunk (%d, %d, %d) LOD%d"),
+        Request.bCells ? TEXT("cells") : TEXT("transition patch"),
+        Request.Key.X, Request.Key.Y, Request.Key.Z, Request.Key.LOD);
+}
+
+void UVoxelTerrainComponent::QueueNormalCheckAfterSelfTest(int32 MaxLodToCheck, int32 DetailReports)
+{
+    bPendingNormalCheck = true;
+    PendingNormalCheckLod = FMath::Clamp(MaxLodToCheck, 0, VoxelLOD::MaxLOD);
+    PendingNormalCheckDetail = FMath::Clamp(DetailReports, 0, 64);
+
+    if (!bAutoSelfTest || AutoSelfTestRunsLeft <= 0)
+    {
+        UE_LOG(LogVoxelTerrain, Warning,
+            TEXT("NormalCheck: queued but no SelfTest run is scheduled; run VoxelTerrain.AutoSelfTest first."));
+    }
+
+    UE_LOG(LogVoxelTerrain, Display, TEXT("NormalCheck: queued for LOD <= %d"), PendingNormalCheckLod);
+}
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoNormalCheckCmd(
+	TEXT("VoxelTerrain.AutoNormalCheck"),
+	TEXT("VoxelTerrain.AutoNormalCheck [maxLod] [detail] : run the shading-quality pass after the scheduled SelfTest."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (!World) return;
+
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+			const int32 MaxLod = Args.Num() > 0 ? FMath::Clamp(FCString::Atoi(*Args[0]), 0, VoxelLOD::MaxLOD)
+				: VoxelLOD::MaxLOD;
+			const int32 Detail = Args.Num() > 1 ? FMath::Clamp(FCString::Atoi(*Args[1]), 0, 64) : 8;
+			Comp->QueueNormalCheckAfterSelfTest(MaxLod, Detail);
+			return;
+		}
+
+		UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoNormalCheck: no UVoxelTerrainComponent in the world."));
+	}));
+
+	// ---------------------------------------------------------------------------
+	// VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delaySeconds] [repeat] [stepSeconds]
+	//
+	// Queues moves of the view target that StreamTick applies on the game thread. The watertight
+	// and overlap verdicts are usually taken on a settled world; the failures that were hard to
+	// find all happened while the camera was travelling, when a chunk is kept by the unload slack
+	// on one side and dropped by the coverage rule on the other. Repeating the move tests several
+	// crossings of a chunk boundary in one run.
+	// ---------------------------------------------------------------------------
+	static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoMoveViewCmd(
+		TEXT("VoxelTerrain.AutoMoveView"),
+		TEXT("VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delaySeconds] [repeat] [stepSeconds] : queue moves of the view target so streaming is measured while the camera travels."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+		{
+			if (!World) return;
+
+			const FVector Offset(
+				Args.Num() > 0 ? FCString::Atof(*Args[0]) : 1000.0f,
+				Args.Num() > 1 ? FCString::Atof(*Args[1]) : 1000.0f,
+				Args.Num() > 2 ? FCString::Atof(*Args[2]) : 0.0f);
+			const double Delay = Args.Num() > 3 ? FMath::Max(0.0, FCString::Atod(*Args[3])) : 0.0;
+			const int32 Repeat = Args.Num() > 4 ? FMath::Clamp(FCString::Atoi(*Args[4]), 1, 32) : 1;
+			const double Step = Args.Num() > 5 ? FMath::Max(0.5, FCString::Atod(*Args[5])) : 3.0;
+
+			int32 RunCount = 0;
+			const double Now = FPlatformTime::Seconds();
+
+			for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+			{
+				if (!IsValid(*It) || (*It)->GetWorld() != World) continue;
+				++RunCount;
+				for (int32 r = 0; r < Repeat; ++r)
+				{
+					(*It)->AddPendingViewMove(Now + Delay + (double)r * Step, Offset);
+				}
+			}
+
+			if (RunCount > 0)
+			{
+				UE_LOG(LogVoxelTerrain, Display,
+					TEXT("VoxelTerrain.AutoMoveView: queued %d move(s) of (%.0f, %.0f, %.0f) cm every %.1f s, first in %.1f s, for %d component(s)."),
+					Repeat, Offset.X, Offset.Y, Offset.Z, Step, Delay, RunCount);
+				return;
+			}
+
+			UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoMoveView: no UVoxelTerrainComponent in the world."));
+		}));
+
+	// ---------------------------------------------------------------------------
+	// VoxelTerrain.BenchEdit [radiusWorldUnits] [iterations]
+	//
+	// Editing only re-meshes the edited cell box, but the shading pass at the end of
+	// GenerateRegularPartial is a different question: FaceNormal recomputes every vertex of the
+	// whole chunk mesh, because the filter above it has just deleted triangles whose normals the
+	// surviving vertices still carry, while FlatFaceNormal only splits the triangles this call
+	// appended. BenchEdit carves and fills a brush a few times near the view target and reports the
+	// two halves of the rebuild separately, so the price of a normal source on the editing path is
+	// a number rather than an argument.
+	// ---------------------------------------------------------------------------
+	static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainBenchEditCmd(
+		TEXT("VoxelTerrain.BenchEdit"),
+		TEXT("VoxelTerrain.BenchEdit [radiusWorldUnits] [iterations] [delaySeconds] : carve and fill a sphere brush near the view target and report where the partial re-mesh time goes. With a delay the measurement runs that many seconds later, once the world has streamed in."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+		{
+			if (!World) return;
+
+			const float Radius = Args.Num() > 0 ? FMath::Clamp(FCString::Atof(*Args[0]), 50.0f, 2000.0f) : 300.0f;
+			const int32 Iterations = Args.Num() > 1 ? FMath::Clamp(FCString::Atoi(*Args[1]), 1, 64) : 8;
+			const float Delay = Args.Num() > 2 ? FMath::Max(0.0f, FCString::Atof(*Args[2])) : 0.0f;
+
+			for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+			{
+				if (!IsValid(*It) || (*It)->GetWorld() != World) continue;
+				UVoxelTerrainComponent* Comp = *It;
+
+				if (Delay > 0.0f)
+				{
+					Comp->ScheduleBenchEdit(FPlatformTime::Seconds() + (double)Delay, Radius, Iterations);
+					return;
+				}
+
+				Comp->RunBenchEdit(Radius, Iterations);
+				return;
+			}
+
+			UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.BenchEdit: no UVoxelTerrainComponent in the world."));
+		}));
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoDumpPatchCmd(
+	TEXT("VoxelTerrain.AutoDumpPatch"),
+	TEXT("VoxelTerrain.AutoDumpPatch x y z lod face u0 u1 v0 v1 : dump those transition cells after the scheduled SelfTest."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (!World) return;
+
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			// Same component selection as VoxelTerrain.SelfTest: skip the class default object and other worlds.
+			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+			UVoxelTerrainComponent::FDumpRequest Request;
+			Request.Key = FChunkKey(DumpInt(Args, 0, 0), DumpInt(Args, 1, 0), DumpInt(Args, 2, 0), DumpInt(Args, 3, 1));
+			Request.bCells = false;
+			Request.Face = DumpInt(Args, 4, 1);
+			Request.U0 = DumpInt(Args, 5, 0);
+			Request.U1 = DumpInt(Args, 6, 0);
+			Request.V0 = DumpInt(Args, 7, 0);
+			Request.V1 = DumpInt(Args, 8, 0);
+			Comp->QueueDumpAfterSelfTest(Request);
+			return;
+		}
+
+		UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoDumpPatch: no UVoxelTerrainComponent in the world."));
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoDumpCellsCmd(
+	TEXT("VoxelTerrain.AutoDumpCells"),
+	TEXT("VoxelTerrain.AutoDumpCells x y z lod x0 x1 y0 y1 z0 z1 : dump those regular cells after the scheduled SelfTest."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (!World) return;
+
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			// Same component selection as VoxelTerrain.SelfTest: skip the class default object and other worlds.
+			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+			UVoxelTerrainComponent::FDumpRequest Request;
+			Request.Key = FChunkKey(DumpInt(Args, 0, 0), DumpInt(Args, 1, 0), DumpInt(Args, 2, 0), DumpInt(Args, 3, 0));
+			Request.bCells = true;
+			Request.X0 = DumpInt(Args, 4, 0);
+			Request.X1 = DumpInt(Args, 5, 0);
+			Request.Y0 = DumpInt(Args, 6, 0);
+			Request.Y1 = DumpInt(Args, 7, 0);
+			Request.Z0 = DumpInt(Args, 8, 0);
+			Request.Z1 = DumpInt(Args, 9, 0);
+			Comp->QueueDumpAfterSelfTest(Request);
+			return;
+		}
+
+		UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoDumpCells: no UVoxelTerrainComponent in the world."));
+	}));
