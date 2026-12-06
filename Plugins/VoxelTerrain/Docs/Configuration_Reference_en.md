@@ -273,3 +273,18 @@ NormalCheck summary: stored normals vs geometry mean=0.000 deg, 100.00 % of vert
 NormalCheck memory: resident meshes=5324  verts=7651024  used 6.97 GiB physical, peak 11.53 GiB virtual, available 3.44 GiB virtual
 AutoQuit: ending the session, 5324 resident chunks
 ```
+
+Everything in that block except the `NormalCheck memory` line is bit-reproducible: a re-run of the same
+command line on the same build (2026-12-06, `Saved/Logs/World_verify_64.log`) reported the same resident
+counts, the same triangle counts, the same internal / skipped boundary edge counts, the same flat-edge and
+slope-census buckets and the same `AutoQuit: … 5324 resident chunks`. The memory line is an OS reading and
+drifts by a few hundredths of a GiB between runs (6.97 / 11.53 in one run, 7.00 / 11.51 in the re-run);
+what matters there is the order of magnitude and the trend when a parameter changes, not the last digit.
+
+Both tolerances are also run with the camera walking, which meshes the world in a different order:
+`-ExecCmds="VoxelTerrain.AutoMoveView 1200 600 0 12 34 4, VoxelTerrain.AutoSelfTest 175 1 2 10 64,
+VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 215"` and
+`-ExecCmds="VoxelTerrain.AutoMoveView 2400 1200 0 12 22 3, VoxelTerrain.AutoSelfTest 95 2 2 10 1024,
+VoxelTerrain.AutoQuit 165"`. Both end `RESULT CLEAN` plus `RESULT WATERTIGHT` at LOD0 / LOD≤1 / LOD≤2
+(`World_verify_walk64.log`, `World_verify_move_1024.log`); what a check fired while the moves are still in
+flight means is in Troubleshooting §2.1.

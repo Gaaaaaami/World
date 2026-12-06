@@ -173,6 +173,21 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   when demanded chunks are neither resident, requested nor covered by a finer window. Forcing a check
   every ~6 s while the LOD0 window was only 2 232 / 3 200 filled produced cracks up to 10 132 with
   `overlaps=0` under that label; the same world once settled reported 0.
+  The same rule applies to a camera that is still moving, and a moving world is worth checking because it
+  is the case where chunks are meshed in a different order. Scheduled after the walk finishes, both
+  tolerances are green: `VoxelTerrain.AutoMoveView 1200 600 0 12 34 4` with the check at 175 s gave
+  `Volume overlap: none → RESULT CLEAN` and 9 248 332 / 14 111 903 / 22 535 858 internal edges at 1/64
+  (`Saved/Logs/World_verify_walk64.log`); `AutoMoveView 2400 1200 0 12 22 3` with the check at 95 s gave
+  the same clean verdict and 9 924 224 / 14 999 526 / 23 286 230 internal edges under the strict 1/1024
+  probe (`Saved/Logs/World_verify_move_1024.log`) - the region is a different set of chunks after a walk,
+  so those counts differ from the stationary ones and both SelfTest runs of one session still agree
+  bit for bit. A check fired *during* the moves instead reports
+  `fully redundant=0, partially overlapped=0, stuck under finer window=108 → RESULT OVERLAP` and
+  `cracks=3 344 / 6 802 → RESULT BROKEN (STREAMING NOT SETTLED)` while LOD0 itself stays
+  `RESULT WATERTIGHT`: chunks alive on the unload delay, over a resident set that is mid-update. The
+  archived pre-fix run of the same walk showed the same shape (108 / 5 230 / 9 078), so the verdict is
+  the streaming state, not a seam defect. Schedule `AutoSelfTest` after the last `AutoMoveView` step plus
+  a settle margin.
 * Cost of the alignment: the finest window grows by at most `2^StreamingMaxLOD - 1` chunks per axis; in a
   shipped run the LOD0 window went from 1 944 to 3 200 cells, so plan for roughly half again as many
   LOD0 chunks. `VoxelTerrain.StreamRadius <xy> [z] [shell]` changes the radii at runtime, which is how

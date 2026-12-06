@@ -147,6 +147,18 @@ LOD≤2 都是 `RESULT WATERTIGHT`。
   每条 `SelfTest LOD…` 都带 `unfilled window cells`，而当被要求的区块既不常驻、也未请求、也没被更细窗口覆盖时，
   结论变成 `RESULT BROKEN (STREAMING NOT SETTLED)`。在 LOD0 窗口只填到 2 232 / 3 200 时每 ~6 秒强制一次检查，
   裂缝最多到 10 132 且 `overlaps=0`，并带该标签；同一个世界一旦稳定就是 0。
+  相机还在移动时同一条规则也适用，而移动中的世界值得查，因为那时区块的网格化顺序与静止时不同。
+  把检查排在行走结束之后，两个容差都是绿的：`VoxelTerrain.AutoMoveView 1200 600 0 12 34 4` 配 175 秒的
+  检查，得到 `Volume overlap: none → RESULT CLEAN` 与 9 248 332 / 14 111 903 / 22 535 858 条内部边（1/64，
+  `Saved/Logs/World_verify_walk64.log`）；`AutoMoveView 2400 1200 0 12 22 3` 配 95 秒的检查，同样是 CLEAN，
+  并在严格的 1/1024 探针下得到 9 924 224 / 14 999 526 / 23 286 230 条内部边
+  （`Saved/Logs/World_verify_move_1024.log`）——走过一段之后常驻的是另一批区块，所以这些数字与静止时不同，
+  但同一次运行的两轮 SelfTest 仍然逐位一致。反过来，在移动还在进行中做检查，会得到
+  `fully redundant=0, partially overlapped=0, stuck under finer window=108 → RESULT OVERLAP` 与
+  `cracks=3 344 / 6 802 → RESULT BROKEN (STREAMING NOT SETTLED)`，而 LOD0 本身仍是 `RESULT WATERTIGHT`：
+  靠卸载松弛活着的区块，加一个正在更新中的常驻集。修复前同一段行走的归档运行形状完全相同
+  （108 / 5 230 / 9 078），所以那个结论说的是流送状态，不是接缝缺陷。把 `AutoSelfTest` 排在最后一个
+  `AutoMoveView` 步之后、再留一点稳定时间。
 * 对齐的代价：最细一级的窗口每轴最多增长 `2^StreamingMaxLOD - 1` 个区块；一次出厂构建里 LOD0 窗口从
   1 944 个 cell 变成 3 200 个，因此要按多出将近一倍的 LOD0 区块数做预算。`VoxelTerrain.StreamRadius
   <xy> [z] [shell]` 可以在运行时改变半径，奇数组偶校验就是用它验证的。

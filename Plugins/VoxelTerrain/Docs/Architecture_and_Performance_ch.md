@@ -158,6 +158,8 @@ VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 185"` —— 最后那�
 而不必从外面干掉的原因（Configuration_Reference_ch.md §8）——同一次运行还报了 `Volume overlap: none →
 RESULT CLEAN`、在 LOD0 / LOD≤1 / LOD≤2 都是 `RESULT WATERTIGHT`，以及 `NormalCheck memory:
 resident meshes=5324 verts=7651024 used 6.97 GiB physical, peak 11.53 GiB virtual`。
+内存这一行是一次运行里唯一会变动的数字：同一构建、同一命令行重跑（2026-12-06，
+`Saved/Logs/World_verify_64.log`）其他数字逐字相同，而读数本身是 7.00 GiB 物理 / 11.51 GiB 峰值虚拟。
 
 然后故意用同样的方式测了 `1`（`ApplyFlatFaceNormals`），因为它正是那个看起来很便宜、其实不便宜的选项。
 几何完全不变——三角形数相同、内部边数相同、`RESULT WATERTIGHT` 也相同——但每个三角形拿到属于自己的三个

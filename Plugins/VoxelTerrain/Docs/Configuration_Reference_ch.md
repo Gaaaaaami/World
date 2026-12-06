@@ -263,3 +263,16 @@ NormalCheck summary: stored normals vs geometry mean=0.000 deg, 100.00 % of vert
 NormalCheck memory: resident meshes=5324  verts=7651024  used 6.97 GiB physical, peak 11.53 GiB virtual, available 3.44 GiB virtual
 AutoQuit: ending the session, 5324 resident chunks
 ```
+
+除了 `NormalCheck memory` 那一行，上面这块数字都是可复现的：同一构建、同一命令行重跑一次
+（2026-12-06，`Saved/Logs/World_verify_64.log`）得到的常驻区块数、三角形数、内部边与跳过边界边数、
+flat edges 与 slope census 的分桶、以及 `AutoQuit: … 5324 resident chunks` 全部逐字相同。内存那一行是
+操作系统读数，每次跑会差百分之几 GiB（一次 6.97 / 11.53，重跑 7.00 / 11.51）：它有意义的是量级与改参数
+时的趋势，而不是最后一位。
+
+两个容差也都用“相机在走”的方式跑过，那会换一种顺序网格化这个世界：
+`-ExecCmds="VoxelTerrain.AutoMoveView 1200 600 0 12 34 4, VoxelTerrain.AutoSelfTest 175 1 2 10 64,
+VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 215"` 与
+`-ExecCmds="VoxelTerrain.AutoMoveView 2400 1200 0 12 22 3, VoxelTerrain.AutoSelfTest 95 2 2 10 1024,
+VoxelTerrain.AutoQuit 165"`。两者都是 `RESULT CLEAN` 加 LOD0 / LOD≤1 / LOD≤2 三级 `RESULT WATERTIGHT`
+（`World_verify_walk64.log`、`World_verify_move_1024.log`）；在移动还在进行中做检查意味着什么，见故障排查 §2.1。

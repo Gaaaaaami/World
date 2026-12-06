@@ -180,6 +180,9 @@ VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 185"` at the default rad
 lets that run be scripted instead of killed from outside (Configuration_Reference_en.md §8) — which on the
 same run reported `Volume overlap: none → RESULT CLEAN`, `RESULT WATERTIGHT` at LOD0 / LOD≤1 / LOD≤2 and
 `NormalCheck memory: resident meshes=5324 verts=7651024 used 6.97 GiB physical, peak 11.53 GiB virtual`.
+That memory line is the only figure in such a run that moves: re-running the same command line on the same
+build (2026-12-06, `Saved/Logs/World_verify_64.log`) reproduced every other number of the run byte for
+byte, while the reading itself came out 7.00 GiB physical / 11.51 GiB peak virtual.
 
 `1` (`ApplyFlatFaceNormals`) was then measured on purpose, because it is the option that looks free and is
 not. The geometry is untouched — same triangle counts, same internal edge counts, same `RESULT WATERTIGHT`

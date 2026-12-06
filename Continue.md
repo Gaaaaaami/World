@@ -56,6 +56,33 @@ LOD1 chunk `(5,−5,−2)` 存的是 `(74 104.3438, …)` —— 差 0.0078 cm�
 - `Tools/__pycache__/` 进 `.gitignore`（根目录那个 4.3 MB 的 `pi-session-*.html` 会话导出保留在原处，
   已被 git 忽略 —— 它是上一轮明确决定“忽略但留着”的产物）。
 
+**6. 提交后的复验（commit `e110a22` + `3eaa55c` 之后跑的）**
+编译：`touch` 三个改过的 .cpp 后重新构建（`Tools/_scratch/build17.txt`），UBA 重编 `Module.VoxelTerrain.cpp`
+并重链 `UnrealEditor-VoxelTerrain.dll`，`Result: Succeeded`，插件零 warning / 零 error。
+两项回归在新链接出来的二进制上重跑（`Saved/Logs/World_verify_64.log` 与 `Saved/Logs/World_verify_1024.log`）：
+引擎退出码均为 0，`Volume overlap: none (resident chunks=5324) -> RESULT CLEAN`，`1/64` 三级 WATERTIGHT
+（9 201 020 / 13 555 247 / 22 199 875）与 `1/1024` 三级 WATERTIGHT（9 201 072 / 13 555 326 / 22 199 935），
+与文档里的数字逐字一致，NormalCheck 也是 `100.00 %` / `RESULT NORMALS ARE GEOMETRY-TRUE`。
+*决定性：把两份日志的 `LogVoxelTerrain` 全部输出逐行 diff，`World_sharedspace_64` 与 `World_verify_64`
+只有一行不同——`NormalCheck memory`（6.97 / 11.53 对比 7.00 / 11.51 GiB），那是操作系统读数，
+以运行会有百分之几 GiB 漂移。文档里已写明哪个数字可复现、哪个不会。*
+日志里与插件无关的固定噪声（每一跑都一模一样，包括归档里最早的日志）：13 条
+`LogAutomationTest: Error: Condition failed`（引擎自带内容测试，在 `Initializing Engine...` 之前）与
+5 条 `LogPython: Error`（引擎的 `ToolsetRegistry/Content/Python/init_unreal.py` 找不到 `unreal.PythonTestRunner`）。
+`LogVoxelTerrain` 里没有任何 Error。
+
+*移动场景也重跑了（区块网格化顺序不同，这是共享格点空间最该出问题的地方）：*
+- `AutoMoveView 1200 600 0 12 34 4` + `AutoSelfTest 175 1 2 10 64` + `AutoQuit 215`（走完 34 步、稳定后检查）：
+  CLEAN + 三级 WATERTIGHT（9 248 332 / 14 111 903 / 22 535 858）+ NORMALS GEOMETRY-TRUE（`World_verify_walk64.log`）。
+- `AutoMoveView 2400 1200 0 12 22 3` + `AutoSelfTest 95 2 2 10 1024` + `AutoQuit 165`：两轮都是 CLEAN +
+  三级 WATERTIGHT（9 924 224 / 14 999 526 / 23 286 230）（`World_verify_move_1024.log`）——行走后常驻的是
+  另一批区块，所以边数与静止时不同，但同一次运行的两轮逐位一致。
+- 顺便发现一个文档缺口：如果在移动还在进行中做检查（如 `AutoSelfTest 95` 碰上一个跑到 144 s 的行走），会得到
+  `stuck under finer window=108 → RESULT OVERLAP` 与 `cracks=3 344 / 6 802 → RESULT BROKEN (STREAMING NOT SETTLED)`，
+  而 LOD0 仍 WATERTIGHT。对照归档里修复前的同一段行走（108 / 5 230 / 9 078）形状完全相同，所以那是卸载松弛 +
+  常驻集正在更新，不是接缝缺陷。已在故障排查 §2.1 与 Configuration_Reference §8/§9 写成规则：`AutoSelfTest` 要排在最后一个
+  `AutoMoveView` 步之后并留稳定时间。
+
 **仍然在容差下面的东西（下一轮的候选，不是 bug）**
 crossing 参数是从两端权重解出来的：同一条边从另一端算的是 `-WB/(WA-WB)` 而不是 `-WA/(WB-WA)`，两者差约
 一个 ulp 的 `t`（~1e-6 cm，比 1/1024 的 0.0488 cm 小四个数量级）。要再把探针收紧一档，就得把 crossing 写成
