@@ -6,11 +6,23 @@
 /** Density weight: negative means solid, see FVoxel::IsSolid(). */
 using FVoxelWeight = int8;
 
-/** One voxel sample: density weight plus the material id reserved for future use. */
+/**
+ * One voxel sample: the density weight, and nothing else.
+ *
+ * sizeof(FVoxel) is the most expensive number in the plugin. A resident chunk caches
+ * PaddedStride^3 = 300 763 samples, so every byte of this struct costs 293 KiB per resident chunk
+ * - about 1.5 GiB for the 5 324 chunks the shipped radii settle at, on top of the meshes.
+ *
+ * The struct used to carry a second byte, a material id nothing ever read: the mesher, the
+ * transition layer, ApplyEdit, the collision path and the vertex-colour path all work from Weight
+ * alone (vertex colour comes from ComputeColor(), not from a material table). That byte therefore
+ * doubled the whole voxel cache. If per-voxel materials are ever needed, add them as their own
+ * opt-in grid (FVoxelMaterialGrid, allocated only by the generator that fills it) rather than a
+ * second member here, so components that never use materials do not pay 293 KiB per chunk for one.
+ */
 struct FVoxel
 {
     FVoxelWeight Weight = 0;
-    uint8        Material = 0;
 
     FORCEINLINE bool IsSolid() const { return Weight < 0; }
 };

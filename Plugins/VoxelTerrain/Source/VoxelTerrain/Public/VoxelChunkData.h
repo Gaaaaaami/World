@@ -41,4 +41,16 @@ struct FVoxelChunkData
         return SurfaceGrid[ix * VoxelConfig::PaddedStride + iy];
     }
     FORCEINLINE const FVoxel& At(int32 x, int32 y, int32 z) const { return Voxels[Index(x, y, z)]; }
+
+    /**
+     * Bytes this chunk's arrays actually hold.
+     *
+     * Reported by the streaming memory governor (VoxelTerrain.MemoryStats): the voxel cache is the
+     * term that decides how many chunks a machine can keep resident, and it is sizeof(FVoxel) times
+     * a fixed sample count, so it is worth printing next to the resident chunk count.
+     */
+    int64 GetAllocatedBytes() const
+    {
+        return (int64)Voxels.GetAllocatedSize() + (int64)SurfaceGrid.GetAllocatedSize();
+    }
 };

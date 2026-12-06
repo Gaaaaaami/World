@@ -737,6 +737,216 @@ void UVoxelTerrainComponent::RunBenchEdit(float RadiusWorldUnits, int32 Iteratio
         Rebuilt, Elapsed, Edits ? Elapsed / (double)Edits : 0.0);
 }
 
+UVoxelTerrainComponent::FStreamingFootprint UVoxelTerrainComponent::EstimateStreamingFootprint() const
+{
+    FStreamingFootprint F;
+    F.ResidentChunks = ChunkMeshes.Num();
+    F.InFlightChunks = RequestedChunks.Num();
+
+    // Measured from the arrays themselves rather than from a chunk count: an LOD2 chunk and an LOD0
+    // chunk cost the same per chunk here (the cache is a fixed 67^3 grid at every LOD), but the meshes
+    // are not comparable, and only the arrays know what either of them actually allocated.
+    for (const TPair<FChunkKey, TSharedPtr<FVoxelChunkData>>& Pair : ChunkVoxelData)
+    {
+        if (Pair.Value.IsValid()) F.VoxelBytes += Pair.Value->GetAllocatedBytes();
+    }
+    for (const TPair<FChunkKey, TSharedPtr<FVoxelMeshData>>& Pair : ChunkMeshes)
+    {
+        if (Pair.Value.IsValid()) F.MeshBytes += Pair.Value->GetAllocatedBytes();
+    }
+
+    F.TotalBytes = F.VoxelBytes + F.MeshBytes;
+    return F;
+}
+
+void UVoxelTerrainComponent::QueryMemoryHeadroom(int64& OutCommitFreeBytes, int64& OutPhysicalFreeBytes) const
+{
+    // System-wide numbers, which is what an allocation failure is decided by: the terrain is not the
+    // only process on the machine, and AvailableVirtual is min(free virtual, free page file).
+    const FPlatformMemoryStats Stats = FPlatformMemory::GetStats();
+
+    OutCommitFreeBytes = (int64)Stats.AvailableVirtual;
+    OutPhysicalFreeBytes = (int64)Stats.AvailablePhysical;
+}
+
+UVoxelTerrainComponent::FGuardDecision UVoxelTerrainComponent::UpdateStreamingMemoryGuard(double Now, int32 MaxLod,
+    const FStreamingFootprint& Footprint, int64 CommitFreeBytes, int64 PhysicalFreeBytes)
+{
+    FGuardDecision Decision;
+
+    const int64 ReserveBytes = (int64)FMath::Max(128, MemoryGuardReserveMB) * 1024LL * 1024LL;
+
+    // bStreamingMemoryGuard can also be flipped from the details panel, not just from
+    // VoxelTerrain.MemoryGuard, so the ladder is cleared here as well.
+    if (!bStreamingMemoryGuard && GuardCutLevel != 0)
+    {
+        GuardCutLevel = 0;
+        bGuardEngagedLogged = false;
+    }
+
+    // What the terrain is holding, for the log. EstimateStreamingFootprint counts the CPU-side arrays; the
+    // scene proxy keeps a second, GPU-side copy of every chunk mesh (FPositionVertexBuffer,
+    // FStaticMeshVertexBuffer, FColorVertexBuffer and an index buffer per chunk) and the collision sections
+    // hold cooked physics data. Those are not added to the test below on purpose:
+    //
+    //   CommitFree = CommitLimit - (engine baseline + terrain total)
+    //   Spare      = CommitLimit - engine baseline - Reserve          (the terrain's budget)
+    //
+    // so "CommitFree < Reserve" is exactly "terrain total > Spare": the terrain is over its budget. That is
+    // also why the terrain's own byte count does not belong on the same side of the comparison - adding it
+    // asks for CommitFree < Reserve + terrain, which is terrain > Spare/2 (and with a mirror of the mesh
+    // counted too, terrain > Spare/3), so the guard starts giving up shells while there is still room for
+    // them. The GPU-side mirror and the collision data are already subtracted from CommitFree by the
+    // operating system; adding them again charges the terrain twice.
+    //
+    // The same algebra is what keeps the guard from cutting for somebody else's working set: when the
+    // terrain is small, CommitFree is large, and the test cannot fire.
+    Decision.bCommitTight = bStreamingMemoryGuard && (CommitFreeBytes < ReserveBytes);
+
+    // In flight counts against the cap because those chunks are about to become resident.
+    Decision.bOverChunkCap = (MaxResidentChunks > 0)
+        && (Footprint.ResidentChunks + Footprint.InFlightChunks >= MaxResidentChunks);
+
+    Decision.bBlockRequests = Decision.bCommitTight || Decision.bOverChunkCap;
+
+    // Cut ladder: one step per LOD shell given up (cheapest geometry, biggest radius, fewest chunks per
+    // cell), and only after every shell is gone does it start shortening the window radii.
+    const int32 MaxCut = MaxLod + FMath::Max(0, FMath::Min(LOD0RadiusChunksXY, LOD0RadiusChunksZ) - 1);
+
+    if (Decision.bBlockRequests)
+    {
+        // With the guard switched off the ladder is frozen - that is what a fixed resident-set baseline
+        // needs - but MaxResidentChunks is an explicit setting and still gates requests.
+        if (!bStreamingMemoryGuard)
+        {
+            return Decision;
+        }
+
+        if (GuardCutLevel >= MaxCut)
+        {
+            return Decision; // nothing left to give up; the request gate holds the line
+        }
+
+        // One step per tick would outrun the reclaim it causes: a freed chunk returns its commit to the
+        // allocator at once, but its working set and the render thread's copy of its buffers come back to
+        // the operating system over the following frames. Cutting again before that shows up means cutting
+        // twice for the same pressure, which is how a guard ends up streaming a third of the world it was
+        // asked to. Three ticks between steps is enough to see the effect and still reaches the deepest cut
+        // in about a second and a half.
+        constexpr double MinCutIntervalSeconds = 0.48;
+        if (Now - GuardLastCutTime < MinCutIntervalSeconds)
+        {
+            return Decision;
+        }
+        GuardLastCutTime = Now;
+
+        ++GuardCutLevel;
+
+        const int32 EffMaxLod = FMath::Max(0, MaxLod - FMath::Min(GuardCutLevel, MaxLod));
+        const int32 RadiusCut = FMath::Max(0, GuardCutLevel - MaxLod);
+
+        UE_LOG(LogVoxelTerrain, Warning,
+            TEXT("Streaming guard: cut level %d - %.2f GiB of commit headroom left, under the %d MB reserve: the terrain is holding %.2f GiB in %d resident chunks (%d in flight) and the process has no room left for another one%s. Physical free: %.2f GiB. Streaming at MaxLOD=%d, LOD0 radius %d x %d x %d."),
+            GuardCutLevel,
+            (double)CommitFreeBytes / (1024.0 * 1024.0 * 1024.0),
+            MemoryGuardReserveMB,
+            (double)Footprint.TotalBytes / (1024.0 * 1024.0 * 1024.0),
+            Footprint.ResidentChunks, Footprint.InFlightChunks,
+            Decision.bOverChunkCap ? TEXT(" (MaxResidentChunks exceeded)") : TEXT(""),
+            (double)PhysicalFreeBytes / (1024.0 * 1024.0 * 1024.0),
+            EffMaxLod,
+            FMath::Max(1, LOD0RadiusChunksXY - RadiusCut),
+            FMath::Max(1, LOD0RadiusChunksXY - RadiusCut),
+            FMath::Max(1, LOD0RadiusChunksZ - RadiusCut));
+
+        bGuardEngagedLogged = true;
+        return Decision;
+    }
+
+    // Relaxing is deliberately slower and duller than cutting, and the margin has to be bigger than the
+    // one that triggered the cut. Freed terrain does not behave like freed memory on Windows: the allocator
+    // keeps the pages, so the process-wide commit number barely moves when a shell is dropped, while the
+    // page file itself grows and shrinks under load. A margin the size of the reclaim a cut produced lets
+    // the guard re-grow into the same wall a few seconds later and cut again - a sawtooth that spends its
+    // time regenerating chunks. 1.5 GiB is "something else on the machine gave real memory back", and the
+    // 30 s cooldown means a relax is a decision, not an oscillation.
+    constexpr double RelaxCooldownSeconds = 30.0;
+    const int64 RelaxMarginBytes = (int64)FMath::Max(512, FMath::Max(128, MemoryGuardReserveMB) * 2) * 1024LL * 1024LL;
+
+    if (GuardCutLevel > 0
+        && CommitFreeBytes >= ReserveBytes + RelaxMarginBytes
+        && Now - GuardLastRelaxTime >= RelaxCooldownSeconds)
+    {
+        --GuardCutLevel;
+        GuardLastRelaxTime = Now;
+        bGuardEngagedLogged = false;
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("Streaming guard: relaxed to cut level %d (commit headroom %.2f GiB, terrain holding %.2f GiB in %d resident chunks)."),
+            GuardCutLevel,
+            (double)CommitFreeBytes / (1024.0 * 1024.0 * 1024.0),
+            (double)Footprint.TotalBytes / (1024.0 * 1024.0 * 1024.0),
+            Footprint.ResidentChunks);
+    }
+
+    return Decision;
+}
+
+void UVoxelTerrainComponent::ReportStreamingMemory() const
+{
+    const FStreamingFootprint F = EstimateStreamingFootprint();
+
+    int64 CommitFree = 0;
+    int64 PhysicalFree = 0;
+    QueryMemoryHeadroom(CommitFree, PhysicalFree);
+
+    const FPlatformMemoryStats Stats = FPlatformMemory::GetStats();
+
+    auto GiB = [](int64 Bytes) -> double { return (double)Bytes / (1024.0 * 1024.0 * 1024.0); };
+
+    // Per-chunk constants, printed because they are the arithmetic the user can actually act on:
+    // resident chunks x this = the voxel cache term.
+    const int64 VoxelBytesPerChunk = (int64)VoxelConfig::PaddedStride * VoxelConfig::PaddedStride * VoxelConfig::PaddedStride * (int64)sizeof(FVoxel);
+    const int64 SurfaceBytesPerChunk = (int64)VoxelConfig::PaddedStride * VoxelConfig::PaddedStride * (int64)sizeof(float);
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("Terrain memory: resident %d chunks, in flight %d | voxel cache %.2f GiB (%lld B voxels + %lld B surface grid per chunk) | CPU mesh %.2f GiB | terrain total %.2f GiB"),
+        F.ResidentChunks, F.InFlightChunks,
+        GiB(F.VoxelBytes), VoxelBytesPerChunk, SurfaceBytesPerChunk,
+        GiB(F.MeshBytes), GiB(F.TotalBytes));
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("Terrain memory: process physical %.2f GiB, process commit %.2f GiB (peak commit %.2f GiB) | system headroom commit %.2f GiB, physical %.2f GiB | guard %s, cut level %d, streaming MaxLOD %d, radius cut %d, reserve %d MB"),
+        GiB((int64)Stats.UsedPhysical),
+        GiB((int64)Stats.UsedVirtual),
+        GiB((int64)Stats.PeakUsedVirtual),
+        GiB(CommitFree), GiB(PhysicalFree),
+        bStreamingMemoryGuard ? TEXT("on") : TEXT("off"),
+        GuardCutLevel, GuardActiveMaxLOD, GuardRadiusCut, FMath::Max(128, MemoryGuardReserveMB));
+}
+
+void UVoxelTerrainComponent::SetStreamingMemoryGuard(bool bEnable)
+{
+    bStreamingMemoryGuard = bEnable;
+    GuardCutLevel = 0;
+    GuardLastCutTime = 0.0;
+    GuardLastRelaxTime = 0.0;
+    bGuardEngagedLogged = false;
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("VoxelTerrain: streaming memory guard %s (resident set is now %s the operating system's headroom)."),
+        bEnable ? TEXT("on") : TEXT("off"),
+        bEnable ? TEXT("limited by") : TEXT("limited only by the streaming properties"));
+}
+
+bool UVoxelTerrainComponent::IsInStreamingWindow(const FChunkKey& Key) const
+{
+    if (CachedWindows.Num() <= 0) return true;   // nothing streamed yet: assume everything is wanted
+
+    const int32 L = FMath::Clamp(Key.LOD, 0, CachedWindows.Num() - 1);
+    return CachedWindows[L].Contains(Key);
+}
+
 void UVoxelTerrainComponent::RebuildChunksWithChangedTransitionMask()
 {
     if (StreamingMaxLOD <= 0) return;
@@ -747,6 +957,12 @@ void UVoxelTerrainComponent::RebuildChunksWithChangedTransitionMask()
         const FChunkKey& Key = Pair.Key;
         if (Key.LOD <= 0) continue;
         if (RequestedChunks.Contains(Key)) continue;
+
+        // A coarse chunk the streaming pass is no longer building - the guard dropped its LOD shell, or a
+        // radius cut put it outside every window - is about to be reclaimed by the unload rule. Re-meshing
+        // it would pay for geometry that is being freed, and RequeueChunk would hand back the request the
+        // guard has just stopped filling.
+        if (!IsInStreamingWindow(Key)) continue;
 
         const uint8 Now = TransitionMaskFor(Key);
         const uint8* Stored = ChunkTransitionMasks.Find(Key);
@@ -844,12 +1060,45 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
     const FIntVector Base = WorldToBaseChunk(CamLoc);
     const int32 MaxLod = FMath::Clamp(StreamingMaxLOD, 0, VoxelLOD::MaxLOD);
 
+    // ============ Memory governor: what this tick is allowed to ask for ============
+    // Two different limits have to be respected and they are not the same thing:
+    //   - commit headroom (FPlatformMemoryStats::AvailableVirtual = page file limit minus what every
+    //     process has committed). This is the one the OOM in GenericPlatformMemory.cpp dies on, and on
+    //     Windows it is exhausted by an editor that is only using a third of its working set, because
+    //     committed-but-untouched pages count against it and other processes count against it too.
+    //   - physical headroom, which the page file can only postpone.
+    // The terrain's own footprint is measured from the arrays it owns, so a machine that is already
+    // full from something else shrinks the terrain instead of crashing.
+    int64 CommitFreeBytes = 0;
+    int64 PhysicalFreeBytes = 0;
+    QueryMemoryHeadroom(CommitFreeBytes, PhysicalFreeBytes);
+
+    const FStreamingFootprint Footprint = EstimateStreamingFootprint();
+    const FGuardDecision Decision = UpdateStreamingMemoryGuard(Now, MaxLod, Footprint, CommitFreeBytes, PhysicalFreeBytes);
+
+    const int32 EffMaxLod = FMath::Max(0, MaxLod - FMath::Min(GuardCutLevel, MaxLod));
+    GuardRadiusCut = FMath::Max(0, GuardCutLevel - MaxLod);
+    GuardActiveMaxLOD = EffMaxLod;
+    const int32 EffRadiusXY = FMath::Max(1, LOD0RadiusChunksXY - GuardRadiusCut);
+    const int32 EffRadiusZ = FMath::Max(1, LOD0RadiusChunksZ - GuardRadiusCut);
+    const bool bGuardEngaged = (GuardCutLevel > 0);
+
+    // Over the hard cap, or the terrain is what is standing between the process and its commit limit:
+    // stop asking, and let the unload rules below reclaim. Requesting while over budget is what turns a
+    // slow machine into a crash. This is the governor's own decision rather than a second reading of the
+    // headroom here, so the gate and the cut ladder cannot disagree about whether there is room.
+    const bool bStopRequesting = Decision.bBlockRequests;
+
     // ============ LOD windows (aligned so coverage cannot cut a coarser chunk in half) ============
     // Windows[L] is expressed in LOD-L chunk indices, relative to the camera's LOD-L chunk.
+    // Built from the effective radius and the effective top LOD, not directly from the properties: a
+    // shrink that goes through BuildLODWindows / AlignWindowForCoverage is a window configuration the
+    // coverage rules already understand, while trimming an aligned window afterwards is not (it can cut
+    // a bound in the middle of a coarser chunk, which is the overlap the self-tests report).
     TArray<VoxelLOD::FLODWindow> Windows;
     VoxelLOD::BuildLODWindows(
-        FIntVector(LOD0RadiusChunksXY, LOD0RadiusChunksXY, LOD0RadiusChunksZ),
-        FMath::Max(1, LODShellChunks), MaxLod, Windows);
+        FIntVector(EffRadiusXY, EffRadiusXY, EffRadiusZ),
+        FMath::Max(1, LODShellChunks), EffMaxLod, Windows);
 
     const int32 CameraChunk[3] =
     {
@@ -876,6 +1125,8 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
     }
 
     // Only the absolute windows belong here: RunVolumeOverlapCheck compares them against chunk keys.
+    // They are the effective windows, so every diagnostic answers questions about the region the
+    // streaming pass is really building, guard included.
     CachedWindows = Windows;
 
     // Periodic streaming diagnostic: what the windows demand versus what is actually resident.
@@ -907,9 +1158,19 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
             UE_LOG(LogVoxelTerrain, Display,
                 TEXT("StreamDiag LOD%d: window [%d..%d)x[%d..%d)x[%d..%d) align=%d cells=%lld covered-by-finer=%lld need=%lld resident=%lld"),
                 W.LOD, W.Lo[0], W.Hi[0], W.Lo[1], W.Hi[1], W.Lo[2], W.Hi[2],
-                VoxelLOD::CoverageAlignment(W.LOD, MaxLod),
+                VoxelLOD::CoverageAlignment(W.LOD, EffMaxLod),
                 Cells, Covered, Cells - Covered, Resident);
         }
+
+        if (EffMaxLod < MaxLod || GuardRadiusCut > 0)
+        {
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("StreamDiag: configured MaxLOD=%d radius %d x %d x %d, streaming MaxLOD=%d radius %d x %d (memory guard cut level %d)"),
+                MaxLod, LOD0RadiusChunksXY, LOD0RadiusChunksXY, LOD0RadiusChunksZ,
+                EffMaxLod, EffRadiusXY, EffRadiusZ, GuardCutLevel);
+        }
+
+        ReportStreamingMemory();
     }
 
     const float SpeedSq = Pawn->GetVelocity().SizeSquared();
@@ -918,6 +1179,34 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
     int32 MaxRequestsPerTick = 12;
     if (SpeedSq > 4000000.f)   MaxRequestsPerTick = 24;
     if (SpeedSq > 10000000.f)  MaxRequestsPerTick = 40;
+
+    if (bStopRequesting)
+    {
+        MaxRequestsPerTick = 0;
+        if (!bGuardEngagedLogged)
+        {
+            bGuardEngagedLogged = true;
+            UE_LOG(LogVoxelTerrain, Warning,
+                TEXT("Streaming guard: no new chunks requested (resident %d chunks / %.2f GiB, %d in flight, headroom commit %.2f GiB physical %.2f GiB, reserve %d MB, cut level %d). "
+                     "The terrain is not loading because the system has no room left for another chunk - see VoxelTerrain.MemoryStats, and the Troubleshooting note on the page file."),
+                Footprint.ResidentChunks,
+                (double)Footprint.TotalBytes / (1024.0 * 1024.0 * 1024.0),
+                Footprint.InFlightChunks,
+                (double)CommitFreeBytes / (1024.0 * 1024.0 * 1024.0),
+                (double)PhysicalFreeBytes / (1024.0 * 1024.0 * 1024.0),
+                MemoryGuardReserveMB, GuardCutLevel);
+        }
+    }
+    else
+    {
+        bGuardEngagedLogged = false;
+    }
+
+    // Every task in flight holds a 300 763-sample voxel grid, the mesh being built on it and shared
+    // references to the finer chunks it matches seams against. That queue is a transient spike on top
+    // of the resident set, and a busy thread pool makes it grow, so it is capped independently of the
+    // per-tick request budget.
+    int32 InFlightBudget = FMath::Max(0, FMath::Max(1, MaxConcurrentChunkRequests) - RequestedChunks.Num());
 
     // ============ 加载候选：从最细的窗口往外地扫 ============
     struct FLoadCandidate
@@ -990,7 +1279,8 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
 
         // Coarse shells are cheap, so they get their own slice of the per-tick budget.
         const int32 Budget = (L == 0) ? MaxRequestsPerTick : FMath::Max(8, MaxRequestsPerTick);
-        const int32 Count = FMath::Min(Candidates.Num(), Budget);
+        int32 Count = FMath::Min(Candidates.Num(), Budget);
+        if (Count > InFlightBudget) Count = InFlightBudget;
 
         for (int32 i = 0; i < Count; ++i)
         {
@@ -1007,6 +1297,7 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
             }
 
             RequestedChunks.Add(Key);
+            --InFlightBudget;
             const int32 CurrentVersion = ChunkVersions.FindOrAdd(Key);
             SpawnChunkAsyncTask(Key, CurrentVersion, Job);
         }
@@ -1039,6 +1330,17 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
     for (auto& Pair : ChunkMeshes)
     {
         const FChunkKey& Key = Pair.Key;
+
+        // The governor dropped this LOD shell (or trimmed this cell out of every window): the streaming
+        // pass is not building it any more, so it goes now rather than after UnloadDelay - reclaiming it
+        // is the whole point of the cut. Chunks the guard reclaims are outside what is being streamed,
+        // which is the same region the ordinary unload rule would eventually reclaim; only the grace
+        // period is skipped.
+        if (Key.LOD > EffMaxLod)
+        {
+            ToUnload.Add(Key);
+            continue;
+        }
 
         const int32 L = FMath::Clamp(Key.LOD, 0, Windows.Num() - 1);
         const VoxelLOD::FLODWindow& W = Windows[L];
@@ -1101,7 +1403,14 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         }
 
         // Anything else - slack-only, or already beyond the slack - is decided by the idle timer, so a window
-        // that jitters back over the chunk does not pay for a second generation.
+        // that jitters back over the chunk does not pay for a second generation. Not while the guard is
+        // engaged: thrash protection is a performance rule, and the guard exists because memory is out.
+        if (bGuardEngaged)
+        {
+            ToUnload.Add(Key);
+            continue;
+        }
+
         if (const double* LastTime = ChunkLastActiveTime.Find(Key))
         {
             if (Now - *LastTime < UnloadDelay)
@@ -1210,12 +1519,29 @@ void UVoxelTerrainComponent::OnChunkGenerated(
     TSharedPtr<FVoxelChunkData> VoxelData,
     int32 Version)
 {
+    // Was this chunk still wanted at the moment the result landed? Asked before RequestedChunks.Remove,
+    // because asking after it would answer "no" for every chunk and drop every result.
+    const bool bStillWanted = RequestedChunks.Contains(Key);
+
     RequestedChunks.Remove(Key);
 
     if (!Mesh.IsValid()) return;
 
     // 版本不匹配 → 丢弃（编辑期间版本号会变，让编辑的同步结果胜出）
     if (Version != ChunkVersions.FindRef(Key)) return;
+
+    // The chunk stopped being wanted while its task was running: it was unloaded out from under the task
+    // (the camera moved on, an edit invalidated it, or the memory guard reclaimed its shell). Accepting the
+    // result would put back exactly what streaming just decided to drop - a voxel cache, a mesh and a render
+    // resource for a chunk outside the window - and the resident set could then never shrink, because the
+    // unload rule and the generation queue would chase each other forever.
+    if (!bStillWanted)
+    {
+        UE_LOG(LogVoxelTerrain, Verbose,
+            TEXT("OnChunkGenerated: dropped the result for chunk (%d, %d, %d) LOD %d, it is no longer requested (unloaded or reclaimed while it was being generated)."),
+            Key.X, Key.Y, Key.Z, Key.LOD);
+        return;
+    }
 
     ChunkMeshes.Add(Key, Mesh);
 
@@ -1642,8 +1968,25 @@ void UVoxelTerrainComponent::PrewarmCollisionPool(int32 PoolSize)
 
 UProceduralMeshComponent* UVoxelTerrainComponent::AcquireCollisionComponent()
 {
+    // The pool is prewarmed for the configured collision box. A bigger box, or CollisionRadius raised from
+    // the console, outgrows it - and returning nullptr used to mean the chunk simply got no physics body,
+    // with nothing in the log to explain why the ground was not solid.
     if (CollisionComponentPool.Num() == 0)
-        return nullptr;
+    {
+        UProceduralMeshComponent* Created = NewObject<UProceduralMeshComponent>(this, NAME_None, RF_Transient);
+        if (!Created) return nullptr;
+
+        Created->SetupAttachment(this);
+        Created->RegisterComponent();
+        Created->SetMobility(EComponentMobility::Movable);
+        Created->SetCastShadow(false);
+        Created->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+
+        UE_LOG(LogVoxelTerrain, Verbose,
+            TEXT("AcquireCollisionComponent: pool exhausted (prewarmed %d), created an extra component. PrewarmCollisionPool((2*CollisionRadius+1)^3) removes the per-chunk NewObject cost."),
+            CollisionComponentPool.Max());
+        return Created;
+    }
 
     UProceduralMeshComponent* PMC = CollisionComponentPool.Pop();
     PMC->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
@@ -2370,6 +2713,103 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 		return -1;
 	}
 
+	// ---- how much the edge table further down is allowed to cost ----
+	// It is the largest allocation in this check and, on this plugin's resident set, the largest allocation
+	// in a whole session: a LOD<=2 pass over the shipped windows holds ~22 million edges. Four of the crash
+	// reports under Saved/Crashes are this allocation dying - "Ran out of memory allocating 1295405248
+	// (1235.4 MiB) bytes ... 页面文件太小，无法完成操作" (the page file is too small to complete the operation),
+	// every time in the pass that follows the LOD<=1 verdict, on a 16 GiB machine whose commit was already
+	// mostly chunk meshes.
+	//
+	// An entry costs the 32-byte key+value pair, a hash bucket, and TSparseArray's bookkeeping (a bitmap
+	// word and an id slot per element), so 48 bytes is the honest figure. The old model ("key + value, times
+	// two") landed near the same number but was applied to a reserve of up to 32 million entries, and a
+	// Reserve of N entries is itself one allocation of about N * 48 bytes - the over-generous reserve was
+	// the allocation that failed.
+	//
+	// If the estimate does not fit, the check narrows itself to the LODs that do (the outer shells are the
+	// expensive ones) and reports which LODs the verdict then covers; if even a LOD0-only pass would not
+	// fit, it declines to run. A watertight pass that says "did not run" is worth more than a crash report
+	// with no verdict in it.
+	const int64 BytesPerEdge = (int64)sizeof(FEdgeKey) + (int64)sizeof(FEdgeStat) + 16;
+
+	int64 CommitFreeBytes = 0;
+	int64 PhysicalFreeBytes = 0;
+	QueryMemoryHeadroom(CommitFreeBytes, PhysicalFreeBytes);
+
+	// The hard bound is commit, because commit is what UE 5.8 runs out of (GenericPlatformMemory.cpp, and the
+	// "页面文件太小" error the crash reports carry). Half of it: the rest is for the growth the map still does
+	// past its reserve - TSparseArray allocates in blocks - and for everything else allocating alongside a
+	// live, streaming world, since this check runs while chunks are being generated, not on a stopped world.
+	const int64 EdgeBudget = CommitFreeBytes / 2;
+
+	auto SumTris = [&](int32 ThroughLOD) -> int64
+	{
+		int64 Sum = 0;
+		for (int32 L = 0; L <= ThroughLOD; ++L) Sum += TrisPerLod[L];
+		return Sum;
+	};
+	auto SumChunks = [&](int32 ThroughLOD) -> int64
+	{
+		int64 Sum = 0;
+		for (int32 L = 0; L <= ThroughLOD; ++L) Sum += ChunksPerLod[L];
+		return Sum;
+	};
+	// A closed triangulated surface has about 1.5 edges per triangle. The estimate only has to be in the
+	// right ballpark: undershooting costs one extra growth block, overshooting wastes the memory this is
+	// trying to keep down.
+	auto EstimatedEdgesFor = [&](int32 ThroughLOD) -> int64
+	{
+		return (SumTris(ThroughLOD) * 3) / 2;
+	};
+
+	int64 EstimatedEdges = EstimatedEdgesFor(MaxLODToCheck);
+
+	// Physical headroom is not a reason to refuse the verdict: a pass that does not fit in RAM pages against
+	// the page file, which is slow rather than fatal, and a watertight answer that arrived late beats one that
+	// was declined. It is reported, because a pass that pages for a minute is something the caller should know
+	// is happening.
+	const bool bWillPage = EstimatedEdges * BytesPerEdge > PhysicalFreeBytes;
+
+	if (EstimatedEdges * BytesPerEdge > EdgeBudget)
+	{
+		int32 FittedLOD = -1;
+		for (int32 L = 0; L <= MaxLODToCheck; ++L)
+		{
+			if (EstimatedEdgesFor(L) * BytesPerEdge > EdgeBudget) break;
+			FittedLOD = L;
+		}
+
+		UE_LOG(LogVoxelTerrain, Warning,
+			TEXT("SelfTest watertight: the edge table for LOD<=%d needs an estimated %.2f GiB and only %.2f GiB can be committed here (commit headroom %.2f GiB, physical headroom %.2f GiB): triangles=%lld, resident chunks=%d. %s"),
+			MaxLODToCheck,
+			(double)(EstimatedEdges * BytesPerEdge) / (1024.0 * 1024.0 * 1024.0),
+			(double)EdgeBudget / (1024.0 * 1024.0 * 1024.0),
+			(double)CommitFreeBytes / (1024.0 * 1024.0 * 1024.0),
+			(double)PhysicalFreeBytes / (1024.0 * 1024.0 * 1024.0),
+			SumTris(MaxLODToCheck),
+			SumChunks(MaxLODToCheck),
+			FittedLOD >= 0
+				? *FString::Printf(TEXT("Checking LOD<=%d instead, so LOD%d and above are not covered by this verdict; reduce StreamingMaxLOD or the streaming radius (VoxelTerrain.StreamRadius) for a verdict on the whole set."), FittedLOD, FittedLOD + 1)
+				: *FString::Printf(TEXT("Even a LOD0-only pass would need %.2f GiB, so this check is skipped."),
+					(double)(EstimatedEdgesFor(0) * BytesPerEdge) / (1024.0 * 1024.0 * 1024.0)));
+
+		if (FittedLOD < 0) return -1;
+
+		MaxLODToCheck = FittedLOD;
+		EstimatedEdges = EstimatedEdgesFor(MaxLODToCheck);
+
+		// Re-measure the region over the range that is actually being checked, before the quantum, the
+		// 32-bit span test and the skin margin are all derived from it.
+		Region = FBox(ForceInit);
+		for (const auto& Pair : ChunkMeshes)
+		{
+			if (Pair.Key.LOD > MaxLODToCheck) continue;
+			if (!Pair.Value.IsValid() || !Pair.Value->Bounds.IsValid) continue;
+			Region += Pair.Value->Bounds;
+		}
+	}
+
 	// Quantized positions are steps from the region corner, so the widest span in the region has
 	// to fit the int32 range with room left over for a vertex sitting just outside the bounds. If
 	// it does not, the quantum is narrowed to whatever does fit and the effective tolerance is
@@ -2421,30 +2861,16 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 	};
 
 	TMap<FEdgeKey, FEdgeStat> Edges;
+	if (bWillPage)
 	{
-		int64 TotalTris = 0;
-		for (int32 L = 0; L <= MaxLODToCheck; ++L) TotalTris += TrisPerLod[L];
-		// A closed triangulated surface has about 1.5 edges per triangle. The estimate only has to
-		// be in the right ballpark: undershooting costs one more growth step, overshooting wastes
-		// the very memory this is trying to keep down.
-		const int64 EstimatedEdges = (TotalTris * 3) / 2;
-		const int64 EstimatedBytes = EstimatedEdges * (int64)(sizeof(FEdgeKey) + sizeof(FEdgeStat)) * 2;
-		const int64 FitsBytes = (int64)((double)FPlatformMemory::GetStats().AvailableVirtual * 0.5);
-
-		// Saying so here is the point: on a small page file the map growth is what dies, and an
-		// allocation failure with no context reads like a mesher bug rather than a machine limit.
-		if (EstimatedBytes > FitsBytes)
-		{
-			UE_LOG(LogVoxelTerrain, Warning,
-				TEXT("SelfTest watertight: edge table needs an estimated %.2f GiB, only %.2f GiB of commit available - this check may not fit on this machine (triangles=%lld, LOD<=%d; reduce StreamingMaxLOD or the streaming radius, or grow the page file)"),
-				(double)EstimatedBytes / (1024.0 * 1024.0 * 1024.0),
-				(double)FPlatformMemory::GetStats().AvailableVirtual / (1024.0 * 1024.0 * 1024.0),
-				TotalTris, MaxLODToCheck);
-		}
-
-		const int64 ReserveCap = FMath::Min((int64)32000000, FMath::Max((int64)65536, FitsBytes / (int64)(sizeof(FEdgeKey) + sizeof(FEdgeStat))));
-		Edges.Reserve((int32)FMath::Clamp(EstimatedEdges, (int64)65536, ReserveCap));
+		UE_LOG(LogVoxelTerrain, Warning,
+			TEXT("SelfTest watertight: the edge table is bigger than the %.2f GiB of physical memory free, so this pass will page against the page file and take a while."),
+			(double)PhysicalFreeBytes / (1024.0 * 1024.0 * 1024.0));
 	}
+	// Reserved for the estimate, capped by the budget computed above: Reserve(N) is itself an allocation of
+	// about N * BytesPerEdge bytes, so asking for a fixed large number here was the allocation that died.
+	Edges.Reserve((int32)FMath::Clamp(EstimatedEdges, (int64)65536,
+		FMath::Max<int64>(65536, EdgeBudget / BytesPerEdge)));
 
 	int32 SkippedBoundary = 0;
 
@@ -2633,6 +3059,16 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 				TEXT("  streaming is mid-move: %lld demanded chunk(s) at LOD<=%d are neither resident, requested nor covered, and %lld resident chunk(s) are outside their window or covered by a finer one and only waiting for UnloadDelay. Re-run once the StreamDiag resident counts stop changing before reading this as a mesh defect."),
 				MissingPerLod[0] + MissingPerLod[1] + MissingPerLod[2] + MissingPerLod[3], MaxLODToCheck,
 				PendingUnloadPerLod[0] + PendingUnloadPerLod[1] + PendingUnloadPerLod[2] + PendingUnloadPerLod[3]);
+
+			if (GuardCutLevel > 0)
+			{
+				// "Unsettled" has two causes and they read the same way unless they are told apart: streaming is
+				// mid-move, or the memory guard is deliberately holding the set below what the windows demand.
+				// The first is a reason to re-run, the second is a reason to look at the machine.
+				UE_LOG(LogVoxelTerrain, Error,
+					TEXT("  the streaming memory guard is engaged (cut level %d, streaming MaxLOD %d, radius cut %d): part of this set is not streamed by decision, so the verdict covers the reduced set and not the one the properties ask for - see VoxelTerrain.MemoryStats and VoxelTerrain.MemoryReserve."),
+					GuardCutLevel, GuardActiveMaxLOD, GuardRadiusCut);
+			}
 		}
 
 		UE_LOG(LogVoxelTerrain, Error, TEXT("  first problem edge midpoint at (%.1f, %.1f, %.1f)"),
@@ -3337,6 +3773,106 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainStreamRadiusCmd(
         UE_LOG(LogVoxelTerrain, Display,
             TEXT("VoxelTerrain.StreamRadius: LOD0 radius %d x %d chunks, shell %d, streaming max LOD %d (%d component(s))."),
             FMath::Max(1, XY), FMath::Max(1, Z), FMath::Max(1, Shell), AppliedMaxLod, RunCount);
+    }));
+
+// Console entry: VoxelTerrain.MemoryStats
+// The numbers to read before touching any streaming radius: what the terrain holds, what the system can
+// still hand out, and at which cut level the guard is currently streaming.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainMemoryStatsCmd(
+    TEXT("VoxelTerrain.MemoryStats"),
+    TEXT("VoxelTerrain.MemoryStats : log the resident voxel cache / mesh footprint, the process and system memory headroom, and the streaming guard state."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            Comp->ReportStreamingMemory();
+            return;
+        }
+
+        UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.MemoryStats: no UVoxelTerrainComponent in the world."));
+    }));
+
+// Console entry: VoxelTerrain.MemoryGuard [0|1]
+// Off is how a fixed resident set is reproduced (the watertight baselines in Testing_and_QA are recorded
+// that way). Leaving it off on a machine that cannot hold the configured windows is how the OOM comes back.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainMemoryGuardCmd(
+    TEXT("VoxelTerrain.MemoryGuard"),
+    TEXT("VoxelTerrain.MemoryGuard [0|1] : switch the streaming memory guard off (fixed resident set) or on (stream to what the system can hold)."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        const bool bEnable = Args.Num() > 0 ? (FCString::Atoi(*Args[0]) != 0) : true;
+        int32 RunCount = 0;
+
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            Comp->SetStreamingMemoryGuard(bEnable);
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.MemoryGuard: no UVoxelTerrainComponent in the world."));
+        }
+    }));
+
+// Console entry: VoxelTerrain.MemoryReserve <MB>
+// The reserve is the only number in the guard that is a judgement about the machine rather than a
+// measurement of it, so it has to be reachable without the editor: a machine with a generous page file can
+// spend the terrain more of its commit, and one that is already crowded needs the guard to engage earlier.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainMemoryReserveCmd(
+    TEXT("VoxelTerrain.MemoryReserve"),
+    TEXT("VoxelTerrain.MemoryReserve <MB> : how much commit the streaming memory guard refuses to spend (default 768). 0-ish values let the terrain fill the machine; raise it if the guard engages too late."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        if (Args.Num() < 1)
+        {
+            for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+            {
+                UVoxelTerrainComponent* Comp = *It;
+                if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+                UE_LOG(LogVoxelTerrain, Display, TEXT("VoxelTerrain.MemoryReserve: reserve is %d MB."),
+                    Comp->MemoryGuardReserveMB);
+                return;
+            }
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.MemoryReserve: no UVoxelTerrainComponent in the world."));
+            return;
+        }
+
+        const int32 MB = FMath::Clamp(FCString::Atoi(*Args[0]), 128, 16384);
+        int32 RunCount = 0;
+
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            Comp->MemoryGuardReserveMB = MB;
+            Comp->SetStreamingMemoryGuard(Comp->bStreamingMemoryGuard); // clears any cut the old reserve caused
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.MemoryReserve: no UVoxelTerrainComponent in the world."));
+        }
+        else
+        {
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("VoxelTerrain.MemoryReserve: reserve set to %d MB on %d component(s); the guard re-evaluates on the next StreamTick."),
+                MB, RunCount);
+        }
     }));
 
 static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainSelfTestCmd(

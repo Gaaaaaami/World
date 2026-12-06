@@ -29,3 +29,9 @@
 
 # python caches
 __pycache__/*
+
+# Crash dumps and local crash notes - machine specific, not source
+崩溃信息.txt
+崩溃堆栈.txt
+Saved/Crashes/
+Saved/Reports/

@@ -13,6 +13,10 @@ struct FConsoleCommand
 
     UPROPERTY(Config, EditAnywhere, Category = "ConsoleCommand")
     FString Command;
+
+    /** When true the command is executed automatically once the editor has started up (after the startup map is loaded). */
+    UPROPERTY(Config, EditAnywhere, Category = "ConsoleCommand")
+    bool bAutoRun = false;
 };
 
 UCLASS(config = EditorPerProjectUserSettings)

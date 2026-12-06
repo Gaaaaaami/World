@@ -22,6 +22,8 @@
 
 static const FName ConsoleCommandPanelTabName("ConsoleCommandPanel");
 
+DEFINE_LOG_CATEGORY_STATIC(LogConsoleCommandPanel, Log, All);
+
 #define LOCTEXT_NAMESPACE "FConsoleCommandPanelModule"
 
 namespace
@@ -34,8 +36,22 @@ namespace
 
         for (const FConsoleSuggestion& S : Suggestions)
         {
-            OutSuggestions.Add(S.Name);  // ¸ÄÎª S.Name
+            OutSuggestions.Add(S.Name);  // ï¿½ï¿½Îª S.Name
         }
+    }
+
+    /** Label of the per-command auto-start button. */
+    FText GetAutoRunButtonLabel(bool bAutoRun)
+    {
+        return FText::FromString(bAutoRun ? TEXT("Auto: On") : TEXT("Auto: Off"));
+    }
+
+    /** Tooltip of the per-command auto-start button. */
+    FString GetAutoRunToolTip(bool bAutoRun)
+    {
+        return bAutoRun
+            ? FString(TEXT("Auto-start: ON - this command is executed automatically when the editor starts.\nClick to turn auto-start off."))
+            : FString(TEXT("Auto-start: OFF - this command only runs when you click Run.\nClick to execute it automatically at editor startup."));
     }
 }
 void FConsoleCommandPanelModule::LoadDefaultCommands()
@@ -44,7 +60,9 @@ void FConsoleCommandPanelModule::LoadDefaultCommands()
     UConsoleCommandPanelSettings* Settings = GetMutableDefault<UConsoleCommandPanelSettings>();
     if (!Settings) return;
 
-    // ÓÃ»§ÒÑ±£´æ¹ýÅäÖÃ¾Í²»¸²¸Ç
+    UE_LOG(LogConsoleCommandPanel, Verbose, TEXT("Startup command list: %d command(s) (project config takes precedence over plugin defaults)."), Settings->Commands.Num());
+
+    // ï¿½Ã»ï¿½ï¿½Ñ±ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ã¾Í²ï¿½ï¿½ï¿½ï¿½ï¿½
     if (Settings->Commands.Num() > 0) return;
 
     TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("ConsoleCommandPanel"));
@@ -63,7 +81,7 @@ void FConsoleCommandPanelModule::LoadDefaultCommands()
         Line.TrimStartAndEndInline();
         if (!Line.StartsWith(TEXT("+Commands="))) continue;
 
-        FString Payload = Line.RightChop(10); // È¥µô "+Commands="
+        FString Payload = Line.RightChop(10); // È¥ï¿½ï¿½ "+Commands="
 
         FConsoleCommand Cmd;
         const TCHAR* Result = Struct->ImportText(
@@ -75,7 +93,116 @@ void FConsoleCommandPanelModule::LoadDefaultCommands()
         }
     }
 
+    UE_LOG(LogConsoleCommandPanel, Verbose, TEXT("Loaded %d default command(s) from %s."), Settings->Commands.Num(), *IniPath);
+
 }
+
+void FConsoleCommandPanelModule::OnEditorMapOpened(const FString& /*Filename*/, bool /*bAsTemplate*/)
+{
+    ScheduleAutoRunCommands();
+}
+
+void FConsoleCommandPanelModule::OnEditorInitialized(double /*Duration*/)
+{
+    ScheduleAutoRunCommands();
+}
+
+void FConsoleCommandPanelModule::ScheduleAutoRunCommands()
+{
+    if (bAutoRunCommandsExecuted || IsEngineExitRequested())
+    {
+        return;
+    }
+
+    // Already scheduled; if the editor world was not ready the next map-open event re-schedules it.
+    if (AutoRunTickerHandle.IsValid())
+    {
+        return;
+    }
+
+    // Wait one tick: at map-open time the level editor viewports may not be registered yet,
+    // which commands such as "viewmode ..." or "show ..." rely on.
+    AutoRunTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+        FTickerDelegate::CreateLambda([this](float) -> bool
+        {
+            AutoRunTickerHandle.Reset();
+            ExecuteAutoRunCommands();
+            return false; // one-shot
+        }));
+}
+
+void FConsoleCommandPanelModule::ExecuteAutoRunCommands()
+{
+    if (bAutoRunCommandsExecuted || IsEngineExitRequested() || !GEditor)
+    {
+        return;
+    }
+
+    UConsoleCommandPanelSettings* Settings = GetMutableDefault<UConsoleCommandPanelSettings>();
+    if (!Settings)
+    {
+        return;
+    }
+
+    UWorld* EditorWorld = GEditor->GetEditorWorldContext().World();
+    if (!EditorWorld)
+    {
+        // No world to exec against yet - try again the next time a map is opened.
+        return;
+    }
+
+    // Work on a snapshot: a command is allowed to add/remove entries in the settings array.
+    const TArray<FConsoleCommand> Snapshot = Settings->Commands;
+
+    int32 AutoRunCount = 0;
+    for (const FConsoleCommand& Cmd : Snapshot)
+    {
+        if (Cmd.bAutoRun && !Cmd.Command.TrimStartAndEnd().IsEmpty())
+        {
+            ++AutoRunCount;
+        }
+    }
+    UE_LOG(LogConsoleCommandPanel, Verbose, TEXT("%d of %d command(s) are flagged as auto-start."), AutoRunCount, Snapshot.Num());
+
+    int32 ExecutedCount = 0;
+    for (const FConsoleCommand& Cmd : Snapshot)
+    {
+        if (!Cmd.bAutoRun)
+        {
+            continue;
+        }
+
+        const FString Command = Cmd.Command.TrimStartAndEnd();
+        if (Command.IsEmpty())
+        {
+            continue;
+        }
+
+        if (GEditor->Exec(EditorWorld, *Command))
+        {
+            ++ExecutedCount;
+            UE_LOG(LogConsoleCommandPanel, Verbose, TEXT("Auto-started '%s' (%s)."), *Command, *Cmd.DisplayName);
+        }
+        else
+        {
+            UE_LOG(LogConsoleCommandPanel, Warning,
+                TEXT("Auto-start command '%s' (display name: '%s') was not recognized."),
+                *Command, *Cmd.DisplayName);
+        }
+    }
+
+    bAutoRunCommandsExecuted = true;
+
+    UE_LOG(LogConsoleCommandPanel, Verbose, TEXT("Auto-start pass finished: %d of %d command(s) executed."),
+        ExecutedCount, Snapshot.Num());
+
+    if (ExecutedCount > 0)
+    {
+        UE_LOG(LogConsoleCommandPanel, Log,
+            TEXT("Executed %d auto-start console command(s) on editor startup."), ExecutedCount);
+    }
+}
+
 void FConsoleCommandPanelModule::StartupModule()
 {
     FConsoleCommandPanelStyle::Initialize();
@@ -96,12 +223,26 @@ void FConsoleCommandPanelModule::StartupModule()
         .SetDisplayName(LOCTEXT("FConsoleCommandPanelTabTitle", "ConsoleCommandPanel"))
         .SetMenuType(ETabSpawnerMenuType::Hidden);
 
-    FCoreDelegates::OnPostEngineInit.AddRaw(this, &FConsoleCommandPanelModule::LoadDefaultCommands);
+    FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FConsoleCommandPanelModule::LoadDefaultCommands);
+
+    // Auto-start commands need an editor world, so they are run once a map has been opened
+    // (OnMapOpened also covers editors that finish initializing without a startup map).
+    FEditorDelegates::OnMapOpened.AddRaw(this, &FConsoleCommandPanelModule::OnEditorMapOpened);
+    FEditorDelegates::OnEditorInitialized.AddRaw(this, &FConsoleCommandPanelModule::OnEditorInitialized);
 }
 
 void FConsoleCommandPanelModule::ShutdownModule()
 {
-    FCoreDelegates::OnPostEngineInit.RemoveAll(this);
+    FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
+    FEditorDelegates::OnMapOpened.RemoveAll(this);
+    FEditorDelegates::OnEditorInitialized.RemoveAll(this);
+
+    if (AutoRunTickerHandle.IsValid())
+    {
+        FTSTicker::RemoveTicker(AutoRunTickerHandle);
+        AutoRunTickerHandle.Reset();
+    }
+
     UToolMenus::UnRegisterStartupCallback(this);
     UToolMenus::UnregisterOwner(this);
     FConsoleCommandPanelStyle::Shutdown();
@@ -139,10 +280,10 @@ TSharedRef<SDockTab> FConsoleCommandPanelModule::OnSpawnPluginTab(const FSpawnTa
             FString CommandName = FullCommand;
             FString UserParams;
 
-            // ÏÈ°´ÍêÕû×Ö·û´®²é£¨ÓÐÐ©ÃüÁî×¢²áÊ±´ø²ÎÊý¶Î£©
+            // ï¿½È°ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ö·ï¿½ï¿½ï¿½ï¿½é£¨ï¿½ï¿½Ð©ï¿½ï¿½ï¿½ï¿½×¢ï¿½ï¿½Ê±ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Î£ï¿½
             IConsoleObject* Obj = IConsoleManager::Get().FindConsoleObject(*FullCommand);
 
-            // ÕÒ²»µ½ÔÙ°´µÚÒ»¸ö¿Õ¸ñ²ð·Ö
+            // ï¿½Ò²ï¿½ï¿½ï¿½ï¿½Ù°ï¿½ï¿½ï¿½Ò»ï¿½ï¿½ï¿½Õ¸ï¿½ï¿½ï¿½
             if (!Obj)
             {
                 int32 SpaceIdx;
@@ -154,8 +295,8 @@ TSharedRef<SDockTab> FConsoleCommandPanelModule::OnSpawnPluginTab(const FSpawnTa
                 }
             }
 
-            // ¶¼ÕÒ²»µ½£º²»ÏÔÊ¾ "(command not found)"£¬Ö»ÏÔÊ¾ÃüÁî±¾Éí
-            // ÒòÎª stat¡¢show¡¢r. µÈÏµÁÐÃüÁîµÄ×¢²á·½Ê½²»Ò»¶¨×ß IConsoleManager
+            // ï¿½ï¿½ï¿½Ò²ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê¾ "(command not found)"ï¿½ï¿½Ö»ï¿½ï¿½Ê¾ï¿½ï¿½ï¿½î±¾ï¿½ï¿½
+            // ï¿½ï¿½Îª statï¿½ï¿½showï¿½ï¿½r. ï¿½ï¿½Ïµï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½×¢ï¿½á·½Ê½ï¿½ï¿½Ò»ï¿½ï¿½ï¿½ï¿½ IConsoleManager
             if (!Obj)
             {
                 return FString::Printf(TEXT("[%s]"), *FullCommand);
@@ -215,6 +356,25 @@ TSharedRef<SDockTab> FConsoleCommandPanelModule::OnSpawnPluginTab(const FSpawnTa
             MakeCommandInput()
         ];
 
+    // ===== Auto-start toggle helper =====
+    auto SetAutoRun = [Settings](const TSharedPtr<FConsoleCommand>& Item, bool bNewValue)
+        {
+            if (!Item.IsValid()) return;
+
+            Item->bAutoRun = bNewValue;
+
+            for (FConsoleCommand& S : Settings->Commands)
+            {
+                if (S.DisplayName == Item->DisplayName && S.Command == Item->Command)
+                {
+                    S.bAutoRun = bNewValue;
+                    break;
+                }
+            }
+
+            Settings->SaveConfig();
+        };
+
     // ===== Build ListView =====
     TSharedRef<SListView<TSharedPtr<FConsoleCommand>>> ListViewRef =
         SNew(SListView<TSharedPtr<FConsoleCommand>>)
@@ -223,6 +383,9 @@ TSharedRef<SDockTab> FConsoleCommandPanelModule::OnSpawnPluginTab(const FSpawnTa
             {
                 if (!Item.IsValid())
                     return SNew(STableRow<TSharedPtr<FConsoleCommand>>, OwnerTable);
+
+                TSharedPtr<FText> AutoRunLabel = MakeShareable(new FText(GetAutoRunButtonLabel(Item->bAutoRun)));
+                TSharedPtr<TSharedPtr<SButton>> AutoRunButtonHolder = MakeShareable(new TSharedPtr<SButton>());
 
                 return SNew(STableRow<TSharedPtr<FConsoleCommand>>, OwnerTable)
                     .ToolTipText_Lambda([Item, BuildTooltip]() -> FText
@@ -234,6 +397,33 @@ TSharedRef<SDockTab> FConsoleCommandPanelModule::OnSpawnPluginTab(const FSpawnTa
                             + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(5)
                             [
                                 SNew(STextBlock).Text(FText::FromString(Item->DisplayName))
+                            ]
+                            + SHorizontalBox::Slot().AutoWidth().Padding(2)
+                            [
+                                SAssignNew(*AutoRunButtonHolder, SButton)
+                                    .Text_Lambda([AutoRunLabel]() -> FText { return *AutoRunLabel; })
+                                    .ForegroundColor_Lambda([Item]() -> FSlateColor
+                                        {
+                                            return (Item.IsValid() && Item->bAutoRun)
+                                                ? FSlateColor(FLinearColor(0.20f, 0.75f, 0.35f))
+                                                : FSlateColor(FLinearColor(0.65f, 0.65f, 0.65f));
+                                        })
+                                    .ToolTipText_Lambda([Item]() -> FText
+                                        {
+                                            return FText::FromString(GetAutoRunToolTip(Item.IsValid() ? Item->bAutoRun : false));
+                                        })
+                                    .OnClicked_Lambda([=]()
+                                        {
+                                            const bool bNewValue = !Item.IsValid() || !Item->bAutoRun;
+                                            SetAutoRun(Item, bNewValue);
+
+                                            *AutoRunLabel = GetAutoRunButtonLabel(bNewValue);
+                                            if (AutoRunButtonHolder->IsValid())
+                                            {
+                                                (*AutoRunButtonHolder)->Invalidate(EInvalidateWidgetReason::Layout);
+                                            }
+                                            return FReply::Handled();
+                                        })
                             ]
                             + SHorizontalBox::Slot().AutoWidth().Padding(2)
                             [

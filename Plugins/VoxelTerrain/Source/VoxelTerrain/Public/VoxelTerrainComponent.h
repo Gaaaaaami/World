@@ -180,6 +180,64 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "LOD Shell Thickness", ClampMin = "1", ClampMax = "8"))
     int32 LODShellChunks = 2;
 
+    /**
+     * Streaming memory governor.
+     *
+     * Streaming is the only part of the plugin whose footprint grows with the world: every resident
+     * chunk costs its voxel cache (see FVoxel), its CPU-side mesh and a GPU-side copy of that mesh,
+     * and the windows as configured settle at several thousand resident chunks. On a machine that
+     * cannot hold them the process does not degrade, it dies in FMemory::Malloc with
+     * "Ran out of memory allocating N bytes" (GenericPlatformMemory.cpp), usually on the render
+     * thread while a chunk's vertex buffer is being created.
+     *
+     * With the guard on, every StreamTick reads what the operating system still has to give
+     * (FPlatformMemory::GetStats: commit headroom - the page file limit minus what every process has
+     * committed - and physical headroom, which is reported alongside it but never acts on another
+     * process's working set) and, when the commit headroom falls under MemoryGuardReserveMB, streams at a
+     * smaller setting instead of asking for more chunks. It gives up the cheapest geometry first: the
+     * outermost LOD shell, then the next one, and only after every shell is gone does it start trimming the
+     * window radii. Whatever it gives up is reclaimed immediately, without the UnloadDelay grace period,
+     * because reclaiming it is the point.
+     *
+     * The commit headroom test already carries the "is it the terrain's fault" question: headroom is what
+     * is left after the engine baseline and the terrain have taken their share, so a terrain small enough
+     * to fit cannot make the test fire, and a shortage caused by something else cannot be fixed by emptying
+     * the world either. See UpdateStreamingMemoryGuard for the arithmetic.
+     *
+     * Turn it off only to reproduce a fixed resident set (a regression baseline); see
+     * VoxelTerrain.MemoryGuard, VoxelTerrain.MemoryReserve and VoxelTerrain.MemoryStats.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (DisplayName = "Streaming Memory Guard"))
+    bool bStreamingMemoryGuard = true;
+
+    /**
+     * How much commit (MB) the guard insists on leaving unspent after the terrain has taken what it wants:
+     * the editor, the renderer, the collision cooking, the transient spikes of a chunk generation and a
+     * diagnostic pass are all inside this reserve - VoxelTerrain.AutoSelfTest's watertight pass holds
+     * ~22 million edge records at the shipped windows, which is what several of the crash reports under
+     * Saved/Crashes were allocating when they died. Compare it against VoxelTerrain.MemoryStats, and see
+     * VoxelTerrain.MemoryReserve to change it at runtime.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (DisplayName = "Memory Guard Reserve (MB)", ClampMin = "128", ClampMax = "16384"))
+    int32 MemoryGuardReserveMB = 768;
+
+    /**
+     * Hard ceiling on resident chunks, independent of how much memory the system reports
+     * (0 = no ceiling, the OS headroom alone decides). One LOD0 chunk costs its voxel cache
+     * (300 763 x sizeof(FVoxel)) plus 18 KB of surface grid plus its mesh.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (DisplayName = "Max Resident Chunks", ClampMin = "0"))
+    int32 MaxResidentChunks = 0;
+
+    /**
+     * Upper bound on chunk tasks in flight at once. Every one of them holds a 300 763-sample voxel
+     * grid, a mesh being built and the shared voxel grids of the finer chunks it is matching seams
+     * against, so an unbounded dispatch queue is a transient memory spike on top of the resident set
+     * - and a thread pool that is already busy makes that queue grow.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (DisplayName = "Max Concurrent Chunk Requests", ClampMin = "1"))
+    int32 MaxConcurrentChunkRequests = 64;
+
     /** Master switch for the ProceduralMesh collision pool. When off, ProcessCollisionQueue() releases everything. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     bool bGenerateCollision = true;
@@ -329,6 +387,71 @@ public:
     /** Drops and re-requests loaded LOD > 0 chunks overlapping a LOD0 voxel box (edits). */
     void InvalidateCoarseChunksInBox(const FIntVector& MinGrid, const FIntVector& MaxGrid);
     void RequeueChunk(const FChunkKey& Key);
+
+    /**
+     * Streaming footprint, in bytes: the CPU side of what is resident (voxel caches + mesh copies)
+     * plus the counts the streaming pass is currently committed to.
+     */
+    struct FStreamingFootprint
+    {
+        int32 ResidentChunks = 0;
+        int32 InFlightChunks = 0;
+        int64 VoxelBytes = 0;
+        int64 MeshBytes = 0;
+        int64 TotalBytes = 0;
+    };
+
+    /**
+     * What the resident set costs right now, measured from the arrays themselves
+     * (FVoxelChunkData::GetAllocatedBytes / FVoxelMeshData::GetAllocatedBytes), not estimated from
+     * a chunk count. Cheap enough to run every tick: it walks the two maps, a few thousand additions.
+     */
+    FStreamingFootprint EstimateStreamingFootprint() const;
+
+    /**
+     * What the operating system can still hand out: commit headroom (the page file limit minus what
+     * every process has committed) and physical headroom. FPlatformMemory::GetStats reports the
+     * system-wide values, which is what the OOM in GenericPlatformMemory.cpp is decided by.
+     */
+    void QueryMemoryHeadroom(int64& OutCommitFreeBytes, int64& OutPhysicalFreeBytes) const;
+
+    /** What the guard decided this tick - see UpdateStreamingMemoryGuard below. */
+    struct FGuardDecision
+    {
+        /** The terrain's own holding is what stands between the process and its commit limit. */
+        bool bCommitTight = false;
+        /** MaxResidentChunks was reached, whatever the headroom says. */
+        bool bOverChunkCap = false;
+        /** Do not ask for another chunk this tick. */
+        bool bBlockRequests = false;
+    };
+
+    /**
+     * Streaming memory governor step. Moves the cut level one step up when the terrain's holding is what
+     * is standing between the process and its commit limit (or MaxResidentChunks is exceeded) and one step
+     * back down once the headroom has recovered with margin, with a cooldown on both directions so they
+     * cannot fight each other every tick. A cut level of k drops the k outermost LOD shells; levels past
+     * VoxelLOD::MaxLOD start trimming one chunk off every window radius.
+     *
+     * Returns what it decided, because the request gate in StreamTick has to use the same rule the cut
+     * ladder uses: a gate stricter than the ladder stops the set recovering after a cut, and a guard that
+     * cuts below its own window while refusing to refill it leaves a handful of chunks where the
+     * properties asked for hundreds.
+     */
+    FGuardDecision UpdateStreamingMemoryGuard(double Now, int32 MaxLod,
+        const FStreamingFootprint& Footprint, int64 CommitFreeBytes, int64 PhysicalFreeBytes);
+
+    /** Debug: log the resident footprint, the OS headroom and what the guard is doing (VoxelTerrain.MemoryStats). */
+    void ReportStreamingMemory() const;
+
+    /** Debug: switch the governor on or off and drop any cut it applied (VoxelTerrain.MemoryGuard). */
+    void SetStreamingMemoryGuard(bool bEnable);
+
+    /**
+     * True when a chunk key lies inside the window the streaming pass built on its last tick, at that
+     * chunk's own LOD. Used to skip work for chunks the governor has already decided to reclaim.
+     */
+    bool IsInStreamingWindow(const FChunkKey& Key) const;
 
     /**
      * Drops and re-requests every resident chunk mesh. Debug entry for a change that only
@@ -493,6 +616,21 @@ public:
 
     /** Windows the streaming pass last built; diagnostics use them to ask the same questions. */
     TArray<VoxelLOD::FLODWindow> CachedWindows;
+
+    /**
+     * Streaming memory governor state. Cut level 0 = stream exactly what the properties ask for;
+     * 1..StreamingMaxLOD = that many outermost LOD shells dropped; beyond that = every window radius
+     * shortened by (cut level - StreamingMaxLOD) chunks. Reset whenever the guard is switched off.
+     */
+    int32 GuardCutLevel = 0;
+    /** LOD and LOD0 radius the last tick actually streamed at, for the diagnostic line. */
+    int32 GuardActiveMaxLOD = 0;
+    int32 GuardRadiusCut = 0;
+    /** Last time the guard cut a step and the last time it relaxed one step (the two hystereses). */
+    double GuardLastCutTime = 0.0;
+    double GuardLastRelaxTime = 0.0;
+    /** So a guard that stays engaged for a minute logs once, not every 0.16 s. */
+    bool bGuardEngagedLogged = false;
 
     /** Transition mask each resident chunk was meshed with; a change forces a re-mesh. */
     TMap<FChunkKey, uint8> ChunkTransitionMasks;

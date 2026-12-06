@@ -26,4 +26,18 @@ struct FVoxelMeshData
     }
 
     int32 NumTriangles() const { return Indices.Num() / 3; }
+
+    /**
+     * Bytes the CPU-side copy of this chunk's mesh holds (12 B positions + 12 B normals + 8 B UVs +
+     * 4 B colour per vertex, 4 B per index). The scene proxy owns a second, GPU-side copy; both are
+     * counted by the streaming memory governor, because a resident chunk is resident twice.
+     */
+    int64 GetAllocatedBytes() const
+    {
+        return (int64)Positions.GetAllocatedSize()
+            + (int64)Normals.GetAllocatedSize()
+            + (int64)UVs.GetAllocatedSize()
+            + (int64)Colors.GetAllocatedSize()
+            + (int64)Indices.GetAllocatedSize();
+    }
 };
