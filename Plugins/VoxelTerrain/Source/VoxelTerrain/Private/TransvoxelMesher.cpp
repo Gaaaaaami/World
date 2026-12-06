@@ -570,7 +570,8 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
                     }
                     else
                     {
-                        const double t = VoxelLOD::CrossingT((int32)W[A], (int32)W[B]);
+                        const int32 WA = (int32)W[A];
+                        const int32 WB = (int32)W[B];
 
                         // Chunk-local coarse lattice indices of the two endpoints.
                         const int32 EA[3] = { x + OA.X, y + OA.Y, z + OA.Z };
@@ -591,10 +592,13 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
                         VoxelLOD::L0Global(PA, ChunkOriginL0, PA0);
                         VoxelLOD::L0Global(PB, ChunkOriginL0, PB0);
 
-                        const FVector3f AbsP = VoxelLOD::LatticeLerp(PA0, PB0, t, (double)VoxelSize);
+                        // LatticeCrossPoint rather than a parameter + lerp: the chunk on the other side
+                        // of this edge names the same two endpoints the other way round, and only the
+                        // barycentric form gives it the same float (see VoxelLODUtil.h).
+                        const FVector3f AbsP = VoxelLOD::LatticeCrossPoint(PA0, PB0, WA, WB, (double)VoxelSize);
 
                         // Lattice-space position, used for the gradient and the surface lookup.
-                        const FVector3f Lattice = VoxelLOD::LatticeLerp(EA0, EB0, t);
+                        const FVector3f Lattice = VoxelLOD::LatticeCrossPoint(EA0, EB0, WA, WB);
                         const int32 xi = FMath::RoundToInt(Lattice.X);
                         const int32 yi = FMath::RoundToInt(Lattice.Y);
                         const int32 zi = FMath::RoundToInt(Lattice.Z);
@@ -965,7 +969,8 @@ void FTransvoxelMesher::GenerateRegularPartial(
                     }
                     else
                     {
-                        const double t = VoxelLOD::CrossingT((int32)W[A], (int32)W[B]);
+                        const int32 WA = (int32)W[A];
+                        const int32 WB = (int32)W[B];
 
                         const int32 LA[3] = { x + AX, y + AY, z + AZ };
                         const int32 LB[3] = { x + BX, y + BY, z + BZ };
@@ -981,10 +986,10 @@ void FTransvoxelMesher::GenerateRegularPartial(
                         VoxelLOD::L0Global(LA, ChunkOriginL0, GA);
                         VoxelLOD::L0Global(LB, ChunkOriginL0, GB);
 
-                        const FVector3f AbsP = VoxelLOD::LatticeLerp(GA, GB, t, (double)VoxelSize);
+                        const FVector3f AbsP = VoxelLOD::LatticeCrossPoint(GA, GB, WA, WB, (double)VoxelSize);
 
                         // Gradient / ground lookup stays in the chunk's own lattice.
-                        const FVector3f Lattice = VoxelLOD::LatticeLerp(LA0, LB0, t);
+                        const FVector3f Lattice = VoxelLOD::LatticeCrossPoint(LA0, LB0, WA, WB);
                         const int32 xi = FMath::RoundToInt(Lattice.X);
                         const int32 yi = FMath::RoundToInt(Lattice.Y);
                         const int32 zi = FMath::RoundToInt(Lattice.Z);

@@ -233,7 +233,8 @@ void FTransvoxelMesher::GenerateTransitionFace(
 				}
 				else
 				{
-					const double t = VoxelLOD::CrossingT((int32)W[A], (int32)W[B]);
+					const int32 WA = (int32)W[A];
+					const int32 WB = (int32)W[B];
 
 					// Endpoints in chunk-local LOD0 voxels.
 					int32 LA[3], LB[3];
@@ -264,7 +265,10 @@ void FTransvoxelMesher::GenerateTransitionFace(
 					VoxelLOD::L0Global(LA, ChunkOriginL0, GA);
 					VoxelLOD::L0Global(LB, ChunkOriginL0, GB);
 
-					const FVector3f AbsP = VoxelLOD::LatticeLerp(GA, GB, t, (double)VoxelSize);
+					// Same helper and the same direction-independent form as GenerateRegular: the slab and
+					// the fine chunk on the far side of the plane name these two endpoints the other way
+					// round, and have to land on the same float.
+					const FVector3f AbsP = VoxelLOD::LatticeCrossPoint(GA, GB, WA, WB, (double)VoxelSize);
 
 					// Shading gradient and ground height in this chunk's coarse lattice space.
 					int32 Grad[3];

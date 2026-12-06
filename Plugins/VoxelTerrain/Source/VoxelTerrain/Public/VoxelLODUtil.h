@@ -424,40 +424,71 @@ namespace VoxelLOD
     // ============================ the crossing interpolation ============================
 
     /**
-     * Parameter at which the density between two lattice endpoints crosses zero. Every mesher path
-     * solves the same edge: the regular one from two int8 chunk weights, the transition slab from the
-     * fine face grid that holds those very same lattice values at the same world positions. Solving it
-     * twice in float leaves the two sides of a seam disagreeing by ~1e-3 cm, which is harmless at a
-     * 1/64-voxel tolerance but is the noise margin that made a real crack hard to tell apart from a
-     * rounding accident - and it is why the strict 1/1024 probe had to be dropped. Double precision,
-     * and this is the only place the crossing is solved.
+     * The point where the density between two lattice endpoints crosses zero, evaluated in the
+     * direction-independent barycentric form (WB * A - WA * B) / (WB - WA).
      *
-     * Sharing the solver is only half of it: the endpoints have to be the same numbers too, which is
-     * what L0Global does (see the chunk origin note below). With identical weights and identical
-     * endpoints both sides then evaluate the same double and round it to the same float.
+     * Every mesher path solves the same edge: the regular one from two int8 chunk weights, the
+     * transition slab from the fine face grid that holds those very same lattice values at the same
+     * world positions. Solving it twice in float left the two sides of a seam ~1e-3 cm apart, which is
+     * harmless at a 1/64-voxel tolerance but is the noise margin that made a real crack impossible to
+     * tell apart from a rounding accident - and it is why the strict 1/1024 probe had to be dropped.
+     * Double precision, and this is the only place the crossing is solved.
      *
-     * @param WA, WB  Endpoint weights (int8 densities, -127..127). The caller keeps only the pairs
-     *                that straddle zero; an equal pair cannot cross and lands mid-edge, which is the
-     *                degenerate case the zero-area filter then removes.
+     * Sharing the solver is only half of it; the endpoints have to be the same numbers too, which is
+     * what L0Global does (see the chunk origin note below). Even with identical endpoints and identical
+     * weights, the textbook form t = -WA / (WB - WA) followed by A + T * (B - A) is *not* bitwise
+     * symmetric: the far end of the same edge evaluates t' = -WB / (WA - WB) and B + T' * (A - B), and
+     * fl(-WB / -Den) is not 1 - fl(-WA / Den) for most weight pairs, so the two sides round different
+     * doubles and land on different floats one ulp apart. Algebraically the same point, bit-for-bit two
+     * vertices - which is exactly what the watertight contract forbids.
+     *
+     * The barycentric form is antisymmetric in (A, WA) <-> (B, WB) under round-to-nearest IEEE: the two
+     * products are the same two products, fl(X - Y) == -fl(Y - X), and (-N) / (-D) == N / D bit for
+     * bit, so both ends produce the identical double and the identical float. It is also the better
+     * conditioned form here: a straddling pair has opposite signs, so the subtraction adds two
+     * magnitudes instead of cancelling nearly equal ones.
+     *
+     * @param A, B    Endpoint positions in the shared LOD0 lattice (see L0Global).
+     * @param WA, WB  The densities at A and at B (int8, -127..127). Keeping each weight attached to its
+     *                own endpoint is what makes the antisymmetry above hold.
+     * @param Scale   1.0 for a lattice position, VoxelSize for a position in the component's local
+     *                space. Every mesher path uses this helper, so the scale multiply and the single
+     *                rounding to float happen the same way on both sides of a seam.
      */
-    FORCEINLINE double CrossingT(int32 WA, int32 WB)
+    FORCEINLINE FVector3f LatticeCrossPoint(const double A[3], const double B[3], int32 WA, int32 WB, double Scale = 1.0)
     {
         const double Den = (double)WB - (double)WA;
-        return (Den == 0.0) ? 0.5 : (-(double)WA) / Den;
-    }
 
-    /**
-     * A + T * (B - A), rounded to float exactly once, after the optional scale has been applied in
-     * double precision. Pass Scale = 1.0 for a lattice position, Scale = VoxelSize for a position in
-     * the component's local space - both mesher paths use this helper, so the multiply and the single
-     * rounding happen the same way on both sides of a seam.
-     */
-    FORCEINLINE FVector3f LatticeLerp(const double A[3], const double B[3], double T, double Scale = 1.0)
-    {
+        // Equal weights cannot cross; this is the mid-edge degenerate case the caller's zero-area
+        // filter then removes. Written as (A + B) * 0.5 it is symmetric too, so a chunk and its
+        // neighbour still agree - which A + (B - A) * 0.5 from one side and B + (A - B) * 0.5 from the
+        // other would not be.
+        if (Den == 0.0)
+        {
+            return FVector3f(
+                (float)((A[0] + B[0]) * 0.5 * Scale),
+                (float)((A[1] + B[1]) * 0.5 * Scale),
+                (float)((A[2] + B[2]) * 0.5 * Scale));
+        }
+
+        // A zero density means the surface passes exactly through that endpoint, and the crossing has
+        // to stay exactly on the lattice point: the finer chunk on the far side of the seam emits that
+        // lattice vertex itself, so anything but the endpoint itself is a crack by definition. (WB * A)
+        // / WB is not A in floating point, so these two cases return the endpoint untouched - which is
+        // also what -WA / (WB - WA) used to produce.
+        if (WA == 0)
+        {
+            return FVector3f((float)(A[0] * Scale), (float)(A[1] * Scale), (float)(A[2] * Scale));
+        }
+        if (WB == 0)
+        {
+            return FVector3f((float)(B[0] * Scale), (float)(B[1] * Scale), (float)(B[2] * Scale));
+        }
+
         return FVector3f(
-            (float)((A[0] + (B[0] - A[0]) * T) * Scale),
-            (float)((A[1] + (B[1] - A[1]) * T) * Scale),
-            (float)((A[2] + (B[2] - A[2]) * T) * Scale));
+            (float)(((double)WB * A[0] - (double)WA * B[0]) / Den * Scale),
+            (float)(((double)WB * A[1] - (double)WA * B[1]) / Den * Scale),
+            (float)(((double)WB * A[2] - (double)WA * B[2]) / Den * Scale));
     }
 
     /**

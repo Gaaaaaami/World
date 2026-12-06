@@ -2541,11 +2541,11 @@ void UVoxelTerrainComponent::ReturnHISM(UHierarchicalInstancedStaticMeshComponen
 // exactly twice, once in each direction. Anything else is a crack (count 1), an overlap
 // (count > 2) or a winding mismatch (twice, same direction).
 //
-// Edges whose two endpoints both sit on the outer skin of the loaded region are skipped:
-// there is no neighbour beyond the streaming window yet, so an open edge there is expected.
-// Positions are compared on a fixed quantum (1/1024 of a voxel); vertices shared between a
-// coarse chunk and its finer neighbours are produced by two different code paths, and a
-// genuine seam mismatch shows up as a much larger distance than that quantum.
+// Edges whose two endpoints both sit on the outer skin of the loaded region are skipped: there is no
+// neighbour beyond the streaming window yet, so an open edge there is expected. Positions are compared on
+// a quantum of 1/N of a voxel that the caller controls (SelfTestQuantumPerVoxel, 64 shipped, 1024 as the
+// strict probe); vertices shared between a coarse chunk and its finer neighbours are produced by two
+// different code paths, and a genuine seam mismatch shows up as a much larger distance than that quantum.
 // ============================================================
 
 namespace
@@ -2600,6 +2600,67 @@ namespace
     {
         int32 Count = 0;
         int32 DirectionSum = 0;
+    };
+
+    /**
+     * Bit pattern of a stored vertex position, used as the identity of a vertex by the RunNormalCheck edge
+     * census. Bits rather than values: the watertight contract is bitwise, and a vertex a chunk shares with
+     * its neighbour is one rounding of one double written by both sides.
+     *
+     * File scope rather than a local struct next to its use because MSVC will not resolve a friend
+     * GetTypeHash declared inside a local class from another local class (error C4813 / C2689), which is a
+     * compiler fact and not something worth rediscovering; the watertight keys above live here for the same
+     * reason.
+     */
+    struct FVertexPosKey
+    {
+        uint32 X = 0;
+        uint32 Y = 0;
+        uint32 Z = 0;
+
+        static FVertexPosKey From(const FVector3f& P)
+        {
+            FVertexPosKey K;
+            K.X = FMath::AsUInt(P.X);
+            K.Y = FMath::AsUInt(P.Y);
+            K.Z = FMath::AsUInt(P.Z);
+            return K;
+        }
+
+        FORCEINLINE bool operator==(const FVertexPosKey& Other) const
+        {
+            return X == Other.X && Y == Other.Y && Z == Other.Z;
+        }
+
+        // A canonical order for an undirected edge: the same pair seen from either end gets the same key.
+        FORCEINLINE bool operator<(const FVertexPosKey& Other) const
+        {
+            return X != Other.X ? X < Other.X : (Y != Other.Y ? Y < Other.Y : Z < Other.Z);
+        }
+
+        friend uint32 GetTypeHash(const FVertexPosKey& K)
+        {
+            // Bit-exact lattice positions differ in the high mantissa bits and are often zero in the low
+            // ones, and HashCombine mixes mostly the low ones, so each component is scrambled first.
+            const uint32 H = HashCombine(HashCombine(K.X * 0x9E3779B9u, K.Y * 0x85EBCA6Bu), K.Z * 0xC2B2AE35u);
+            return H ^ (H >> 16);
+        }
+    };
+
+    struct FEdgePosKey
+    {
+        FVertexPosKey A;
+        FVertexPosKey B;
+
+        FORCEINLINE bool operator==(const FEdgePosKey& Other) const
+        {
+            return A == Other.A && B == Other.B;
+        }
+
+        friend uint32 GetTypeHash(const FEdgePosKey& K)
+        {
+            return HashCombine(GetTypeHash(K.A), GetTypeHash(K.B));
+        }
     };
 }
 
@@ -2687,9 +2748,13 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 	if (VoxelSize <= 0.0) return -1;
 
 	// Vertex identity tolerance. Each side of an LOD interface re-derives the same crossing: both mesher
-	// paths solve it once with VoxelLOD::CrossingT on endpoints lifted into the shared LOD0 lattice, so
+	// paths evaluate it once with VoxelLOD::LatticeCrossPoint, on endpoints lifted into the shared LOD0
+	// lattice and in a form that gives the same answer whichever end of the edge the caller starts from, so
 	// the two sides round the same double to the same float and a real crack no longer hides inside a
-	// rounding margin. The quantum stays configurable: 1024 is the strict probe, 64 is the shipped one.
+	// rounding margin. The quantum stays configurable: 1024 is the strict probe, 64 is the shipped one, and
+	// -1 is the strictest this check can express - as many steps per voxel as the 32-bit edge keys carry over
+	// the region being measured, resolved below once the region is known.
+	const bool bFinestQuantum = (SelfTestQuantumPerVoxel <= 0);
 	const double RequestedQuantum = (double)FMath::Max(1, SelfTestQuantumPerVoxel) / VoxelSize;
 
 	FBox Region(ForceInit);
@@ -2722,10 +2787,13 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 	// mostly chunk meshes.
 	//
 	// An entry costs the 32-byte key+value pair, a hash bucket, and TSparseArray's bookkeeping (a bitmap
-	// word and an id slot per element), so 48 bytes is the honest figure. The old model ("key + value, times
-	// two") landed near the same number but was applied to a reserve of up to 32 million entries, and a
-	// Reserve of N entries is itself one allocation of about N * 48 bytes - the over-generous reserve was
-	// the allocation that failed.
+	// word and an id slot per element): the model below says 48 bytes, and the line printed after the table
+	// is filled measures it - 42.9 B/entry at LOD<=0 and 42.5 B/entry at LOD<=2 of process commit per entry
+	// reserved (Saved/Logs/World_x_m0_64.log). The model is deliberately the pessimistic side of the two,
+	// because the only cost a budget check can misjudge is the one that crashes. What was wrong before was
+	// not the number but the operand: the old model ("key + value, times two") was applied to a fixed
+	// reserve of up to 32 million entries, and Reserve(N) is itself one allocation of about N * 48 bytes -
+	// the over-generous reserve was the allocation that failed.
 	//
 	// If the estimate does not fit, the check narrows itself to the LODs that do (the outer shells are the
 	// expensive ones) and reports which LODs the verdict then covers; if even a LOD0-only pass would not
@@ -2738,10 +2806,25 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 	QueryMemoryHeadroom(CommitFreeBytes, PhysicalFreeBytes);
 
 	// The hard bound is commit, because commit is what UE 5.8 runs out of (GenericPlatformMemory.cpp, and the
-	// "页面文件太小" error the crash reports carry). Half of it: the rest is for the growth the map still does
-	// past its reserve - TSparseArray allocates in blocks - and for everything else allocating alongside a
-	// live, streaming world, since this check runs while chunks are being generated, not on a stopped world.
-	const int64 EdgeBudget = CommitFreeBytes / 2;
+	// "页面文件太小" error the crash reports carry): FPlatformMemory::GetStats().AvailableVirtual is
+	// min(ullAvailVirtual, ullAvailPageFile) on Windows (WindowsPlatformMemory.cpp:331-340), i.e. the page
+	// file limit minus what every process has committed.
+	//
+	// It used to be half of that headroom, and that half is what refused a verdict rather than what
+	// protected the process: a LOD<=2 pass on a NormalSource 1 world wanted 0.99 GiB on a machine with
+	// 1.47 GiB of commit headroom and was narrowed to LOD<=1 for no reason (Saved/Logs/World_g5_m1.log).
+	// The map is reserved from the same triangle count that sizes the budget, so the two risks the /2 was
+	// paying for are both bounded:
+	//   - the estimate undershooting, which is measured rather than assumed: the shipped LOD<=2 set counts
+	//     22 199 875 internal + 24 022 skipped = 22 223 897 edges against 1.5 x 14 807 964 = 22 211 946
+	//     estimated (Saved/Logs/World_verify_64.log), 0.05 % over. The reserve below is written 25 % above
+	//     the estimate, so a map that is slightly bigger than the estimate never has to grow at all.
+	//   - everything else allocating while the pass runs (the streaming world is not stopped). That is what
+	//     MemoryGuardReserveMB is for, and the guard is what keeps it available, so the margin is taken
+	//     from it rather than from half the headroom.
+	const int64 EdgeSafetyMarginBytes = FMath::Max((int64)256 * 1024 * 1024,
+		(int64)FMath::Max(0, MemoryGuardReserveMB) * 1024 * 1024);
+	const int64 EdgeBudget = FMath::Max<int64>(0, CommitFreeBytes - EdgeSafetyMarginBytes);
 
 	auto SumTris = [&](int32 ThroughLOD) -> int64
 	{
@@ -2756,48 +2839,72 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 		return Sum;
 	};
 	// A closed triangulated surface has about 1.5 edges per triangle. The estimate only has to be in the
-	// right ballpark: undershooting costs one extra growth block, overshooting wastes the memory this is
-	// trying to keep down.
+	// right ballpark, and it is: the shipped LOD<=2 set counts 22 199 875 internal + 24 022 skipped =
+	// 22 223 897 distinct edges against 1.5 x 14 807 964 = 22 211 946 estimated
+	// (Saved/Logs/World_verify_64.log), 0.05 % over.
 	auto EstimatedEdgesFor = [&](int32 ThroughLOD) -> int64
 	{
 		return (SumTris(ThroughLOD) * 3) / 2;
 	};
 
+	// What the map is actually reserved for - which is what the budget has to cover. 25 % above the estimate,
+	// so a set that turns out a little bigger than the estimate never makes TSparseArray grow, and growing is
+	// the one allocation this pass cannot predict or bound. Every test below is written against this number
+	// rather than against the bare estimate: comparing the estimate alone let the reserve cost 25 % more than
+	// the budget the pass had just been cleared against, which is the same mistake as the old fixed reserve
+	// in a smaller hat.
+	auto ReservedEdgesFor = [&](int32 ThroughLOD) -> int64
+	{
+		const int64 Estimate = EstimatedEdgesFor(ThroughLOD);
+		return Estimate + FMath::Max<int64>(1024, Estimate / 4);
+	};
+
 	int64 EstimatedEdges = EstimatedEdgesFor(MaxLODToCheck);
+	int64 ReservedEdges = ReservedEdgesFor(MaxLODToCheck);
 
 	// Physical headroom is not a reason to refuse the verdict: a pass that does not fit in RAM pages against
 	// the page file, which is slow rather than fatal, and a watertight answer that arrived late beats one that
 	// was declined. It is reported, because a pass that pages for a minute is something the caller should know
 	// is happening.
-	const bool bWillPage = EstimatedEdges * BytesPerEdge > PhysicalFreeBytes;
+	//
+	// The threshold is the raw free physical memory, not the commit headroom minus a margin: paging is a
+	// question about RAM, and mixing the streaming margin into it is what made the warning unreachable - on
+	// the NormalSource 1 run it wanted a table bigger than 1.41 GiB while the pass that ran was 0.62 GiB, so
+	// the warning never printed once and the paging path was never observed. It is recomputed after the LOD
+	// narrowing below, so it describes the pass that is really about to run, and it is checked against what
+	// actually happened by the measured line printed after the table is filled.
+	bool bWillPage = ReservedEdges * BytesPerEdge > PhysicalFreeBytes;
 
-	if (EstimatedEdges * BytesPerEdge > EdgeBudget)
+	if (ReservedEdges * BytesPerEdge > EdgeBudget)
 	{
 		int32 FittedLOD = -1;
 		for (int32 L = 0; L <= MaxLODToCheck; ++L)
 		{
-			if (EstimatedEdgesFor(L) * BytesPerEdge > EdgeBudget) break;
+			if (ReservedEdgesFor(L) * BytesPerEdge > EdgeBudget) break;
 			FittedLOD = L;
 		}
 
 		UE_LOG(LogVoxelTerrain, Warning,
-			TEXT("SelfTest watertight: the edge table for LOD<=%d needs an estimated %.2f GiB and only %.2f GiB can be committed here (commit headroom %.2f GiB, physical headroom %.2f GiB): triangles=%lld, resident chunks=%d. %s"),
+			TEXT("SelfTest watertight: the edge table for LOD<=%d needs an estimated %.2f GiB (reserve included) and only %.2f GiB can be committed here (commit headroom %.2f GiB minus a %.2f GiB margin for the streaming world that keeps allocating during the pass, physical headroom %.2f GiB): triangles=%lld, resident chunks=%d. %s"),
 			MaxLODToCheck,
-			(double)(EstimatedEdges * BytesPerEdge) / (1024.0 * 1024.0 * 1024.0),
+			(double)(ReservedEdges * BytesPerEdge) / (1024.0 * 1024.0 * 1024.0),
 			(double)EdgeBudget / (1024.0 * 1024.0 * 1024.0),
 			(double)CommitFreeBytes / (1024.0 * 1024.0 * 1024.0),
+			(double)EdgeSafetyMarginBytes / (1024.0 * 1024.0 * 1024.0),
 			(double)PhysicalFreeBytes / (1024.0 * 1024.0 * 1024.0),
 			SumTris(MaxLODToCheck),
 			SumChunks(MaxLODToCheck),
 			FittedLOD >= 0
 				? *FString::Printf(TEXT("Checking LOD<=%d instead, so LOD%d and above are not covered by this verdict; reduce StreamingMaxLOD or the streaming radius (VoxelTerrain.StreamRadius) for a verdict on the whole set."), FittedLOD, FittedLOD + 1)
 				: *FString::Printf(TEXT("Even a LOD0-only pass would need %.2f GiB, so this check is skipped."),
-					(double)(EstimatedEdgesFor(0) * BytesPerEdge) / (1024.0 * 1024.0 * 1024.0)));
+					(double)(ReservedEdgesFor(0) * BytesPerEdge) / (1024.0 * 1024.0 * 1024.0)));
 
 		if (FittedLOD < 0) return -1;
 
 		MaxLODToCheck = FittedLOD;
 		EstimatedEdges = EstimatedEdgesFor(MaxLODToCheck);
+		ReservedEdges = ReservedEdgesFor(MaxLODToCheck);
+		bWillPage = ReservedEdges * BytesPerEdge > PhysicalFreeBytes;
 
 		// Re-measure the region over the range that is actually being checked, before the quantum, the
 		// 32-bit span test and the skin margin are all derived from it.
@@ -2819,7 +2926,30 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 		FMath::Max(FMath::Abs(Region.Max.Y - Region.Min.Y), FMath::Abs(Region.Max.Z - Region.Min.Z)));
 	double Quantum = RequestedQuantum;
 	const double Headroom = (double)MAX_int32 * 0.25;
-	if (MaxSpan * Quantum > Headroom)
+	if (bFinestQuantum)
+	{
+		// The strictest probe this check can express, derived from the region instead of guessed: as many
+		// steps per voxel as the int32 keys carry, with the same quarter-range headroom the coarsening path
+		// below uses. It is stated against the spacing of the stored floats themselves, because that is the
+		// claim it is making - two positions one bit apart have to land on different keys. float32 spacing at
+		// a magnitude M is at most epsilon * M (within a factor of two of the real ulp, and this is the
+		// pessimistic side), so the comparison is a bound rather than an exact ulp.
+		Quantum = Headroom / FMath::Max(1.0, MaxSpan);
+		double Extent = 1.0;
+		for (const double V : { (double)Region.Max.X, (double)Region.Min.X, (double)Region.Max.Y,
+			(double)Region.Min.Y, (double)Region.Max.Z, (double)Region.Min.Z })
+		{
+			Extent = FMath::Max(Extent, FMath::Abs(V));
+		}
+		const double FloatSpacingCm = (double)FLT_EPSILON * Extent;
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SelfTest watertight: strictest probe this region allows: %.0f steps per voxel (a key every %.6f cm, region spans %.0f cm) against a float32 spacing of at most %.6f cm at these coordinates -> %s"),
+			Quantum * VoxelSize, 1.0 / Quantum, MaxSpan, FloatSpacingCm,
+			(1.0 / Quantum) < FloatSpacingCm
+				? TEXT("positions that differ by one bit get different keys")
+				: TEXT("positions one bit apart may still share a key, so this region is too large for a bitwise verdict"));
+	}
+	else if (MaxSpan * Quantum > Headroom)
 	{
 		Quantum = Headroom / FMath::Max(1.0, MaxSpan);
 		UE_LOG(LogVoxelTerrain, Warning,
@@ -2864,13 +2994,17 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 	if (bWillPage)
 	{
 		UE_LOG(LogVoxelTerrain, Warning,
-			TEXT("SelfTest watertight: the edge table is bigger than the %.2f GiB of physical memory free, so this pass will page against the page file and take a while."),
+			TEXT("SelfTest watertight: the edge table is bigger than the %.2f GiB of physical memory free, so this pass will page against the page file and take a while. The verdict still runs."),
 			(double)PhysicalFreeBytes / (1024.0 * 1024.0 * 1024.0));
 	}
-	// Reserved for the estimate, capped by the budget computed above: Reserve(N) is itself an allocation of
-	// about N * BytesPerEdge bytes, so asking for a fixed large number here was the allocation that died.
-	Edges.Reserve((int32)FMath::Clamp(EstimatedEdges, (int64)65536,
-		FMath::Max<int64>(65536, EdgeBudget / BytesPerEdge)));
+	// Reserved for ReservedEdges, capped by the budget: the estimate + 25 % above, so a map that turns out
+	// slightly bigger than the estimate never has to grow (see the budget note above for why the reserve, and
+	// not the bare estimate, is the number the budget is tested against).
+	const int64 ReserveEdges = FMath::Clamp(ReservedEdges, (int64)65536,
+		FMath::Max<int64>(65536, EdgeBudget / BytesPerEdge));
+	const int64 CommitBeforeTable = FPlatformMemory::GetStats().UsedVirtual;
+	const int64 PhysicalBeforeTable = FPlatformMemory::GetStats().UsedPhysical;
+	Edges.Reserve((int32)ReserveEdges);
 
 	int32 SkippedBoundary = 0;
 
@@ -2926,6 +3060,34 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 				Stat.DirectionSum += bForward ? 1 : -1;
 			}
 		}
+	}
+
+	// What the table really cost, next to what the model said it would cost. BytesPerEdge is only a model,
+	// and the model is what decides whether a verdict runs at all, so the measured figure belongs in the
+	// log: a change in TMap's layout or in FEdgeKey/FEdgeStat then shows up as a number here instead of as
+	// a crash report. GetAllocatedSize covers the pair array and its allocation flags; the process commit
+	// delta is everything, including the hash index, which is the number the budget has to match.
+	{
+		const int64 Entries = (int64)Edges.Num();
+		const int64 AllocatedBytes = (int64)Edges.GetAllocatedSize();
+		const auto After = FPlatformMemory::GetStats();
+		const int64 CommitDelta = After.UsedVirtual - CommitBeforeTable;
+		const int64 PhysicalDelta = After.UsedPhysical - PhysicalBeforeTable;
+		// Commit above the physical working set is memory that only the page file is backing, which is the
+		// difference between "this pass was slow" and "this pass was fine", measured instead of predicted.
+		const bool bPaged = CommitDelta > PhysicalDelta + 64 * 1024 * 1024;
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SelfTest watertight edge table: reserved %lld entries, %lld used, arrays %.2f GiB, process commit %+.2f GiB (%.1f B per entry reserved, %.1f B per entry used), physical working set %+.2f GiB -> %s, against a model of %.1f B/entry and a budget of %.2f GiB"),
+			ReserveEdges, Entries,
+			(double)AllocatedBytes / (1024.0 * 1024.0 * 1024.0),
+			(double)CommitDelta / (1024.0 * 1024.0 * 1024.0),
+			ReserveEdges ? (double)CommitDelta / (double)ReserveEdges : 0.0,
+			Entries ? (double)CommitDelta / (double)Entries : 0.0,
+			(double)PhysicalDelta / (1024.0 * 1024.0 * 1024.0),
+			bPaged ? TEXT("this pass committed more than it touched in RAM, so part of it ran on the page file")
+				: TEXT("this pass stayed inside physical memory"),
+			(double)BytesPerEdge,
+			(double)EdgeBudget / (1024.0 * 1024.0 * 1024.0));
 	}
 
 	// Attribute every problem edge to the chunks that own it, so a fault shows up as a handful of
@@ -3034,7 +3196,7 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 
 	UE_LOG(LogVoxelTerrain, Display,
 		TEXT("SelfTest watertight (LOD<=%d, vertex tolerance 1/%d voxel): internal edges=%d skipped boundary edges=%d"),
-		MaxLODToCheck, FMath::Max(1, SelfTestQuantumPerVoxel), Edges.Num(), SkippedBoundary);
+		MaxLODToCheck, (int32)FMath::RoundToDouble(Quantum * VoxelSize), Edges.Num(), SkippedBoundary);
 
 	if (Problems == 0)
 	{
@@ -3173,6 +3335,20 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 				}
 			}
 		}
+
+		// The shape of the fault, not only its worst entries: a handful of chunks holding most of the problem
+		// edges is one seam rule going wrong in one place, the same total spread over thousands of chunks is a
+		// rule going wrong everywhere, and the top-10 list alone reads the same either way.
+		int32 ProblemHist[4] = { 0, 0, 0, 0 };
+		for (const TPair<FChunkKey, int32>& P : Sorted)
+		{
+			if (P.Value == 1) ++ProblemHist[0];
+			else if (P.Value <= 10) ++ProblemHist[1];
+			else if (P.Value <= 100) ++ProblemHist[2];
+			else ++ProblemHist[3];
+		}
+		UE_LOG(LogVoxelTerrain, Error, TEXT("  problem edges per chunk: 1=%d  2-10=%d  11-100=%d  >100=%d"),
+			ProblemHist[0], ProblemHist[1], ProblemHist[2], ProblemHist[3]);
 
 		const int32 Show = FMath::Min(10, Sorted.Num());
 		UE_LOG(LogVoxelTerrain, Error, TEXT("  problem chunks: %d (showing %d)"), Sorted.Num(), Show);
@@ -3385,6 +3561,13 @@ void UVoxelTerrainComponent::RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetail
 	// Across mesh edges: geometry flatness against the step in the normal field.
 	int64 FlatEdge[8][3] = { { 0 } };          // faces within 5 deg: normal step <5, <15, >=15 deg
 	int64 CreaseEdge[8] = { 0 };               // faces further apart than 5 deg (real geometry)
+	// The same shared edges seen the other way round: how big the step in the *stored* field is at an
+	// edge that the geometry says is flat is only one of the two questions. This one asks how big the
+	// steps in the geometry itself are, which is the only question FlatFaceNormal can answer (see the
+	// census in the loop below) and the one that says what a faceted world actually looks like.
+	int64 SharedEdge[8] = { 0 };               // geometrically shared edges the census could pair
+	int64 DihedralBucket[8][3] = { { 0 } };    // <5, 5-15, >=15 deg between the two faces at a shared edge
+	double SumDihedral[8] = { 0.0 };
 	double SumVertAngle[8] = { 0.0 }, SumFlatJump[8] = { 0.0 };
 	int64 FlatEdgeTotal[8] = { 0 };
 	// Slope census. CalculateVegetationForChunk drops a vertex whose stored normal has
@@ -3407,7 +3590,12 @@ void UVoxelTerrainComponent::RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetail
 
 	TArray<FVector> Accum;
 	TArray<FVector> FaceNormal;
-	TMap<uint64, int32> EdgeFirst;
+
+	// The edge census below pairs triangles by the bit pattern of the vertex positions they share, keyed
+	// through FVertexPosKey / FEdgePosKey (file scope, with the watertight edge keys, because MSVC will not
+	// resolve a friend GetTypeHash between two local classes).
+	TArray<FVertexPosKey> VPos;
+	TMap<FEdgePosKey, int32> EdgeFirst;
 
 	for (const auto& Pair : ChunkMeshes)
 	{
@@ -3512,6 +3700,24 @@ void UVoxelTerrainComponent::RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetail
 		}
 
 		// ---------------- across edges: flat geometry, stepping normals ----------------
+		//
+		// The census pairs the two triangles that meet at one edge, and it has to keep working for every
+		// normal source. Keying the pair on vertex *indices* only pairs triangles that share a vertex
+		// *slot*: true for the shared-vertex sources (FaceNormal, DensityGradient), never true for
+		// FlatFaceNormal, which gives every triangle its own three vertices (3.00 verts/tri instead of
+		// 0.51). Every per-LOD line then read "flat edges=0 ... surface steps=0 / 0 (0.00 %)" on a world
+		// whose own watertight pass had just counted 13 555 247 shared edges
+		// (Saved/Logs/World_g5_m1.log) - a column that is empty because the metric cannot see its input is
+		// worse than no column, because it reads as "no shading step anywhere".
+		//
+		// Keying on the position, bit for bit, is the mode-independent version: two triangles that meet at
+		// a point hold the same FVector3f there, and unsharing faces does not change that - the copies are
+		// copies of the same floats. It is also the stricter test: an edge that is shared in geometry but
+		// not bitwise identical falls out as two half edges, which is what RunWatertightCheck would call a
+		// crack.
+		VPos.SetNum(NumV);
+		for (int32 v = 0; v < NumV; ++v) VPos[v] = FVertexPosKey::From(Pos[v]);
+
 		EdgeFirst.Empty(NumT * 3);
 		for (int32 t = 0; t < NumT; ++t)
 		{
@@ -3523,9 +3729,13 @@ void UVoxelTerrainComponent::RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetail
 				const int32 b = (int32)Idx[t * 3 + (e + 1) % 3];
 				if (a < 0 || b < 0 || a >= NumV || b >= NumV) continue;
 
-				const int32 Lo = FMath::Min(a, b);
-				const int32 Hi = FMath::Max(a, b);
-				const uint64 Key = ((uint64)(uint32)Lo << 32) | (uint32)Hi;
+				const FVertexPosKey& KA = VPos[a];
+				const FVertexPosKey& KB = VPos[b];
+				if (KA == KB) continue; // zero-length edge: there is no pair of faces to compare
+
+				FEdgePosKey Key;
+				Key.A = KA < KB ? KA : KB;
+				Key.B = KA < KB ? KB : KA;
 
 				if (int32* Other = EdgeFirst.Find(Key))
 				{
@@ -3534,6 +3744,12 @@ void UVoxelTerrainComponent::RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetail
 
 					const double Dihedral = AngleBetweenDegrees(FaceNormal[t], FaceNormal[t2]);
 					const double JumpA = AngleBetweenDegrees(FVector(Nrm[a]), FVector(Nrm[b]));
+
+					++SharedEdge[L];
+					SumDihedral[L] += Dihedral;
+					if (Dihedral < 5.0) ++DihedralBucket[L][0];
+					else if (Dihedral < 15.0) ++DihedralBucket[L][1];
+					else ++DihedralBucket[L][2];
 
 					if (Dihedral <= 5.0)
 					{
@@ -3623,6 +3839,13 @@ void UVoxelTerrainComponent::RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetail
 			L, FlatEdgeTotal[L], FlatEdge[L][0], FlatEdge[L][1], FlatEdge[L][2], MeanJump,
 			CreaseEdge[L], AlignedNormal[L]);
 
+		// The same shared edges measured on the geometry instead of on the stored field. This is the column
+		// that survives every normal source, and the one a faceted world has to be judged on.
+		const double MeanDihedral = SharedEdge[L] ? SumDihedral[L] / (double)SharedEdge[L] : 0.0;
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("NormalCheck LOD%d: shared edges (keyed on position bits)=%lld  dihedral <5=%lld  5-15=%lld  >=15=%lld  mean=%.2f deg"),
+			L, SharedEdge[L], DihedralBucket[L][0], DihedralBucket[L][1], DihedralBucket[L][2], MeanDihedral);
+
 		// What the vegetation slope filter (Normals[i].Z <= 0.5f) would drop on this LOD. The
 		// vegetation pipeline is not wired up yet (DispatchVegetationTask is still commented out at
 		// its call site), so this measures the input the filter will get, not a shipping behaviour.
@@ -3658,6 +3881,30 @@ void UVoxelTerrainComponent::RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetail
 		TEXT("NormalCheck summary: stored normals vs geometry mean=%.3f deg, %.2f %% of vertices equal their own face average, %lld chunks never touched; surface steps (coplanar faces, >=15 deg normal step)=%lld / %lld (%.2f %%); lattice-aligned normals=%lld -> RESULT %s"),
 		MeanAll, ExactRatio, ChunksNoExactTotal, TotalBadFlat, TotalFlat, BadRatio, TotalAligned,
 		bGeometryTrue ? TEXT("NORMALS ARE GEOMETRY-TRUE") : TEXT("NORMALS DO NOT MATCH GEOMETRY"));
+
+	// Which of the two edge columns means what, in the mode that produced them. Printed because both
+	// numbers look like "0 problems" from a distance and only one of them is a measurement:
+	//   - the stored-normal step across a coplanar edge needs the two faces to *share* the vertex the step
+	//     is read from, which is true for FaceNormal and DensityGradient;
+	//   - FlatFaceNormal writes one normal per face and gives each face its own three vertices, so both
+	//     ends of an edge hold the same number and that step is 0 by construction - not "no steps", "not
+	//     measurable this way". What this mode does to the shading shows up in the dihedral column of the
+	//     shared-edge census instead.
+	{
+		int64 TotalShared = 0, TotalSteep = 0;
+		for (int32 L = 0; L <= MaxLODToCheck; ++L)
+		{
+			TotalShared += SharedEdge[L];
+			TotalSteep += DihedralBucket[L][2];
+		}
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("NormalCheck: shared geometric edges=%lld, of which the two faces differ by >=15 deg=%lld (%.2f %%) - the shading steps of normal source %d; the stored-normal step column above is %s"),
+			TotalShared, TotalSteep, TotalShared ? 100.0 * (double)TotalSteep / (double)TotalShared : 0.0,
+			(int32)FTransvoxelMesher::GetNormalSource(),
+			FTransvoxelMesher::GetNormalSource() == EVoxelNormalSource::FlatFaceNormal
+				? TEXT("0 by construction in this mode: one normal per face, so both ends of an edge hold the same number")
+				: TEXT("measurable here, because the two faces share the vertex it is read from"));
+	}
 
 	// Resident cost of everything the check just walked over, so a mode change (a normal source that
 	// duplicates vertices, a wider LOD window) can be read straight off the same log line pair instead of
@@ -3877,7 +4124,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainMemoryReserveCmd(
 
 static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainSelfTestCmd(
     TEXT("VoxelTerrain.SelfTest"),
-    TEXT("VoxelTerrain.SelfTest [maxLod] : run the manifold / watertight check over the resident chunk meshes."),
+    TEXT("VoxelTerrain.SelfTest [maxLod] [detail] [quantum] : run the manifold / watertight check over the resident chunk meshes. quantum 64 shipped tolerance, 1024 strict probe, -1 strictest the checked region allows."),
     FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
     {
         if (!World) return;
@@ -3893,7 +4140,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainSelfTestCmd(
             const int32 MaxLod = Args.Num() > 0 ? FMath::Clamp(FCString::Atoi(*Args[0]), 0, VoxelLOD::MaxLOD)
                 : VoxelLOD::MaxLOD;
             const int32 Detail = Args.Num() > 1 ? FMath::Clamp(FCString::Atoi(*Args[1]), 0, 64) : 0;
-            if (Args.Num() > 2) Comp->SelfTestQuantumPerVoxel = FMath::Clamp(FCString::Atoi(*Args[2]), 1, 4096);
+            if (Args.Num() > 2) Comp->SelfTestQuantumPerVoxel = FMath::Clamp(FCString::Atoi(*Args[2]), -1, 1048576);
             Comp->RunWatertightCheck(MaxLod, Detail);
             ++RunCount;
         }
@@ -3927,7 +4174,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainOverlapCheckCmd(
 
 static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoSelfTestCmd(
 	TEXT("VoxelTerrain.AutoSelfTest"),
-	TEXT("Schedules the watertight self-test on the first VoxelTerrain component found, so it can be driven from a command line."),
+	TEXT("VoxelTerrain.AutoSelfTest <delaySec> [runs] [maxLod] [detail] [quantum] : schedules the watertight self-test on the first VoxelTerrain component found, so it can be driven from a command line. quantum 64 is the shipped tolerance, 1024 the strict probe, -1 the strictest the checked region allows (as fine as the 32-bit edge keys go, logged against the float32 spacing)."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		if (!World) return;
@@ -3937,7 +4184,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoSelfTestCmd(
 		const int32 Runs = Args.Num() > 1 ? FCString::Atoi(*Args[1]) : 3;
 		const int32 MaxLod = Args.Num() > 2 ? FCString::Atoi(*Args[2]) : VoxelLOD::MaxLOD;
 		const int32 Detail = Args.Num() > 3 ? FMath::Clamp(FCString::Atoi(*Args[3]), 0, 64) : 0;
-		const int32 Quantum = Args.Num() > 4 ? FMath::Clamp(FCString::Atoi(*Args[4]), 1, 4096) : 0;
+		const int32 Quantum = Args.Num() > 4 ? FMath::Clamp(FCString::Atoi(*Args[4]), -1, 1048576) : 0;
 
 		int32 Scheduled = 0;
 
@@ -3946,7 +4193,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoSelfTestCmd(
 			UVoxelTerrainComponent* Comp = *It;
 			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
 
-			if (Quantum > 0) Comp->SelfTestQuantumPerVoxel = Quantum;
+			if (Quantum != 0) Comp->SelfTestQuantumPerVoxel = Quantum;
 			Comp->ScheduleSelfTest(Delay, Runs, MaxLod, Detail);
 			++Scheduled;
 		}

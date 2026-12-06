@@ -532,7 +532,13 @@ public:
     int32 PendingNormalCheckLod = 2;
     int32 PendingNormalCheckDetail = 8;
 
-    /** Vertex identity tolerance for the watertight check, in quantisation steps per LOD0 voxel. */
+    /**
+     * Vertex identity tolerance for the watertight check, in quantisation steps per LOD0 voxel.
+     *
+     * 64 is the shipped tolerance and 1024 the strict probe; -1 asks for the strictest the check can
+     * express, which RunWatertightCheck derives from the region it is measuring - as many steps per voxel as
+     * the 32-bit edge keys carry - and logs beside the float32 spacing it is claiming to separate.
+     */
     int32 SelfTestQuantumPerVoxel = 1024;
 
     /** Debug: schedule the watertight self-test to run from StreamTick after a delay. */
