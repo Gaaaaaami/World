@@ -66,7 +66,7 @@ void FTransvoxelMesher::GenerateTransitionFace(
 	uint8 TransitionMask,
 	float VoxelSize,
 	int32 LOD,
-	const FVector3f& ChunkWorldOrigin,
+	const FIntVector& ChunkOriginL0,
 	FVoxelMeshData& Out)
 {
 	if (Face < 0 || Face >= VoxelLOD::FaceCount || LOD <= 0)
@@ -96,7 +96,7 @@ void FTransvoxelMesher::GenerateTransitionFace(
 
 	// Coarse lattice index of the shared plane, and its chunk-local LOD0 coordinate.
 	const int32 FaceLat = (Sign > 0) ? N : 0;
-	const float PlaneL0 = (Sign > 0) ? (float)(N * S) : 0.f;
+	const int32 PlaneL0 = (Sign > 0) ? (N * S) : 0;
 
 	const FVoxel* VoxelsBase = Chunk.Voxels.GetData();
 	const float* SurfaceGridData = Chunk.SurfaceGrid.GetData();
@@ -233,43 +233,38 @@ void FTransvoxelMesher::GenerateTransitionFace(
 				}
 				else
 				{
-					const float WA = W[A];
-					const float WB = W[B];
-					const float Den = WB - WA;
-					const float t = FMath::IsNearlyZero(Den) ? 0.5f : (-WA) / Den;
+					const double t = VoxelLOD::CrossingT((int32)W[A], (int32)W[B]);
 
 					// Endpoints in chunk-local LOD0 voxels.
-					float PA[3], PB[3];
+					int32 LA[3], LB[3];
 
 					if (bPlane)
 					{
 						// The shared plane is never moved: its lattice is the fine one.
-						for (int32 a = 0; a < 3; ++a) { PA[a] = 0.f; PB[a] = 0.f; }
-						PA[Axis] = PlaneL0;  PB[Axis] = PlaneL0;
-						PA[UAxis] = (float)(Au * FS); PA[VAxis] = (float)(Av * FS);
-						PB[UAxis] = (float)(Bu * FS); PB[VAxis] = (float)(Bv * FS);
+						for (int32 a = 0; a < 3; ++a) { LA[a] = 0; LB[a] = 0; }
+						LA[Axis] = PlaneL0;  LB[Axis] = PlaneL0;
+						LA[UAxis] = Au * FS; LA[VAxis] = Av * FS;
+						LB[UAxis] = Bu * FS; LB[VAxis] = Bv * FS;
 					}
 					else
 					{
 						// Half-resolution face: exactly the rule the regular mesher uses for
 						// this coarse lattice point, so the two agree vertex for vertex.
-						int32 LA[3], LB[3];
-						LA[Axis] = FaceLat; LA[UAxis] = Au; LA[VAxis] = Av;
-						LB[Axis] = FaceLat; LB[UAxis] = Bu; LB[VAxis] = Bv;
-						int32 PosA[3], PosB[3];
-						VoxelLOD::LatticeLocalL0(LA[0], LA[1], LA[2], TransitionMask, LOD, PosA);
-						VoxelLOD::LatticeLocalL0(LB[0], LB[1], LB[2], TransitionMask, LOD, PosB);
-						for (int32 a = 0; a < 3; ++a)
-						{
-							PA[a] = (float)PosA[a];
-							PB[a] = (float)PosB[a];
-						}
+						int32 CoarseA[3], CoarseB[3];
+						CoarseA[Axis] = FaceLat; CoarseA[UAxis] = Au; CoarseA[VAxis] = Av;
+						CoarseB[Axis] = FaceLat; CoarseB[UAxis] = Bu; CoarseB[VAxis] = Bv;
+						VoxelLOD::LatticeLocalL0(CoarseA[0], CoarseA[1], CoarseA[2], TransitionMask, LOD, LA);
+						VoxelLOD::LatticeLocalL0(CoarseB[0], CoarseB[1], CoarseB[2], TransitionMask, LOD, LB);
 					}
 
-					FVector3f LocalP(
-						(PA[0] + (PB[0] - PA[0]) * t) * VoxelSize,
-						(PA[1] + (PB[1] - PA[1]) * t) * VoxelSize,
-						(PA[2] + (PB[2] - PA[2]) * t) * VoxelSize);
+					// Lifted into the same shared LOD0 lattice the regular cells of this chunk use, so the
+					// slab and the fine chunk on the far side of the plane interpolate the very same two
+					// integers and round the same double to the same float.
+					double GA[3], GB[3];
+					VoxelLOD::L0Global(LA, ChunkOriginL0, GA);
+					VoxelLOD::L0Global(LB, ChunkOriginL0, GB);
+
+					const FVector3f AbsP = VoxelLOD::LatticeLerp(GA, GB, t, (double)VoxelSize);
 
 					// Shading gradient and ground height in this chunk's coarse lattice space.
 					int32 Grad[3];
@@ -303,10 +298,10 @@ void FTransvoxelMesher::GenerateTransitionFace(
 					const float GroundZ = SurfaceGridData[pix * PaddedN + piy];
 
 					GlobalIdx = Out.Positions.Num();
-					Out.Positions.Add(LocalP);
+					Out.Positions.Add(AbsP);
 					Out.Normals.Add(Normal);
 					Out.UVs.Add(FVector2f::ZeroVector);
-					Out.Colors.Add(ComputeVoxelVertexColor(LocalP + ChunkWorldOrigin, Normal, GroundZ));
+					Out.Colors.Add(ComputeVoxelVertexColor(AbsP, Normal, GroundZ));
 
 					Cached = GlobalIdx;
 				}

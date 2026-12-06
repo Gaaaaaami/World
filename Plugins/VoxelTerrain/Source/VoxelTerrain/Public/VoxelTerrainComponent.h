@@ -302,10 +302,11 @@ public:
      * Dispatches one chunk to the thread pool.
      *
      * Background work: UVoxelGenerator::GenerateChunk -> FTransvoxelMesher::GenerateRegular
-     * (+ GenerateTransitionFace for every face of Job) -> per-vertex world offset + planar
-     * UVs + bounds. The resulting mesh and voxel data are then marshalled back to the game
-     * thread and delivered to OnChunkGenerated(). Holds only weak pointers to this component
-     * and the generator, so an in-flight task becomes a no-op if the component dies first.
+     * (+ GenerateTransitionFace for every face of Job); the mesher writes positions in this
+     * component's space, so what is left here is planar UVs + bounds. The resulting mesh and voxel
+     * data are then marshalled back to the game thread and delivered to OnChunkGenerated(). Holds
+     * only weak pointers to this component and the generator, so an in-flight task becomes a no-op
+     * if the component dies first.
      *
      * @param Job  Transition sources snapshotted on the game thread (null for LOD0).
      */
@@ -437,6 +438,16 @@ public:
      *  world that has actually streamed in instead of at startup, when nothing is resident yet. */
     void ScheduleBenchEdit(double DueTime, float RadiusWorldUnits, int32 Iterations);
 
+    /**
+     * Debug: end the session at DueTime.
+     *
+     * A command line run cannot wait for what it scheduled: -ExecCmds fires once at startup, the tests
+     * it queues run a minute and a half later, and the process then ticks forever, which is what makes
+     * a headless regression run impossible to script. AutoQuit gives the same command line a finish
+     * line; see VoxelTerrain.AutoQuit.
+     */
+    void ScheduleQuit(double DueTime);
+
     /** Debug: when true, StreamTick runs the watertight self-test on a timer. */
     UPROPERTY(EditAnywhere, Category = "Voxel|Debug")
     bool bAutoSelfTest = false;
@@ -476,6 +487,9 @@ public:
     double BenchEditDueTime = -1.0;
     float BenchEditRadius = 300.f;
     int32 BenchEditIterations = 0;
+
+    /** Exit queued by VoxelTerrain.AutoQuit; negative due time means none queued. */
+    double QuitDueTime = -1.0;
 
     /** Windows the streaming pass last built; diagnostics use them to ask the same questions. */
     TArray<VoxelLOD::FLODWindow> CachedWindows;

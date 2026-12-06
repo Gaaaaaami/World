@@ -18,6 +18,7 @@
 
 #include "GameFramework/Pawn.h"
 #include "HAL/PlatformTime.h"
+#include "Engine/Engine.h"                 // GEngine->Exec(TEXT("Quit")) for VoxelTerrain.AutoQuit
 #include "Engine/Texture2D.h"
 #include "ImageUtils.h"
 #include "TextureResource.h"              // FTexture2DMipMap
@@ -463,23 +464,22 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
             }
 
             auto MeshData = MakeShared<FVoxelMeshData, ESPMode::ThreadSafe>();
-            const double ChunkWorld = VoxelLOD::ChunkWorldSize(Key.LOD);
-            const FVector3f Offset(
-                (float)(Key.X * ChunkWorld),
-                (float)(Key.Y * ChunkWorld),
-                (float)(Key.Z * ChunkWorld));
+            // This chunk's corner in the shared LOD0 lattice. The mesher folds it into every crossing
+            // instead of the old "mesh chunk-local, then add a float offset" step: a vertex on an LOD
+            // interface is now the same float on both sides of that interface.
+            const FIntVector OriginL0 = VoxelLOD::L0OriginVector(Key);
 
             // Regular cells first, then the transition slab of each transitioned face: both
             // append to the same vertex pool, which is what makes their shared edges match.
             FTransvoxelMesher::GenerateRegular(
-                ChunkData, VoxelConfig::VoxelSize, Key.LOD, Mask, &Faces, Offset, *MeshData);
+                ChunkData, VoxelConfig::VoxelSize, Key.LOD, Mask, &Faces, OriginL0, *MeshData);
 
             for (int32 Face = 0; Face < VoxelLOD::FaceCount; ++Face)
             {
                 if (!(Mask & (1u << Face))) continue;
 
                 FTransvoxelMesher::GenerateTransitionFace(
-                    ChunkData, Faces, Face, Mask, VoxelConfig::VoxelSize, Key.LOD, Offset, *MeshData);
+                    ChunkData, Faces, Face, Mask, VoxelConfig::VoxelSize, Key.LOD, OriginL0, *MeshData);
             }
 
             constexpr float UVScale = 400.f;
@@ -489,8 +489,10 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
             FBox Bounds(ForceInit);
             for (int32 i = 0; i < NumVerts; ++i)
             {
-                FVector3f& P = MeshData->Positions[i];
-                P += Offset;
+                // Positions are already in the component's space; adding the chunk origin here was
+                // the second rounding that put a coarse seam vertex and its fine twin in different
+                // tolerance bins under the strict probe.
+                const FVector3f& P = MeshData->Positions[i];
                 MeshData->UVs[i] = FVector2f(P.X, P.Y) / UVScale;
                 Bounds += FVector(P);
             }
@@ -670,6 +672,14 @@ void UVoxelTerrainComponent::ScheduleBenchEdit(double DueTime, float RadiusWorld
 
     UE_LOG(LogVoxelTerrain, Display, TEXT("BenchEdit: scheduled %d edit pair(s) of radius %.0f cm in %.1f s"),
         BenchEditIterations, BenchEditRadius, BenchEditDueTime - FPlatformTime::Seconds());
+}
+
+void UVoxelTerrainComponent::ScheduleQuit(double DueTime)
+{
+    QuitDueTime = DueTime;
+
+    UE_LOG(LogVoxelTerrain, Display, TEXT("AutoQuit: session ends in %.1f s"),
+        QuitDueTime - FPlatformTime::Seconds());
 }
 
 // What one edit costs: ApplyEdit touches the chunks a brush overlaps and re-meshes only the cells the
@@ -1135,6 +1145,18 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         RunBenchEdit(BenchRadius, BenchSteps);
     }
 
+    // The scheduled tests only report seconds after the command line that queued them, and nothing
+    // else closes a -game run: without this a scripted regression has to kill the process. Going
+    // through the engine's own Quit command is what makes the shutdown orderly - the render threads
+    // are joined and the log is flushed instead of the process simply disappearing.
+    if (QuitDueTime >= 0.0 && Now >= QuitDueTime)
+    {
+        QuitDueTime = -1.0;
+        UE_LOG(LogVoxelTerrain, Display, TEXT("AutoQuit: ending the session, %d resident chunks"),
+            ChunkMeshes.Num());
+        if (GEngine) GEngine->Exec(GetWorld(), TEXT("Quit"));
+    }
+
     if (bAutoSelfTest && AutoSelfTestRunsLeft > 0 && Now >= SelfTestDueTime)
     {
         UE_LOG(LogVoxelTerrain, Display, TEXT("SelfTest: auto run, %d left, resident chunks=%d"),
@@ -1506,9 +1528,10 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
 
         FVoxelMeshData& MeshData = **MeshPtr;
         const FVector3f Offset(KVX * VoxelSize, KVY * VoxelSize, KVZ * VoxelSize);
+        const FIntVector OriginL0(KVX, KVY, KVZ);   // the same corner in LOD0 lattice indices
 
         FTransvoxelMesher::GenerateRegularPartial(
-            **CachedPtr, VoxelSize, Offset, CellMin, CellMax, MeshData);
+            **CachedPtr, VoxelSize, Offset, OriginL0, CellMin, CellMax, MeshData);
 
         // ---- Bounds 重算（手写极速版，绕过 FBox 开销）----
         FBox MeshBounds(ForceInit);
@@ -1639,6 +1662,14 @@ void UVoxelTerrainComponent::ReturnCollisionComponent(UProceduralMeshComponent* 
 // ============================================================
 // ProcessCollisionQueue（自然场景的碰撞回收 + 创建）
 //    编辑触发的碰撞更新已在 RebuildTouchedChunks 里同步处理，不走这里
+//
+// By design this walks LOD0 chunk keys only (WorldToBaseChunk + FChunkKey(..., 0) below):
+// collision exists where the player can actually stand and where ApplyEdit can reach, and both
+// are LOD0 concepts. A LOD1/LOD2 stub renders the same ground further away, so giving it a
+// physics body would double-collide the same surface and pay the cook cost twice.
+// Consequence: with StreamingMaxLOD > 0 the far terrain is visible but has no collision - if a
+// gameplay feature ever needs to walk on the coarse ring, it has to request the LOD0 chunks
+// under it (raise LOD0RadiusChunksXY/Z), not collide the stubs.
 // ============================================================
 void UVoxelTerrainComponent::ProcessCollisionQueue()
 {
@@ -1684,6 +1715,7 @@ void UVoxelTerrainComponent::ProcessCollisionQueue()
     }
 
     // ============ 2. 创建：三轴双循环直接生成 KEY ============
+    // LOD0 key only - see the note above about collision being an LOD0 concept.
     for (int32 dx = -CollisionRadius.X; dx <= CollisionRadius.X; ++dx)
     {
         for (int32 dy = -CollisionRadius.Y; dy <= CollisionRadius.Y; ++dy)
@@ -2311,16 +2343,10 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 	const double VoxelSize = VoxelConfig::VoxelSize;
 	if (VoxelSize <= 0.0) return -1;
 
-	// Vertex identity tolerance. Each side of an LOD interface re-derives the same interpolated
-	// crossing through different arithmetic; measurements show they can disagree by ~1e-3 cm
-	// (10 micron). At 1/1024 voxel such a pair can fall on opposite sides of a rounding boundary
-	// and be reported as a crack, so the tolerance is configurable: 1024 is the strict probe,
-	// 64 merges float noise and is still orders of magnitude below any real crack.
-	// Vertex identity tolerance. Each side of an LOD interface re-derives the same interpolated
-	// crossing through different arithmetic; measurements show they can disagree by ~1e-3 cm
-	// (10 micron). At 1/1024 voxel such a pair can fall on opposite sides of a rounding boundary
-	// and be reported as a crack, so the tolerance is configurable: 1024 is the strict probe,
-	// 64 merges float noise and is still orders of magnitude below any real crack.
+	// Vertex identity tolerance. Each side of an LOD interface re-derives the same crossing: both mesher
+	// paths solve it once with VoxelLOD::CrossingT on endpoints lifted into the shared LOD0 lattice, so
+	// the two sides round the same double to the same float and a real crack no longer hides inside a
+	// rounding margin. The quantum stays configurable: 1024 is the strict probe, 64 is the shipped one.
 	const double RequestedQuantum = (double)FMath::Max(1, SelfTestQuantumPerVoxel) / VoxelSize;
 
 	FBox Region(ForceInit);
@@ -2379,7 +2405,11 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 			(double)Origin.Z + (double)K.Z / Quantum);
 	};
 
-	const double Eps = Quantum * 2.0;
+	// Skin margin: a vertex sitting on the region's outer face is a cut boundary of the sampled region,
+	// not a crack, and its edge is legitimately used once. Two quantization steps is all that needs to
+	// cover; anything wider starts swallowing the LOD skin, which is exactly where the coarse/fine seam
+	// lives - and at Quantum steps per cm, Quantum * 2 is hundreds of cm, not two steps.
+	const double Eps = 2.0 / Quantum;
 	auto OnSkin = [&](const FQuantizedPos& K) -> bool
 	{
 		const FVector W = UnQuantize(K);
@@ -3971,3 +4001,33 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoDumpCellsCmd(
 
 		UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoDumpCells: no UVoxelTerrainComponent in the world."));
 	}));
+
+	// ---------------------------------------------------------------------------
+	// VoxelTerrain.AutoQuit [seconds]
+	//
+	// Ends the session so a scripted run has a finish line. -ExecCmds fires once at startup while the
+	// work it schedules (AutoSelfTest, AutoNormalCheck, BenchEdit) reports a minute or more later, and
+	// a -game command line run never closes by itself: without this, driving the regression from a
+	// script means killing the process and hoping the log got flushed. The delay counts from the
+	// command, so it has to cover everything it was queued behind.
+	// ---------------------------------------------------------------------------
+	static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoQuitCmd(
+		TEXT("VoxelTerrain.AutoQuit"),
+		TEXT("VoxelTerrain.AutoQuit [seconds] : end the session that many seconds from now, so a scripted run finishes on its own."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+		{
+			if (!World) return;
+
+			const double Delay = Args.Num() > 0 ? FMath::Max(0.0, FCString::Atod(*Args[0])) : 10.0;
+
+			for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+			{
+				if (!IsValid(*It) || (*It)->GetWorld() != World) continue;
+				(*It)->ScheduleQuit(FPlatformTime::Seconds() + Delay);
+				return;
+			}
+
+			// Nothing to measure either way: end the run instead of letting it tick forever.
+			UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoQuit: no UVoxelTerrainComponent in the world, exiting."));
+			if (GEngine) GEngine->Exec(World, TEXT("Quit"));
+		}));

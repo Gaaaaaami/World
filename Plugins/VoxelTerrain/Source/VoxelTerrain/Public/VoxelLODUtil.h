@@ -421,6 +421,70 @@ namespace VoxelLOD
         }
     }
 
+    // ============================ the crossing interpolation ============================
+
+    /**
+     * Parameter at which the density between two lattice endpoints crosses zero. Every mesher path
+     * solves the same edge: the regular one from two int8 chunk weights, the transition slab from the
+     * fine face grid that holds those very same lattice values at the same world positions. Solving it
+     * twice in float leaves the two sides of a seam disagreeing by ~1e-3 cm, which is harmless at a
+     * 1/64-voxel tolerance but is the noise margin that made a real crack hard to tell apart from a
+     * rounding accident - and it is why the strict 1/1024 probe had to be dropped. Double precision,
+     * and this is the only place the crossing is solved.
+     *
+     * Sharing the solver is only half of it: the endpoints have to be the same numbers too, which is
+     * what L0Global does (see the chunk origin note below). With identical weights and identical
+     * endpoints both sides then evaluate the same double and round it to the same float.
+     *
+     * @param WA, WB  Endpoint weights (int8 densities, -127..127). The caller keeps only the pairs
+     *                that straddle zero; an equal pair cannot cross and lands mid-edge, which is the
+     *                degenerate case the zero-area filter then removes.
+     */
+    FORCEINLINE double CrossingT(int32 WA, int32 WB)
+    {
+        const double Den = (double)WB - (double)WA;
+        return (Den == 0.0) ? 0.5 : (-(double)WA) / Den;
+    }
+
+    /**
+     * A + T * (B - A), rounded to float exactly once, after the optional scale has been applied in
+     * double precision. Pass Scale = 1.0 for a lattice position, Scale = VoxelSize for a position in
+     * the component's local space - both mesher paths use this helper, so the multiply and the single
+     * rounding happen the same way on both sides of a seam.
+     */
+    FORCEINLINE FVector3f LatticeLerp(const double A[3], const double B[3], double T, double Scale = 1.0)
+    {
+        return FVector3f(
+            (float)((A[0] + (B[0] - A[0]) * T) * Scale),
+            (float)((A[1] + (B[1] - A[1]) * T) * Scale),
+            (float)((A[2] + (B[2] - A[2]) * T) * Scale));
+    }
+
+    /**
+     * A chunk corner in the shared LOD0 lattice, all three axes.
+     *
+     * Chunk-local lattice indices are relative to the chunk that owns them, so the coarse chunk and
+     * the fine chunk across the same face write different numbers for the same world point. Both
+     * mesher paths therefore fold this origin in *before* interpolating and scaling: the two sides of
+     * a seam end up evaluating the same double, and one rounding to float instead of two (the local
+     * product, then the float chunk offset) leaves them a float ulp apart at ~740 m from the origin -
+     * under the 1/1024 voxel probe that was enough to land on opposite sides of a tolerance bin and
+     * read as a crack.
+     */
+    FORCEINLINE FIntVector L0OriginVector(const FChunkKey& Key)
+    {
+        return FIntVector(L0Origin(Key, 0), L0Origin(Key, 1), L0Origin(Key, 2));
+    }
+
+    /** Chunk-local LOD0 indices lifted into that shared lattice space. */
+    FORCEINLINE void L0Global(const int32 Local[3], const FIntVector& Origin, double Out[3])
+    {
+        for (int32 a = 0; a < 3; ++a)
+        {
+            Out[a] = (double)Local[a] + (double)Origin[a];
+        }
+    }
+
     // ============================ high-resolution face samples ============================
 
     /**

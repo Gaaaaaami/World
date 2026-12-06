@@ -416,7 +416,7 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
     int32 LOD,
     uint8 TransitionMask,
     const VoxelLOD::FTransitionFaceData* FineFaces,
-    const FVector3f& ChunkWorldOrigin,
+    const FIntVector& ChunkOriginL0,
     FVoxelMeshData& Out)
 {
     Out.Reset();
@@ -570,14 +570,13 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
                     }
                     else
                     {
-                        const float WA = (float)W[A];
-                        const float WB = (float)W[B];
-                        const float Den = WB - WA;
-                        const float t = FMath::IsNearlyZero(Den) ? 0.5f : (-WA) / Den;
+                        const double t = VoxelLOD::CrossingT((int32)W[A], (int32)W[B]);
 
                         // Chunk-local coarse lattice indices of the two endpoints.
                         const int32 EA[3] = { x + OA.X, y + OA.Y, z + OA.Z };
                         const int32 EB[3] = { x + OB.X, y + OB.Y, z + OB.Z };
+                        const double EA0[3] = { (double)EA[0], (double)EA[1], (double)EA[2] };
+                        const double EB0[3] = { (double)EB[0], (double)EB[1], (double)EB[2] };
 
                         // ... and their positions in LOD0 voxels: primary on a plain boundary,
                         // secondary (moved inward) when every face at that point is transitioned.
@@ -585,20 +584,20 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
                         VoxelLOD::LatticeLocalL0(EA[0], EA[1], EA[2], TransitionMask, LOD, PA);
                         VoxelLOD::LatticeLocalL0(EB[0], EB[1], EB[2], TransitionMask, LOD, PB);
 
-                        const float Fax = (float)PA[0] + ((float)PB[0] - (float)PA[0]) * t;
-                        const float Fay = (float)PA[1] + ((float)PB[1] - (float)PA[1]) * t;
-                        const float Faz = (float)PA[2] + ((float)PB[2] - (float)PA[2]) * t;
+                        // Lifted into the shared LOD0 lattice before the crossing is solved, exactly as
+                        // the transition slab and the fine chunk on the far side do it: same lattice
+                        // integers, same double, one rounding to float.
+                        double PA0[3], PB0[3];
+                        VoxelLOD::L0Global(PA, ChunkOriginL0, PA0);
+                        VoxelLOD::L0Global(PB, ChunkOriginL0, PB0);
 
-                        const FVector3f LocalP(Fax * VoxelSize, Fay * VoxelSize, Faz * VoxelSize);
+                        const FVector3f AbsP = VoxelLOD::LatticeLerp(PA0, PB0, t, (double)VoxelSize);
 
                         // Lattice-space position, used for the gradient and the surface lookup.
-                        const float LatticeX = (float)EA[0] + ((float)EB[0] - (float)EA[0]) * t;
-                        const float LatticeY = (float)EA[1] + ((float)EB[1] - (float)EA[1]) * t;
-                        const float LatticeZ = (float)EA[2] + ((float)EB[2] - (float)EA[2]) * t;
-
-                        const int32 xi = FMath::RoundToInt(LatticeX);
-                        const int32 yi = FMath::RoundToInt(LatticeY);
-                        const int32 zi = FMath::RoundToInt(LatticeZ);
+                        const FVector3f Lattice = VoxelLOD::LatticeLerp(EA0, EB0, t);
+                        const int32 xi = FMath::RoundToInt(Lattice.X);
+                        const int32 yi = FMath::RoundToInt(Lattice.Y);
+                        const int32 zi = FMath::RoundToInt(Lattice.Z);
 
                         // Legacy source only: ComputeGradient inlined (VoxelsBase uses PaddedNN /
                         // PaddedN). The face-normal pass needs no sample of the density field at
@@ -627,12 +626,14 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
                         const float GroundZ = SurfaceGridData[pix * PaddedN + piy];
 
                         GlobalIdx = Out.Positions.Num();
-                        Out.Positions.Add(LocalP);
+                        Out.Positions.Add(AbsP);
                         Out.Normals.Add(Normal);
                         Out.UVs.Add(FVector2f::ZeroVector);
                         // ComputeColor does not look at the normal today; the real shading normal of
                         // this vertex only exists after the pass at the bottom of this function.
-                        Out.Colors.Add(ComputeColor(LocalP + ChunkWorldOrigin, Normal, GroundZ));
+                        // AbsP is already in the component's space, so it is the position the colour
+                        // ramp and the world-aligned texture sampling want.
+                        Out.Colors.Add(ComputeColor(AbsP, Normal, GroundZ));
 
                         Cached = GlobalIdx;
                     }
@@ -692,6 +693,7 @@ void FTransvoxelMesher::GenerateRegularPartial(
     const FVoxelChunkData& Chunk,
     float VoxelSize,
     const FVector3f& ChunkWorldOrigin,
+    const FIntVector& ChunkOriginL0,
     const FIntVector& CellMin,
     const FIntVector& CellMax,
     FVoxelMeshData& InOut)
@@ -707,6 +709,9 @@ void FTransvoxelMesher::GenerateRegularPartial(
     const int32 PaddedN = VoxelConfig::PaddedStride;
     const int32 PaddedNN = PaddedN * PaddedN;
     const float InvVoxelSize = 1.0f / VoxelSize;
+    // Only the filter that throws away the edited triangles needs the corner in cm: it maps the
+    // stored world-space vertices back to cell indices. New crossings use ChunkOriginL0 instead,
+    // because they have to agree with the neighbour chunk vertex for vertex.
     const float OffX = ChunkWorldOrigin.X;
     const float OffY = ChunkWorldOrigin.Y;
     const float OffZ = ChunkWorldOrigin.Z;
@@ -960,29 +965,33 @@ void FTransvoxelMesher::GenerateRegularPartial(
                     }
                     else
                     {
-                        const float WA = (float)W[A];
-                        const float WB = (float)W[B];
-                        const float Den = WB - WA;
-                        const float t = (Den > -1e-6f && Den < 1e-6f) ? 0.5f : (-WA) / Den;
+                        const double t = VoxelLOD::CrossingT((int32)W[A], (int32)W[B]);
 
-                        const float PAX = (float)(x + AX);
-                        const float PAY = (float)(y + AY);
-                        const float PAZ = (float)(z + AZ);
-                        const float PBX = (float)(x + BX);
-                        const float PBY = (float)(y + BY);
-                        const float PBZ = (float)(z + BZ);
+                        const int32 LA[3] = { x + AX, y + AY, z + AZ };
+                        const int32 LB[3] = { x + BX, y + BY, z + BZ };
+                        const double LA0[3] = { (double)LA[0], (double)LA[1], (double)LA[2] };
+                        const double LB0[3] = { (double)LB[0], (double)LB[1], (double)LB[2] };
 
-                        const float LPX = PAX + (PBX - PAX) * t;
-                        const float LPY = PAY + (PBY - PAY) * t;
-                        const float LPZ = PAZ + (PBZ - PAZ) * t;
+                        // Same helper and the same shared LOD0 lattice as GenerateRegular: an edited
+                        // chunk and its untouched neighbour must put the crossing on their common border
+                        // at the same point, so the chunk origin goes in before the interpolation and
+                        // the value is rounded to float once, at its final magnitude, instead of a
+                        // rounded product plus a rounded float offset.
+                        double GA[3], GB[3];
+                        VoxelLOD::L0Global(LA, ChunkOriginL0, GA);
+                        VoxelLOD::L0Global(LB, ChunkOriginL0, GB);
 
-                        const float WPX = LPX * VoxelSize + OffX;
-                        const float WPY = LPY * VoxelSize + OffY;
-                        const float WPZ = LPZ * VoxelSize + OffZ;
+                        const FVector3f AbsP = VoxelLOD::LatticeLerp(GA, GB, t, (double)VoxelSize);
 
-                        const int32 xi = (int32)(LPX + 0.5f);
-                        const int32 yi = (int32)(LPY + 0.5f);
-                        const int32 zi = (int32)(LPZ + 0.5f);
+                        // Gradient / ground lookup stays in the chunk's own lattice.
+                        const FVector3f Lattice = VoxelLOD::LatticeLerp(LA0, LB0, t);
+                        const int32 xi = FMath::RoundToInt(Lattice.X);
+                        const int32 yi = FMath::RoundToInt(Lattice.Y);
+                        const int32 zi = FMath::RoundToInt(Lattice.Z);
+
+                        const float WPX = AbsP.X;
+                        const float WPY = AbsP.Y;
+                        const float WPZ = AbsP.Z;
 
                         // 仅传统模式需要：对量化后的密度网格做中心差分。默认的面法线 Pass 不读密度场，
                         // 每个交叉点因此省掉 6 次随机内存读。

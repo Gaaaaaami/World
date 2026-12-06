@@ -16,9 +16,12 @@
  * high-resolution plane weights) is documented in VoxelLODUtil.h and proven watertight by
  * Tools/tv_lod3.py.
  *
- * Positions written to FVoxelMeshData are CHUNK LOCAL; the caller adds the chunk world
- * origin. ChunkWorldOrigin below is only used where an absolute position is needed for
- * shading (the colour ramp).
+ * Positions written to FVoxelMeshData are absolute in the component's own space: every path folds
+ * the chunk origin into the lattice interpolation (see VoxelLOD::L0OriginVector / L0Global), so a
+ * crossing is rounded to float once, at its final magnitude, and the coarse side of an LOD seam and
+ * the fine side of that seam land on the same float. The caller must NOT add the chunk origin again.
+ * The only per-chunk input the mesher needs is ChunkOriginL0, that chunk's corner in the shared
+ * LOD0 lattice.
  *
  * Shading normals are no longer sampled from the density field: every generation path ends
  * with a geometry pass that rewrites FVoxelMeshData::Normals from the triangles it just
@@ -84,14 +87,15 @@ public:
      *                         cell layer is scaled (not skipped) on those faces.
      * @param FineFaces        High-resolution samples of those faces (needed whenever
      *                         TransitionMask is non-zero; nullptr for LOD0).
-     * @param ChunkWorldOrigin World position of the chunk corner, used for colour only.
+     * @param ChunkOriginL0    This chunk's corner in the shared LOD0 lattice, folded into every
+     *                         vertex so the mesh is written in the component's space.
      */
     static void GenerateRegular(const FVoxelChunkData& Chunk,
         float VoxelSize,
         int32 LOD,
         uint8 TransitionMask,
         const VoxelLOD::FTransitionFaceData* FineFaces,
-        const FVector3f& ChunkWorldOrigin,
+        const FIntVector& ChunkOriginL0,
         FVoxelMeshData& Out);
 
     /**
@@ -110,17 +114,23 @@ public:
         uint8 TransitionMask,
         float VoxelSize,
         int32 LOD,
-        const FVector3f& ChunkWorldOrigin,
+        const FIntVector& ChunkOriginL0,
         FVoxelMeshData& Out);
 
     /**
      * Editing path: rebuild only the cell range that changed (LOD0 chunks, world-space
      * positions, in-place vertex cleanup).
+     *
+     * ChunkWorldOrigin is the same corner in cm, used to map the existing world-space vertices
+     * back to cell indices; ChunkOriginL0 is that corner in LOD0 lattice indices, used to put the
+     * new crossings through the same arithmetic an untouched neighbour used for its half of the
+     * shared edge.
      */
     static void GenerateRegularPartial(
         const FVoxelChunkData& Chunk,
         float VoxelSize,
         const FVector3f& ChunkWorldOrigin,
+        const FIntVector& ChunkOriginL0,
         const FIntVector& CellMin,
         const FIntVector& CellMax,
         FVoxelMeshData& InOut);
