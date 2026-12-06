@@ -129,16 +129,16 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   cells of that chunk take their corner weights from the fine chunk (`FineFaces`). A coarse chunk is
   not meshed at all until the fine neighbours that set its mask are resident (`BuildChunkMeshJob`
   returns false and the request is retried on the next tick).
-* `VoxelTerrain.SelfTest [maxLod] [quantum]` checks the result edge by edge (a shared edge carries the same
+* `VoxelTerrain.SelfTest [maxLod] [detail] [quantum]` checks the result edge by edge (a shared edge carries the same
   number of triangles, chunk borders agree on vertex positions within `SelfTestQuantumPerVoxel`,
   winding is consistent). A settled shipped-build measurement with 646 / 347 / 529 non-empty chunks
   resident at LOD0 / LOD1 / LOD2 reported 22 199 875 internal edges and `RESULT WATERTIGHT` at LOD≤2,
   with `Volume overlap: none → RESULT CLEAN`.
-* Where a crossing is computed is part of the watertight contract. `VoxelLOD::CrossingT` solves the density
-  crossing, `VoxelLOD::LatticeLerp` interpolates and scales it, and both mesher paths feed them endpoints
-  already lifted into the shared LOD0 lattice (`VoxelLOD::L0OriginVector` + `L0Global`,
-  `C++_API_Reference_en.md` §8): the chunk origin goes in *before* the interpolation and the value is
-  rounded to float once, at its final magnitude. Before that, each path interpolated chunk-local and the
+* Where a crossing is computed is part of the watertight contract. `VoxelLOD::LatticeCrossPoint` solves the
+  density crossing and scales it in one step (it replaces the earlier `VoxelLOD::CrossingT` +
+  `VoxelLOD::LatticeLerp` pair), and both mesher paths feed it endpoints already lifted into the shared LOD0
+  lattice (`VoxelLOD::L0OriginVector` + `L0Global`, `C++_API_Reference_en.md` §8): the chunk origin goes in
+  *before* the interpolation and the value is rounded to float once, at its final magnitude. Before that, each path interpolated chunk-local and the
   streaming task added a float chunk offset afterwards — a second rounding. At the shipped 1/64-voxel
   tolerance nothing moved at all (9 201 020 / 13 555 247 / 22 199 875 internal edges before and after, both
   `RESULT WATERTIGHT`), which is what made the residue invisible; the strict 1/1024-voxel probe found
@@ -150,11 +150,22 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   level unusable. With the shared
   lattice space the same world is `RESULT WATERTIGHT` at LOD0 / LOD≤1 / LOD≤2 under the strict probe
   (9 201 072 / 13 555 326 / 22 199 935 internal edges), so `quantum 1024` is now a regression level and not
-  a known failure. Still sitting under the quantum: the crossing parameter is solved from the two endpoint
-  weights, so the same edge walked from the other end evaluates `-WB/(WA-WB)` instead of `-WA/(WB-WA)`, and
-  those differ by about an ulp of `t` — ~1e-6 cm, four orders below the 1/1024 quantum. A probe stricter than
-  that would want the crossing written as the direction-symmetric weighted average
-  `(WB·PA − WA·PB) / (WB − WA)` instead of `PA + t·(PB − PA)`.
+  The residue under the quantum is gone as well. The crossing parameter used to be solved from the two
+  endpoint weights and applied as `PA + t·(PB − PA)`, so the same edge walked from the other end evaluated
+  `-WB/(WA-WB)` instead of `-WA/(WB-WA)`; the two differ by about an ulp of `t`, ~1e-6 cm, which no shipped
+  tolerance could ever see. `VoxelLOD::LatticeCrossPoint` instead writes the crossing point directly as the
+  direction-symmetric weighted average `(WB·PA − WA·PB) / (WB − WA)`, which is antisymmetric under
+  `(PA, WA) ↔ (PB, WB)` and so round-to-nearest identical from both ends; a zero weight returns that endpoint
+  untouched (a crossing sitting exactly on a lattice point must not drift by an ulp or it becomes a crack),
+  and equal weights return the symmetric midpoint. That is what made a stricter probe worth having, and
+  `SelfTestQuantumPerVoxel = -1` now asks for the strictest one this check can express: as many steps per
+  voxel as the 32-bit edge keys carry over the region being measured, logged against the float32 spacing at
+  those coordinates (`1/419430 voxel` = a key every 0.000238 cm against a float32 spacing of at most
+  0.009155 cm, so two stored positions one bit apart land on different keys). Under that probe a settled run
+  is `RESULT WATERTIGHT` at LOD0 / LOD≤1 / LOD≤2 with 9 201 072 / 13 555 326 / 22 199 935 internal edges
+  (`Saved/Logs/World_x_m0_bit.log`) — the same counts the 1/1024 probe gave, which is the point: the strictest
+  probe the keys allow and the strict probe agree, in both `NormalSource 0` and `NormalSource 1`
+  (`Saved/Logs/World_x_m1_bit.log`), so there is no rounding residue left to absorb.
 * The check's own skin filter had a unit error worth knowing when reading a `skipped boundary edges` count:
   the band around the region corner that is treated as a cut boundary rather than a crack was
   `Quantum * 2` — at 1024 steps per voxel that is hundreds of cm wide, wide enough to swallow the LOD skin,
@@ -210,17 +221,39 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   the mode-1 world reached 9.66 GiB physical and 15.74 GiB peak virtual on a 16 GiB machine and died on a
   49 KiB allocation, `页面文件太小` / the page file being too small. Editing gets 3× slower for the same
   reason (§5: 11.6 ms per edit against 3.9 ms), because the sweep has to copy three times the vertex data
-  it is keeping. `NormalCheck` also stops being informative there: its coplanar-edge statistics collapse
-  to `0 / 0` because no vertex is shared by two faces any more.
-* The watertight check's own edge map is the memory-heavy part of a check, and it is now bounded and
-  self-reporting. Edge keys are 32-bit positions relative to the region origin instead of 64-bit absolute
-  ones (`Quantize` / `UnQuantize` around `Region.Min`), the quantum is narrowed when a region span would
-  not fit a 32-bit key (the check logs the effective tolerance it had to fall back to), and the reserve is
-  sized from the triangle count (`internal edges ≈ 1.5 × triangles`) clamped by half the commit memory
-  available, with a `SelfTest watertight: edge table needs an estimated … GiB, only … GiB of commit
-  available` warning when it does not fit. On a 16 GiB machine with the page file as shipped, the mode-1
-  failure above now reads as that warning plus a 351 MiB allocation failure instead of an unexplained one;
-  the LOD≤2 check of the shipped settled run (22 199 875 internal edges) fits and passes.
+  it is keeping. `NormalCheck` reads correctly there now, but differently: its stored-normal step column is
+  zero by construction (no vertex is shared by two faces, so no pair of faces can disagree), which is why it
+  logs `0 / 15 563 653 (0.00 %)` instead of the old meaningless `0 / 0`. The shading measure that does apply
+  to mode 1 is the geometric shared-edge census, which pairs triangles by bit-exact vertex *positions* rather
+  than by vertex indices and so still sees the seams (`NormalCheck LOD2: shared edges (keyed on position
+  bits)=8 554 926 dihedral <5=4 805 151 5-15=2 793 410 >=15=956 365 mean=7.13 deg`).
+* The watertight check's own edge map is the memory-heavy part of a check, and it is now budgeted, reserved
+  and self-measuring. Edge keys are 32-bit positions relative to the region origin instead of 64-bit absolute
+  ones (`Quantize` / `UnQuantize` around `Region.Min`), the quantum is narrowed when a region span would not
+  fit a 32-bit key (or derived from the region when `quantum -1` asks for the finest probe), and the edge
+  count is estimated from the triangle count (`internal edges ≈ 1.5 × triangles`) with a 25 % reserve on top,
+  because `Reserve()` is what actually commits the arrays. The budget is `commit headroom − safety margin`,
+  where the margin is `max(256 MiB, MemoryGuardReserveMB)`, so a pass cannot quietly take the memory the
+  streaming guard is holding back; when the reserve does not fit, the check narrows to a lower LOD and says
+  which levels its verdict does not cover. After the fill it reports what the table really cost:
+  `SelfTest watertight edge table: reserved 27 764 932 entries, 22 199 935 used, arrays 1.10 GiB, process
+  commit +1.11 GiB (42.8 B per entry reserved, 53.6 B per entry used), physical working set +1.10 GiB -> this
+  pass stayed inside physical memory, against a model of 48.0 B/entry and a budget of 3.04 GiB`. The measured
+  all-in cost is 53-56 B per used entry against the 48 B/entry model, i.e. the model was 10-15 % optimistic,
+  which the reserve headroom covers. With the budget covering the reserve, mode 1 at the shipped radii now gets
+  a full LOD≤2 verdict (22 199 935 internal edges, `RESULT WATERTIGHT`, `Saved/Logs/World_x_m1_bit.log`); the
+  earlier narrowing to LOD≤1 was the budget under-reserving, not a hard machine limit.
+* A paging warning in that check is worth understanding before trusting it: it compares the table against
+  *free physical* memory while the budget that admits the pass is *free commit* memory minus the margin, and
+  on this machine commit is the tighter of the two at every measurement (`system headroom commit 2.77 GiB,
+  physical 3.03 GiB`, `Saved/Logs/World_x_m1_bit.log`), so any pass the budget admits also fits free RAM and
+  the `will page` warning cannot fire. It is reachable on a machine whose page file is much larger than its
+  free RAM, where commit headroom exceeds physical headroom by more than the margin; the observable half on
+  this machine is the post-pass line, which says whether the pass stayed inside physical memory, and in every
+  run of this round it did. The historical failure mode was commit exhaustion (`页面文件太小`), not paging.
+  Streaming itself is governed separately — see `Configuration_Reference_en.md` §6 (`bStreamingMemoryGuard`,
+  `MemoryGuardReserveMB`, `MaxResidentChunks`, `VoxelTerrain.MemoryGuard / MemoryReserve / MemoryStats`, and
+  the per-tick `Terrain memory:` line).
 * Streaming all four LOD levels (`VoxelLOD::MaxLOD` is 3, `StreamingMaxLOD = 3`, e.g.
   `VoxelTerrain.StreamRadius 4 2 2 3`) is **not supported by the current window and transition rules**.
   The windows stay concentric only down to `StreamingMaxLOD = 2`; with four levels the LOD0 window grows to

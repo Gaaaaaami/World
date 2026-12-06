@@ -90,10 +90,10 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | 签名 | 线程 | 说明 |
 |---|---|---|
 | `int32 SelfTestWatertight() const` | 游戏 | `UFUNCTION(BlueprintCallable, Category = "Voxel\|Debug")`。对全部常驻区块网格做流形 / 水密检查 —— 与 `Tools/tv_lod3.py` 离线跑的是同一个测试，返回问题边数（0 = 水密）。控制台：`VoxelTerrain.SelfTest`。 |
-| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 同一检查，只限 `LOD <= MaxLODToCheck` 的区块。边键是 32 位、区域相对的，表按 `EstimatedEdges` 估算预留；装不下时输出一个明确结论而不是死在分配里。当未稳定数量能解释时，`BROKEN` 会被标成 `(STREAMING NOT SETTLED)`。顶点是否算同一个点由 `SelfTestQuantumPerVoxel` 决定（每个 LOD0 体素的量化步数：默认 1024 就是 1/1024 个 50 cm 体素 ≈ 0.049 cm，即严格探针；`64` ≈ 0.78 cm 是回归命令用的出厂容差）。 |
+| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 同一检查，只限 `LOD <= MaxLODToCheck` 的区块。边键是 32 位、区域相对的；边数由估算（`1.5 × 三角形`）加上 25 % 预留得出，与预算比较的是这个预留量，而预算是 `commit 余量 − max(256 MiB, MemoryGuardReserveMB)`；装不下时检查收窄到更低的 LOD，并说明它的结论覆盖了哪几层、哪几层没覆盖。填完之后这张表会报告自己真正的成本（预留/已用条目、数组字节、进程 commit 与物理工作集的增量、每条目实测成本对比 48 B/条目的模型）。当未稳定数量能解释时，`BROKEN` 会被标成 `(STREAMING NOT SETTLED)`；问题边会按区块归因，并给出分布直方图与最差的十个区块。顶点是否算同一个点由 `SelfTestQuantumPerVoxel` 决定（每个 LOD0 体素的量化步数：`64` ≈ 0.78 cm 是出厂容差，`1024` ≈ 0.049 cm 是严格探针，`-1` 是本检查能表达的最严探针 —— 由区域推导以保证 32 位键仍装得下，并与那些坐标上的 float32 间距一起打印）。 |
 | `int64 CountUnsettledChunks(int32 MaxLODToCheck, int64 OutMissing[VoxelLOD::MaxLOD + 1] = nullptr, int64 OutPendingUnload[VoxelLOD::MaxLOD + 1] = nullptr) const` | 游戏 | 以区块数衡量常驻集离“已稳定”还差多少：`Missing` 窗口格（未常驻、未请求、未被更细窗口覆盖）与 `PendingUnload` 常驻（在自己窗口之外再加卸载规则允许的那 1 格 slack，或已被更细窗口覆盖）。两者都按 `UnloadDelay` 保留若干秒。 |
 | `int32 RunVolumeOverlapCheck() const` | 游戏 | 结构性重叠检查：常驻区块与更细的常驻区块共享体积。健康结论是 `none`；违规项会带出它的 LOD、是否在自己的窗口内、以及是否只靠卸载 slack 活着。 |
-| `void RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 着色质量测量：存储的顶点法线 vs 真正使用它的几何的面积加权法线（绕序为 `Cross(P2 - P0, P1 - P0)`，即指向实体**外侧**的那个顺序）、逐边的二面角与法线跳变对比、格点对齐法线计数，另加 `slope census`（存储法线的 `Z<=0.5 / Z<=0.25 / Z<=0`）与一行 `NormalCheck memory`。slope census 只是测量植被过滤器*将来*会剔除多少，植被管线仍未接线。 |
+| `void RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 着色质量测量，两列互相独立。存储的顶点法线 vs 真正使用它的几何的面积加权法线（绕序为 `Cross(P2 - P0, P1 - P0)`，即指向实体**外侧**的那个顺序），加上共用该顶点的网格边上的二面角跳变；格点对齐法线计数；`slope census`（存储法线的 `Z<=0.5 / Z<=0.25 / Z<=0`）；以及一行 `NormalCheck memory`。因为 `NormalSource 1` 给每个三角形自己的三个顶点，共用顶点那几列在那里按构造就是 0，所以这次检查还会跑一份几何普查：它按端点的**位置位模式**（`FVertexPosKey` / `FEdgePosKey`）配对三角形边，并按二面角分档（`<5 / 5-15 / >=15 deg`、均值），这对任何法线来源都有意义。slope census 只是测量植被过滤器*将来*会剔除多少，植被管线仍未接线。 |
 | `int32 RebuildResidentChunks()` | 游戏 | 丢弃并重请求全部常驻区块网格 —— 用于那些只影响“之后才网格化”的区块的改动（`VoxelTerrain.NormalSource` 就是唯一一个）。 |
 | `void ScheduleSelfTest(float DelaySeconds, int32 Runs, int32 MaxLodToCheck, int32 DetailReports = 0)` | 游戏 | `UFUNCTION(BlueprintCallable)`。让自检延迟到 `StreamTick` 里跑，从而落在一个真正已流送好的世界上。`bAutoSelfTest` / `AutoSelfTestDelay` / `AutoSelfTestRuns` 是属性驱动的等价物。 |
 | `void QueueNormalCheckAfterSelfTest(int32 MaxLodToCheck, int32 DetailReports)` | 游戏 | 排队一次着色质量测量，在最后一次排定的自检之后跑。 |
@@ -118,7 +118,7 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `TickHandle`、`CollisionTickHandle` | `FTSTicker::FDelegateHandle` | 0.16 秒流送 / 0.33 秒碰撞两个 ticker。 |
 | `CachedWindows` | `TArray<VoxelLOD::FLODWindow>` | 流送上一轮构建的窗口；诊断用的就是同一批窗口。 |
 | `ChunkTransitionMasks` | `TMap<FChunkKey, uint8>` | 每个常驻区块当初网格化用的 transition mask；mask 变化会强制重建。 |
-| `SelfTestQuantumPerVoxel` | `int32`（默认 `1024`） | 水密检查的顶点同一性容差，单位是每个 LOD0 体素的量化步数；`VoxelTerrain.SelfTest` / `AutoSelfTest` 从控制台设置它。 |
+| `SelfTestQuantumPerVoxel` | `int32`（默认 `1024`） | 水密检查的顶点同一性容差，单位是每个 LOD0 体素的量化步数；`VoxelTerrain.SelfTest` / `AutoSelfTest` 从控制台设置它（`-1` = 该区域允许的最严，`AutoSelfTest` 里 `0` = 保持当前值）。 |
 | `QuitDueTime` | `double` | `ScheduleQuit()` 排下的会话结束时刻；负数表示没有。 |
 | `PendingViewMoves` | `TArray<FPendingViewMove>` | `VoxelTerrain.AutoMoveView` 排入的移动，`DueTime` 到期后由 `StreamTick` 执行。 |
 
@@ -327,9 +327,9 @@ public:
 `GenerateTransitionFace` 对有细常驻邻居的 `LOD > 0` 区块使用 transition 单元表 —— 这正是多 LOD 区块边界能
 无缝衔接的原因（见 `Troubleshooting_and_Limitations_ch.md` §2.1 与 `VoxelTerrain.SelfTest`）。
 
-三个函数输出的坐标都是组件自身空间里的绝对坐标。每个 crossing 都由 `VoxelLOD::CrossingT` 求解，它的
-端点先用该区块的 `ChunkOriginL0` 经 `VoxelLOD::L0Global` 抬进共享的 LOD0 格点空间，再由
-`VoxelLOD::LatticeLerp` 在 double 里插值、缩放到 cm，并只做一次到 float 的舍入。以前是先按区块局部
+三个函数输出的坐标都是组件自身空间里的绝对坐标。每个 crossing 都由 `VoxelLOD::LatticeCrossPoint` 一步
+求解：端点先用该区块的 `ChunkOriginL0` 经 `VoxelLOD::L0Global` 抬进共享的 LOD0 格点空间，然后在同一个
+double 表达式里算出穿越点、缩放到 cm，并只舍入到 float 一次。以前是先按区块局部
 坐标网格化、再由调用方加上一个 float 区块偏移 —— 那是第二次舍入：在出厂的 1/64 体素容差下接缝两侧仍
 落进同一个量化格，但在严格的 1/1024 探针下，距原点约 740 m 处一个粗区块顶点与它的细区块孪生顶点会落在
 容差格线的两侧，读出来就是一条裂缝（Troubleshooting §2.1，以及下面 §8 的 `VoxelLODUtil.h`）。
@@ -401,13 +401,16 @@ TerrainComponent->ApplyEdit(HitLocation, 250.f, /*bIsAdd=*/false);
 | `AxisIndex/AxisBegin/AxisEnd(Key, Axis)`、`L0Origin(Key, Axis)`、`L0End(Key, Axis)`、`WorldOrigin(Key)` | 一个区块 key 寻址哪一段 L0 区块区间。key 寻址的是它自己的 LOD，所以一个格点坐标只有在双方都换算成 L0 单位之后才能和另一个区块的比较。 |
 | `LatticeLocalL0(I, J, K, Mask, LOD, Out[3])` | 规则 4：区块局部粗格点索引的 L0 位置。边界点只有当**所有**经过它的面都被 transition 时才向内挪到半分辨率平面上；只要有一个面是与同 LOD 邻居共享的，它就保持主位置 —— 这正是两个区块在这些点上达成一致的原因。`LOD == 0` 时原样返回 `I * S`。 |
 | `TransitionWidthL0(LOD)` | 这次向内挪动的 L0 深度 —— `Step(LOD) >> 1`，即一层一个单元厚的 transition 板；这也正是让半分辨率面正好落在粗格点平面上的那个量。 |
-| `CrossingT(int32 WA, int32 WB)` | 密度在两个格点端点之间穿过零时的 `t`：`-WA / (WB - WA)`，`WA` 是实体（负）那一侧。权重相等的一对不可能穿越，返回 `0.5`，即零面积过滤器随后会移除的退化情形。**每条网格化路径都在这里、而不是在别处求解 crossing。** |
-| `LatticeLerp(const double A[3], const double B[3], double T, double Scale = 1.0)` | 在 double 里算 `A + T * (B - A)`，`Scale`（要 cm 就传 `VoxelSize`，要格点位置就传 `1.0`）也在 double 里施加，并且只舍入到 `float` 一次。 |
+| `LatticeCrossPoint(const double A[3], const double B[3], int32 WA, int32 WB, double Scale = 1.0)` | 两个格点端点之间的密度穿过零时的那个点，一步算完：逐分量 `(WB·A[i] − WA·B[i]) / (WB − WA) · Scale`，`WA`/`WB` 分别是 `A`/`B` 处的密度（权重始终跟着自己的端点）。在 double 里计算，`Scale`（要 cm 就传 `VoxelSize`，要格点位置就传 `1.0`）也在 double 里施加，并且只舍入到 `float` 一次。**每条网格化路径 —— 常规与 transition —— 都在这里、而不是在别处求值 crossing**，这就是接缝两侧存下相同位模式的原因：该形式在 `(A, WA) ↔ (B, WB)` 交换下是反对称的，所以从任一端走这条边都得到同一个 double、同一个 float。退化情形是精确的而不是近似地：`WA == 0` 返回 `A`，`WB == 0` 返回 `B`（落在格点上的 crossing 不能漂一个 ulp），权重相等的一对返回对称中点 `(A + B) · 0.5 · Scale`，零面积过滤器随后会把它移除。 |
 | `L0OriginVector(const FChunkKey& Key)` → `FIntVector`、`L0Global(const int32 Local[3], const FIntVector& Origin, double Out[3])` | 区块角点在共享 LOD0 格点空间里的位置，以及把区块局部的 L0 索引抬进那个空间。两条网格化路径都在插值**之前**做这件事，于是一条接缝被算成一个 double、只舍入一次。 |
 | `FineFaceChunks(Key, Face, Out[4])`、`ComputeTransitionMask(Key, IsLoaded)`、`BuildFineFace(Key, Face, Fine[4], Out)`、`PlaneWeight(Data, Lat, Mask, LOD, OutWeight)`、`FTransitionFaceData` / `FTransitionFineFace` | 一个粗面需要哪四个更细的区块、这四个是否都常驻（即那个 mask 位）、网格化从哪儿读边界权重（那张 129×129 的细格点重采样），以及从一个粗格点索引取出一个平面样本。 |
 | `CoarseNeighbour(Key, Face, OutKey)`、`BuildLODWindows`、`CoverageAlignment`、`AlignWindowForCoverage`、`IsCoveredByFiner`、`FLODWindow`、`AxisAndSign`、`TangentAxes`、`FloorDiv/CeilDiv/AlignDown/AlignUp` | 流送那一侧：窗口在每个 LOD 自己的区块单位里对齐到 `2`、保持粗窗口是细窗口整数倍的 Growth、一个粗区块是否被更细窗口覆盖，以及这些判定需要的整数算术。与流送规则一起写在 `Architecture_and_Performance_ch.md` §2。 |
 
-为什么 `CrossingT` 与 `L0Global` 是一条规则而不是两条：在一条 LOD 接缝处相遇的两个区块，会把同一个世界点
+为什么 `LatticeCrossPoint` 与 `L0Global` 是一条规则而不是两条：在一条 LOD 接缝处相遇的两个区块，会把同一个世界点
 写成**不同的**区块局部数字，所以共用同一个求解函数只解决了一半问题。抬进 L0 单位之后，端点变成相同的整数，
 权重变成相同的 `int8` 值（规则 5：一个被 transition 的平面在两侧都取自细区块），于是两侧算的是同一个 double、
-存的也是同一个 float。实测效果见 Troubleshooting §2.1。
+存的也是同一个 float。另一半是求解函数不能在乎它从哪一端开始：以前的 `t = -WA / (WB - WA)` 再套
+`A + t·(B - A)` 对参数不对称，两个方向相差一个 ulp 的 `t`，约 1e-6 cm。实测效果见 Troubleshooting §2.1 ——
+出厂的 1/64 结论不变（9 201 020 / 13 555 247 / 22 199 875 条内部边），1/1024 的结论也不变
+（9 201 072 / 13 555 326 / 22 199 935），而 32 位键能允许的最严探针（`SelfTestQuantumPerVoxel = -1`，
+1/419430 体素）现在给出与 1/1024 相同的水密数字。

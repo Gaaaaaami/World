@@ -99,6 +99,45 @@ prints each window, its alignment and its cell / covered-by-finer / resident cou
 when a check reports overlaps. If chunks flicker while a pawn moves back and forth across a chunk
 boundary, increase `UnloadDelay`.
 
+### The streaming memory guard (`UpdateStreamingMemoryGuard`)
+
+Streaming is the only part of the plugin whose footprint grows with the world, so it is the part that can
+outrun a machine: every resident chunk holds its voxel cache, a CPU-side mesh and a GPU copy of it, and
+the configured windows settle at several thousand chunks. When the machine cannot hold them the process
+does not degrade, it dies in `FMemory::Malloc` ("Ran out of memory allocating N bytes"), usually on the
+render thread while a chunk's vertex buffer is being created - that is what the crash reports under
+`Saved/Crashes` recorded.
+
+With `bStreamingMemoryGuard` on, each `StreamTick` reads `FPlatformMemory::GetStats()` and asks one
+question: is there more than `MemoryGuardReserveMB` of **commit** headroom left (commit = the page-file
+limit minus what every process has committed, which on Windows is the quantity that actually runs out
+first). If not, it streams at a smaller setting instead of requesting more chunks, giving up the cheapest
+geometry first: the outermost LOD shell, then the next, and only after every shell is gone the window
+radii - and what it gives up is reclaimed on the spot, skipping `UnloadDelay`, because reclaiming it is
+the point. Physical headroom is logged next to commit headroom but never acts on it: free physical memory
+on Windows includes other processes' reclaimable working sets, so it is not a budget.
+
+The commit test already carries the "is it the terrain's fault" question: headroom is measured after the
+engine baseline and the terrain have taken their share, so a terrain small enough to fit cannot make the
+test fire, and a shortage caused by something else is not fixed by emptying the world. One guard tick per
+few seconds logs the state, with what each part costs measured rather than modelled:
+
+```
+Terrain memory: process physical 8.27 GiB, process commit 12.12 GiB (peak commit 12.12 GiB)
+  | system headroom commit 2.77 GiB, physical 3.03 GiB
+  | guard on, cut level 0, streaming MaxLOD 2, radius cut 0, reserve 768 MB
+```
+
+The same reserve feeds the watertight check's own edge table: its budget is `commit headroom −
+max(256 MiB, MemoryGuardReserveMB)`, and it compares the *reserve* (estimate + 25 %) rather than the bare
+estimate, because `Reserve()` is what commits the arrays. A pass that fits then reports what it really
+cost (`SelfTest watertight edge table: reserved … used … arrays … GiB, process commit …, physical working
+set … -> this pass stayed inside physical memory, against a model of 48.0 B/entry and a budget of … GiB`),
+which is how the 48 B/entry model was measured to be 10-15 % optimistic (53-56 B per used entry, 42-45 B
+per reserved entry). `MaxResidentChunks` is an independent ceiling that gates requests whatever the
+headroom says. See `Configuration_Reference_en.md` §2 and §8 for the properties and the
+`VoxelTerrain.MemoryStats / MemoryGuard / MemoryReserve` commands.
+
 ---
 
 ## 3. Generation cost (`UVoxelGenerator::GenerateChunk`)
@@ -190,9 +229,12 @@ not. The geometry is untouched — same triangle counts, same internal edge coun
 triangles went from 741 184 vertices to 4 320 996 (3.00 per triangle against 0.51) while the process went
 from 2.76 GiB physical / 3.97 GiB peak virtual to 3.15 GiB / 4.54 GiB. At the shipped radii the mode-1 world
 reached 9.66 GiB physical and 15.74 GiB peak virtual on a 16 GiB machine and could not allocate 49 KiB. Its
-normals are still geometry-true; what stops working is the measurement — `NormalCheck`'s coplanar-edge pass
-finds no shared vertices at all and reports `flat edges … = 0 / 0`. Keep it as a shading choice, not as a
-default.
+normals are still geometry-true; what changes is which column of `NormalCheck` is meaningful. Its
+stored-normal step columns are zero there by construction (no vertex is shared by two faces, so no two
+faces can disagree), while the pass also runs a geometric census that pairs triangle edges by bit-exact
+endpoint position and buckets them by dihedral angle (`NormalCheck LOD2: shared edges (keyed on position
+bits)=8 554 926  dihedral <5=4 805 151  5-15=2 793 410  >=15=956 365  mean=7.13 deg`), which is the column
+to read for a faceted shading mode. Keep it as a shading choice, not as a default.
 
 Why the bands go away: a gradient normal is an average of density samples taken one voxel apart, so its
 components snap to a handful of lattice values and change in steps as the surface crosses a voxel
@@ -303,7 +345,8 @@ beyond a few metres.
 | How many chunks are resident? | `UVoxelTerrainComponent::ChunkMeshes.Num()` — **C++ only**: that map has no `UPROPERTY`/`UFUNCTION`, so there is no Blueprint node for it. In a Blueprint `StreamTick` override keep your own counter, or add a `BlueprintCallable` accessor in a C++ subclass. |
 | How much geometry per chunk? | `Mesh->Positions.Num() / Indices.Num()`; `FVoxelSceneProxy::GetMemoryFootprint()` |
 | Render-thread cost | `ProfileGPU` on the terrain draw calls |
-| Are the stored normals what the triangles say? | `VoxelTerrain.NormalCheck <maxLOD>`: mean angle between a vertex normal and the area-weighted average of its own faces, the fraction of edges whose two faces are coplanar but whose normals differ by ≥ 15°, and how many vertices equal their own face average (that last one says whether the geometry pass ran at all) |
+| Are the stored normals what the triangles say? | `VoxelTerrain.NormalCheck <maxLOD>`: mean angle between a vertex normal and the area-weighted average of its own faces, the fraction of edges whose two faces are coplanar but whose normals differ by ≥ 15°, and how many vertices equal their own face average (that last one says whether the geometry pass ran at all). Under `NormalSource 1` the shared-vertex columns are zero by construction, so read the geometric census instead: `shared edges (keyed on position bits)` with its dihedral buckets, which pairs triangles by bit-exact endpoint position and therefore works for every normal source |
+| How much memory does a watertight pass itself need? | Its own log line: `SelfTest watertight edge table: reserved … entries, … used, arrays … GiB, process commit …, physical working set … -> this pass stayed inside physical memory, against a model of 48.0 B/entry and a budget of … GiB`, plus the `Terrain memory:` guard line for what streaming costs between passes |
 | Cook / packaged behaviour | Cook a level containing the terrain and check `LogVoxelTerrain` for noise-texture format warnings |
 
 Recommended first adjustments when the frame budget is tight: `LOD0RadiusChunksXY` 8 → 6,

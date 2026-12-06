@@ -1,9 +1,86 @@
 # Continue — VoxelTerrain multi-LOD Transvoxel
 
-Last updated: 2026-12-06 (latest session) — crossings moved into the shared LOD0 lattice, the strict
-1/1024 probe is green, `VoxelTerrain.AutoQuit` exists, docs updated, code + docs committed.
+Last updated: 2026-12-06 (latest session) — crossing 改为与方向无关的 `LatticeCrossPoint`，探针细到
+32 位键的极限（`quantum -1`，1/419430 体素）并全绿，边表改成“按预算预留 + 事后实测”，`NormalCheck` 对
+`NormalSource 1` 也有效，文档（en + ch）同步。
 
-## 最新一轮 / Latest session digest (2026-12-06 — 统一 crossing、严格探针转绿、AutoQuit)
+## 最新一轮 / Latest session digest (2026-12-06 — 方向无关 crossing、边表预算、最严探针、NormalCheck 普查)
+
+**状态**：`Result: Succeeded`（UE5.8，无新 warning）。出厂 `1/64`、严格 `1/1024`、以及新的“最严探针”
+`quantum -1` 在 `NormalSource 0` 与 `NormalSource 1` 下都是 LOD0 / LOD≤1 / LOD≤2 `RESULT WATERTIGHT`。
+
+**1. `VoxelLOD::LatticeCrossPoint`（`VoxelLODUtil.h`）取代 `CrossingT` + `LatticeLerp`**
+旧的写法是先解 `t = -WA / (WB - WA)` 再套 `A + t·(B - A)`：同一条边从另一端走时算的是
+`-WB/(WA-WB)`，两者差约一个 ulp 的 `t`（~1e-6 cm），任何出厂容差都看不见它。新函数一步写成
+逐分量 `(WB·A[i] − WA·B[i]) / (WB − WA) · Scale`：在 `(A, WA) ↔ (B, WB)` 交换下反对称（同样的两个乘积、
+`fl(X-Y) == -fl(Y-X)`、`(-N)/(-D) == N/D` 逐位相同），因此两侧得到同一个 double 与同一个 float；
+它在这里条件数也更好（穿零的一对权重异号，相减是把两个量级相加而不是抵消近似相等的量）。退化情形是精确的：
+`WA == 0` 返回 `A`、`WB == 0` 返回 `B`（正好落在格点上的 crossing 漂一个 ulp 就会变成裂缝）、权重相等返回对称中点。
+调用点：`TransvoxelMesher.cpp`（常规与 transition）、`TransvoxelTransition.cpp`（slab）。
+
+**2. `SelfTestQuantumPerVoxel = -1`：本检查能表达的最严探针**
+不再猜一个数字，而是由被测量的区域推导：`Quantum = (MAX_int32 * 0.25) / MaxSpan`，与收窄路径用同一个
+头部余量。它会打印自己在声称的那件事：
+```
+SelfTest watertight: strictest probe this region allows: 419430 steps per voxel (a key every 0.000238 cm,
+  region spans 128000 cm) against a float32 spacing of at most 0.009155 cm at these coordinates
+  -> positions that differ by one bit get different keys
+```
+结论（`World_x_m0_bit.log` / `World_x_m1_bit.log`，两者常驻都是 5324 区块）：
+```
+LOD0  : internal edges=9201072  -> RESULT WATERTIGHT
+LOD<=1: internal edges=13555326 -> RESULT WATERTIGHT
+LOD<=2: internal edges=22199935 -> RESULT WATERTIGHT     （与旧的 1/1024 基线逐字相同）
+```
+也就是比旧上限细约 400 倍仍然水密，且与法线来源无关。控制台：`VoxelTerrain.SelfTest [maxLod] [detail] [quantum]`
+与 `AutoSelfTest … [quantum]` 的 clamp 已放开到 `-1 … 1048576`（`AutoSelfTest` 里 `0` = 保持当前值）。
+
+最后一次重跑（本轮所有改动后的构建，`World_x_final_64.log`，出厂 `1/64`）与基线逐字相同：
+```
+LOD0 9201020 / LOD<=1 13555247 / LOD<=2 22199875  -> RESULT WATERTIGHT（两次 SelfTest 都如此）
+Volume overlap: none (resident chunks=5324) -> RESULT CLEAN
+NormalCheck: mean=0.000 deg, 100.00 %, surface steps 625160 / 15563653 (4.02 %) -> NORMALS ARE GEOMETRY-TRUE
+```
+
+**3. 边表：预算覆盖真正的预留量，并且事后实测**
+`EstimatedEdges = SumTris * 3 / 2`，预留 `EstimatedEdges + max(1024, EstimatedEdges/4)`（+25 %），与预算比较的是
+这个预留量，因为 `Reserve()` 才是提交内存的动作；预算是 `commit 余量 − max(256 MiB, MemoryGuardReserveMB)`，
+安全边际与流送护栏同源。填完后实测：
+```
+SelfTest watertight edge table: reserved 27764932 entries, 22199935 used, arrays 1.10 GiB,
+  process commit +1.11 GiB (42.8 B per entry reserved, 53.6 B per entry used), physical working set
+  +1.10 GiB -> this pass stayed inside physical memory, against a model of 48.0 B/entry and a budget of 3.04 GiB
+```
+实测每个已用条目 53-56 B，即 48 B/条目的模型偏乐观 10-15 %，被 25 % 的预留覆盖。mode 1 在出厂半径下现在拿到
+完整 LOD≤2 结论（22 446 166 条内部边，`World_x_m1_64.log`；最严探针下 22 199 935，`World_x_m1_bit.log`）——
+以前收窄到 LOD≤1 是预算少留了。
+
+**4. `bWillPage` 那条警告在这台机器上结构性不可达（已核实，不是遗漏）**
+它比较的是*空闲物理*，而允许这次通过的预算是*空闲 commit* 减边际；本机每次护栏采样都是 commit 更紧
+（`system headroom commit 2.77 GiB, physical 3.03 GiB`，`World_x_m1_bit.log`），所以预算允许的表一定也装得进空闲内存。
+它在页面文件远大于空闲内存的机器上才会触发。历史上那次崩溃是 commit 耗尽（`页面文件太小`），不是换页。
+可观察的一半（事后“有没有待在物理内存里”）本轮每次都是“待在物理内存里”。
+
+**5. `NormalCheck` 对 `NormalSource 1` 重新变得有效**
+新增按位共用边普查：`FVertexPosKey` / `FEdgePosKey`（文件作用域匿名 namespace）把三角形边按端点的 float 位模式
+配对，按二面角分 `<5 / 5-15 / >=15 deg` 三档。mode 1 的“存储法线步长”列按构造就是 0（没有顶点被两个面共用），
+所以那列读 `0 / 15563653 (0.00 %)` 而不再是没意义的 `0 / 0`；mode 1 该读的是普查：
+`NormalCheck LOD2: shared edges (keyed on position bits)=8554926 dihedral <5=4805151 5-15=2793410 >=15=956365 mean=7.13 deg`。
+存储法线 vs 几何仍是 `mean=0.000 deg / 100.00 %`。
+
+**6. MSVC 的两条教训（写进注释）**
+局部类里的 `friend GetTypeHash` 不能被另一个局部类可靠解析（C4813 / C2689 / C2665）：跨局部函数作用域用的
+可哈希结构必须放在文件/namespace 作用域。`const FPlatformMemory::FStats After = FPlatformMemory::GetStats();`
+不合法（C2039），写 `const auto After = …`。
+
+**7. 问题边报告新增形状信息**：`problem edges per chunk: 1=%d 2-10=%d 11-100=%d >100=%d`（排在最差十个区块之前）。
+一次都没有问题边的运行不会打印它（那是故障路径），所以本轮没有它的实测样本 —— 这是已知缺口，不是未接线。
+
+**未做 / 下一步**：编辑器里的目视对比（`StreamingMaxLOD 0` vs `2`、`NormalSource 0` vs `1`）仍需人工做一轮并截图；
+`DispatchVegetationTask(Key, Mesh)` 仍是注释状态（植被管线未接线，`slope census` 只是预测它将来会剔除多少）；
+transition 宽度仍未暴露成属性（`VoxelLOD::TransitionWidthL0(LOD)` 是单一来源）。
+
+## 上一轮 / Previous session digest (2026-12-06 早段 — 统一 crossing、严格探针转绿、AutoQuit)
 
 **状态**：插件在 UE5.8 下编译通过（`Result: Succeeded`，无新 warning）；出厂 `1/64` 回归与严格 `1/1024`
 探针**都全绿**；文档（en + ch 成对）已同步；本轮改动分两个 commit 入库（代码一个、文档一个）。
@@ -88,7 +165,7 @@ crossing 参数是从两端权重解出来的：同一条边从另一端算的�
 一个 ulp 的 `t`（~1e-6 cm，比 1/1024 的 0.0488 cm 小四个数量级）。要再把探针收紧一档，就得把 crossing 写成
 与方向无关的加权平均 `(WB·PA − WA·PB) / (WB − WA)`（IEEE 的减法与除法对符号反对称，所以那样写两端必然逐位相同）。
 
-## 上一轮 / Previous session digest (2026-12-05, streaming + normals + LOD3 + docs)
+## 更早一轮 / Earlier session digest (2026-12-05, streaming + normals + LOD3 + docs)
 
 **状态**：静止与移动两种场景都跑绿；法线源、编辑代价、LOD3 三件事有实测结论；中英文档已按新基线更新；
 `Saved/Logs` 里的迭代快照已归档到 `Saved/Logs/_archive/`。**改动尚未 commit。**

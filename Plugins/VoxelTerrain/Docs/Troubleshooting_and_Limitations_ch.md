@@ -115,13 +115,13 @@ LOD≤2 都是 `RESULT WATERTIGHT`。
 * transition 单元**确实会生成**：对于有更细常驻邻居的 `LOD > 0` 区块，`FTransvoxelMesher::GenerateTransitionFace`
   会在它的每个面上执行（`TransitionMaskFor`），并且该区块的边界单元会从细区块取得角权重（`FineFaces`）。
   在负责设置掩码的细邻居常驻之前，粗区块根本不会被网格化（`BuildChunkMeshJob` 返回 false，下一拍重试）。
-* `VoxelTerrain.SelfTest [maxLod] [quantum]` 逐边检查结果（公共边两侧的三角形数一致、区块边界上的顶点位置在
+* `VoxelTerrain.SelfTest [maxLod] [detail] [quantum]` 逐边检查结果（公共边两侧的三角形数一致、区块边界上的顶点位置在
   `SelfTestQuantumPerVoxel` 内一致、绕序一致）。一次已稳定的发布构建实测常驻 646 / 347 / 529 个非空区块
   （LOD0 / LOD1 / LOD2），LOD≤2 共 22 199 875 条内部边，结果 `RESULT WATERTIGHT`，并且
   `Volume overlap: none → RESULT CLEAN`。
-* crossing 算在哪里，本身就是水密契约的一部分。`VoxelLOD::CrossingT` 求解密度穿越，`VoxelLOD::LatticeLerp`
-  插值并缩放，而两条网格化路径送给它们的端点都已经抬进共享的 LOD0 格点空间（`VoxelLOD::L0OriginVector` +
-  `L0Global`，见 `C++_API_Reference_ch.md` §8）：区块原点是在插值*之前*进去的，结果只向 float 舍入一次，
+* crossing 算在哪里，本身就是水密契约的一部分。`VoxelLOD::LatticeCrossPoint` 一步完成密度穿越的求解与缩放
+  （它取代了原来的 `VoxelLOD::CrossingT` + `VoxelLOD::LatticeLerp`），两条网格化路径送给它的端点都已经抬进
+  共享的 LOD0 格点空间（`VoxelLOD::L0OriginVector` + `L0Global`，见 `C++_API_Reference_ch.md` §8）：区块原点是在插值*之前*进去的，结果只向 float 舍入一次，
   而且是在它的最终量级上。以前每条路径按区块局部坐标插值，然后由流送任务在后面加上一个 float 区块偏移 ——
   那是第二次舍入。在出厂的 1/64 体素容差下什么都没变（前后都是 9 201 020 / 13 555 247 / 22 199 875 条内部边，
   都是 `RESULT WATERTIGHT`），这正是残留看不出来的原因；严格的 1/1024 体素探针在 LOD≤1 报了 `cracks=4`
@@ -130,10 +130,19 @@ LOD≤2 都是 `RESULT WATERTIGHT`。
   (5,−5,−2) LOD1 把同一个 crossing 存成 (74 104.3438, …) —— 相差 0.0078 cm，在那个量级上就是一个 float ulp，
   足够落到 0.0488 cm 量化格线的两侧。那是容差伪像，不是拓扑缺陷，但它让严格级别变得不可用。改用共享格点
   空间后，同一个世界在严格探针下于 LOD0 / LOD≤1 / LOD≤2 都是 `RESULT WATERTIGHT`（9 201 072 / 13 555 326 /
-  22 199 935 条内部边），于是 `quantum 1024` 现在是一个回归级别，而不是一个已知失败项。仍藏在容差下面的东西：
-  crossing 参数是从两个端点权重解出来的，所以同一条边从另一端走过来时算的是 `-WB/(WA-WB)` 而不是
-  `-WA/(WB-WA)`，两者差大约一个 ulp 的 `t` —— 约 1e-6 cm，比 1/1024 的容差小四个数量级。要比这更严的探针，
-  就得把 crossing 写成与方向无关的加权平均 `(WB·PA − WA·PB) / (WB − WA)`，而不是 `PA + t·(PB − PA)`。
+  22 199 935 条内部边），于是 `quantum 1024` 现在是一个回归级别，而不是一个已知失败项。容差下面的残留也
+  一并消失了：crossing 参数以前是从两个端点权重解出来再套用 `PA + t·(PB − PA)`，所以同一条边从另一端走过来时
+  算的是 `-WB/(WA-WB)` 而不是 `-WA/(WB-WA)`，两者差大约一个 ulp 的 `t` —— 约 1e-6 cm，出厂容差永远看不见它。
+  `VoxelLOD::LatticeCrossPoint` 直接把 crossing 点写成与方向无关的加权平均 `(WB·PA − WA·PB) / (WB − WA)`，
+  在 `(PA, WA) ↔ (PB, WB)` 交换下是反对称的，因此从两端算出来经 round-to-nearest 后逐位相同；权重为 0 时
+  原样返回那个端点（正好落在格点上的 crossing 若漂了一个 ulp 就会变成裂缝），权重相等时返回对称中点。这才让
+  更严的探针有了意义，而 `SelfTestQuantumPerVoxel = -1` 要的就是本检查能表达的最严探针：在被测量的区域上，
+  32 位边键能装下多少步就取多少步，并把结果与那些坐标上的 float32 间距一起打印出来（`1/419430 体素`
+  = 每 0.000238 cm 一个键，而 float32 间距至多 0.009155 cm，所以相差一个比特的两个存储位置会落到不同的键上）。
+  在这个探针下，一次已稳定的运行于 LOD0 / LOD≤1 / LOD≤2 都是 `RESULT WATERTIGHT`，内部边为
+  9 201 072 / 13 555 326 / 22 199 935（`Saved/Logs/World_x_m0_bit.log`）—— 与 1/1024 探针给出的数字完全一致，
+  这就是要点：键能允许的最严探针与严格探针结论一致，且 `NormalSource 0` 与 `NormalSource 1` 都如此
+  （`Saved/Logs/World_x_m1_bit.log`），也就是说已经没有可供掩盖的舍入残留。
 * 检查自己的 skin 过滤器有一个是量纲错误，读 `skipped boundary edges` 时值得知道：把区域角点附近一圈当作
   “采样区域的切割边界”而不是裂缝的那条带，宽度以前写的是 `Quantum * 2` —— 在每体素 1024 步下那是几百 cm，
   宽到会把 LOD 皮层吞进去，而那恰恰是粗/细接缝所在的位置。现在它是两个量化步（`2.0 / Quantum`）。
@@ -175,15 +184,32 @@ LOD≤2 都是 `RESULT WATERTIGHT`。
   （每三角形 3.00 个顶点，对比共享布局的 0.51），进程从 2.76 GiB 物理 / 3.97 GiB 峰值虚拟变成 3.15 GiB /
   4.54 GiB。在出厂半径下，mode 1 的世界在一台 16 GiB 机器上到了 9.66 GiB 物理与 15.74 GiB 峰值虚拟，
   然后死在一次 49 KiB 的分配上，`页面文件太小`。编辑因此慢三倍（§5：每次编辑 11.6 ms 对比 3.9 ms），
-  因为清扫要拷贝三倍的顶点数据。`NormalCheck` 在那里也变得没有信息量：它的共面边统计坍缩成 `0 / 0`，
-  因为再没有一个顶点被两个面共用。
-* 水密检查自己的边表是一次检查里内存最重的部分，现在它既受约束也会自我说明。边键是相对区域原点的 32 位
-  坐标而不是 64 位绝对坐标（围绕 `Region.Min` 的 `Quantize` / `UnQuantize`），当区域展开宽度装不进 32 位键时
-  量子会被收窄（检查会打印它不得不改用的实际容差），预留量由三角形数推算（`internal edges ≈ 1.5 × 三角形`）
-  并以可用 commit 内存的一半为上限，装不下时会出一条
-  `SelfTest watertight: edge table needs an estimated … GiB, only … GiB of commit available` 警告。在一台
-  16 GiB、页面文件按默认发货的机器上，上面那次 mode 1 失败现在读作这条警告加一次 351 MiB 的分配失败，
-  而不是一次无法解释的崩溃；出厂静止运行的 LOD≤2 检查（22 199 875 条内部边）装得下并且通过。
+  因为清扫要拷贝三倍的顶点数据。`NormalCheck` 现在在那里也能读出东西了，只是读法不同：它的“存储法线步长”
+  一列按构造就是 0（没有任何顶点被两个面共用，所以两个面不可能不一致），因此它打的是
+  `0 / 15 563 653 (0.00 %)` 而不是以前那个没有意义的 `0 / 0`。对模式 1真正适用的度量是按位共用边普查：
+  它按顶点的 *位置位模式*而不是顶点索引来配对三角形，因此仍然看得见接缝（`NormalCheck LOD2: shared edges
+  (keyed on position bits)=8 554 926  dihedral <5=4 805 151  5-15=2 793 410  >=15=956 365  mean=7.13 deg`）。
+* 水密检查自己的边表是一次检查里内存最重的部分，现在它既经预算、经预留、也会自我度量。边键是相对区域
+  原点的 32 位坐标而不是 64 位绝对坐标（围绕 `Region.Min` 的 `Quantize` / `UnQuantize`），当区域展开宽度装不进
+  32 位键时量子会被收窄（或者当 `quantum -1` 要求最严探针时由区域推导出来），边数由三角形数推算
+  （`internal edges ≈ 1.5 × 三角形`）并在上面再加 25 % 的预留，因为真正提交数组内存的是 `Reserve()`。预算是
+  `commit 余量 − 安全边际`，其中边际为 `max(256 MiB, MemoryGuardReserveMB)`，于是一次检查不能悄悄拿走流送护栏
+  留下的那块内存；装不下时，检查会收窄到更低的 LOD 并说明它的结论覆盖了哪几层、哪几层没覆盖。填完之后它
+  会报告这张表真正花了多少：`SelfTest watertight edge table: reserved 27 764 932 entries, 22 199 935 used,
+  arrays 1.10 GiB, process commit +1.11 GiB (42.8 B per entry reserved, 53.6 B per entry used), physical
+  working set +1.10 GiB -> this pass stayed inside physical memory, against a model of 48.0 B/entry and a
+  budget of 3.04 GiB`。实测的含开销成本是每个已用条目 53-56 B，而模型是 48 B/条目，即模型偏乐观 10-15 %，
+  预留的那 25 % 刚好覆盖这个偏差。有了这个预算，mode 1 在出厂半径下现在能拿到完整的 LOD≤2 结论
+  （22 199 935 条内部边、`RESULT WATERTIGHT`、`Saved/Logs/World_x_m1_bit.log`）；以前收窄到 LOD≤1 是预算少留了，
+  不是机器的硬限制。
+* 检查里那条“会换页”的警告在相信它之前值得先弄明白：它把边表与*空闲物理*内存相比，而允许这次通过的预算是
+  *空闲 commit* 内存减去边际，并且在这台机器上，每一次量测里 commit 都是更紧的那一个（`system headroom
+  commit 2.77 GiB, physical 3.03 GiB`，`Saved/Logs/World_x_m1_bit.log`），所以任何预算允许的表也装得进空闲内存，
+  那条警告触发不了。它在页面文件比空闲内存大得多的机器上是可到达的（commit 余量比物理余量多出边际以上）；
+  在这台机器上可观察到的是填完之后的那行度量，它说的是这次有没有待在物理内存里，而这一轮所有运行都是待在里面的。
+  历史上的失败模式是 commit 耗尽（`页面文件太小`），不是换页。流送本身另有一套治理 —— 见
+  `Configuration_Reference_ch.md` §6（`bStreamingMemoryGuard`、`MemoryGuardReserveMB`、`MaxResidentChunks`、
+  `VoxelTerrain.MemoryGuard / MemoryReserve / MemoryStats` 以及每拍的 `Terrain memory:` 那行）。
 * 流送全部四级 LOD（`VoxelLOD::MaxLOD` 是 3，`StreamingMaxLOD = 3`，例如
   `VoxelTerrain.StreamRadius 4 2 2 3`）**当前的窗口与 transition 规则并不支持**。窗口只有在
   `StreamingMaxLOD = 2` 及以下才保持同心；四级时 LOD0 窗口长到壳厚的两倍，并在 Z 上向下偏移四个区块

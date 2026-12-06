@@ -48,6 +48,9 @@ namespace VoxelConfig
 | `UnloadDelay` | `float` | `2.0` | 0.5 … 10 秒 | 区块必须在卸载半径外停留多久才会被回收。 |
 | `bGenerateCollision` | `bool` | `true` | — | 碰撞池总开关。关掉会释放全部碰撞代理。 |
 | `CollisionRadius` | `FIntVector` | `(1,1,1)` | (0,0,0) … (3,3,3) | 以区块为单位、围绕 pawn 保持碰撞的盒子的半尺寸。 |
+| `bStreamingMemoryGuard` | `bool` | `true` | 除“固定常驻集”的回归基线外都应开启 | 每一拍 `StreamTick` 都会读操作系统还能给出多少（`FPlatformMemory::GetStats`），当 **commit** 余量低于 `MemoryGuardReserveMB` 时，它以更大的设置不再请求更多区块：先放弃最外层 LOD 壳层，再下一层，壳层全没了才开始削窗口半径；放弃掉的部分立刻回收，不走 `UnloadDelay` 的宽限。没有它，装不下的世界会死在 `FMemory::Malloc`（"Ran out of memory allocating N bytes"），通常是在渲染线程上创建某个区块的顶点缓冲时。只在需要复现固定常驻集时关掉它。 |
+| `MemoryGuardReserveMB` | `int32` | `768` | 128 … 16384 MB | 护栏要求地形拿走自己需要的东西之后仍留下的 commit（MB）：编辑器、渲染器、碰撞烘焙、单次区块生成的瞬时峰值、一次诊断遍历全在这块预留里（出厂窗口下 `VoxelTerrain.AutoSelfTest` 握着约 2 200 万条边记录）。水密检查的安全边际也取自同一个数字。与 `VoxelTerrain.MemoryStats` 对照；运行时用 `VoxelTerrain.MemoryReserve` 修改。 |
+| `MaxResidentChunks` | `int32` | `0` | 0 = 不设上限 | 与系统报告无关的常驻区块硬上限。一个 LOD0 区块的成本是它的体素缓存（`300 763 × sizeof(FVoxel)`）加上 18 KB 表面网格、CPU 侧网格与它们的 GPU 拷贝。 |
 | `NoiseLayers` | `TArray<FVoxelNoiseLayerInfo>` | 空 | 1 … 4 层 | 2D 高度噪声（第 4 节）。 |
 | `NoiseLayers3D` | `TArray<FVoxelNoiseLayer3DInfo>` | 空 | 0 … 2 层 | 3D 体积噪声，洞穴系统使用（第 4 节）。 |
 | `BiomeTexture` | `UTexture2D` | `nullptr` | 必须方形，R 通道 = biome id | 植被生态图（实验性功能，见限制说明）。 |
@@ -220,10 +223,13 @@ LOD 拼接和流送。名称以发布的 UE 5.8 构建为准（`Source/VoxelTerr
 | `VoxelTerrain.NormalSource` | 控制台变量，`int32`，默认 `0` | **新网格化**的区块存储哪一种法线：`0` = 面积加权的面法线，`1` = 每个三角形一条法线（顶点被拆分，硬边着色，顶点数约三倍），`2` = 旧的密度梯度法线，仅保留用于 A/B 对比。控制台里用 `VoxelTerrain.NormalSource 2`，命令行用 `-VoxelTerrain.NormalSource=2`。已经常驻的区块网格会保留它们建好时的法线——改完请执行 `VoxelTerrain.RebuildChunks`。 |
 | `VoxelTerrain.RebuildChunks` | 控制台命令 | 丢弃并重新请求这个世界里每个 `UVoxelTerrainComponent` 的全部常驻区块网格，因此改 `NormalSource`（或任何网格化改动）不必重启就能看到效果。流送会在随后几帧把网格重新填满。 |
 | `VoxelTerrain.StreamRadius <xy区块> [z区块] [壳厚] [maxLod]` | 控制台命令 | 在运行时修改每个 `UVoxelTerrainComponent` 的 `LOD0RadiusChunksXY` / `LOD0RadiusChunksZ` / `LODShellChunks`；给定第四个参数时同时修改 `StreamingMaxLOD`。用于度量流送开销，也用于测试奇数半径——那正是 LOD 窗口对齐要处理的情形。一路流送到 `VoxelLOD::MaxLOD`（`maxLod 3`）并不受支持——见故障排查 §2.1。 |
-| `VoxelTerrain.SelfTest [maxLod] [quantum]` | 控制台命令 | 对常驻网格做流形/水密检查：公共边两侧的三角形数一致、区块边界上的顶点位置在 `SelfTestQuantumPerVoxel` 内一致（可选的第二个参数就是设它：`1024` ≈ 0.049 cm 是默认值、也是严格探针，`64` ≈ 0.78 cm 是出厂回归容差）、绕序一致。每条 `SelfTest LOD…` 还会报 `unfilled window cells`（被要求、但既不常驻、也未请求、也没被更细窗口覆盖的区块数）和 `pending-unload resident`；任一计数非零时结论写作 `RESULT BROKEN (STREAMING NOT SETTLED)`，因为那些开边是常驻集里的空洞，而不是网格缺陷。紧随其后的 `SelfTest LOD…: resident index range …, resident outside its window=N` 用于区分另一种流送残留与真正的接缝缺陷：它打印该 LOD 常驻区块实际占住的索引盒，与该 LOD 被要求填满的窗口作对比，并统计落在窗口之外的区块数（计数非零意味着什么见故障排查 §2.1）。 |
+| `VoxelTerrain.SelfTest [maxLod] [detail] [quantum]` | 控制台命令 | 对常驻网格做流形/水密检查：公共边两侧的三角形数一致、区块边界上的顶点位置在 `SelfTestQuantumPerVoxel` 内一致（第三个参数就是设它：`64` ≈ 0.78 cm 是出厂回归容差，`1024` ≈ 0.049 cm 是严格探针，`-1` 是本检查能表达的最严探针——在被测量的区域上 32 位边键能装下多少步就取多少步，并与那些坐标上的 float32 间距一起打印）、绕序一致。每条 `SelfTest LOD…` 还会报 `unfilled window cells`（被要求、但既不常驻、也未请求、也没被更细窗口覆盖的区块数）和 `pending-unload resident`；任一计数非零时结论写作 `RESULT BROKEN (STREAMING NOT SETTLED)`，因为那些开边是常驻集里的空洞，而不是网格缺陷。紧随其后的 `SelfTest LOD…: resident index range …, resident outside its window=N` 用于区分另一种流送残留与真正的接缝缺陷：它打印该 LOD 常驻区块实际占住的索引盒，与该 LOD 被要求填满的窗口作对比，并统计落在窗口之外的区块数（计数非零意味着什么见故障排查 §2.1）。 |
 | `VoxelTerrain.BenchEdit [radiusCm] [iterations] [delaySec]` | 控制台命令 | 在观察目标附近刻挖并回填一个球形笔刷，报告一次编辑的真实代价：局部重网格化调用次数、清扫的单元数、保留的三角形、追加的三角形、顶点数，以及时间在“密度过滤 + 重切单元”与“重新推导法线”之间如何分配。`delaySec` 会把测量推迟那么多秒，以便它跑在一个已经流送好的世界上，而不是跑在还没有任何区块常驻的启动阶段。实测数字见架构篇 §5。 |
 | `VoxelTerrain.NormalCheck [maxLod] [detail]` | 控制台命令 | 着色质量：存储的顶点法线与其自身三角形面积加权平均之间的平均夹角、“共面但法线差 ≥ 15°”的边占比，以及等于自身面平均的顶点数——最后这项直接证明几何法线 pass 是否真的执行了。它还会打印一行 `slope census`（存储法线中 `Z<=0.5 / Z<=0.25 / Z<=0` 的被剔除比例），那正是 §5 的植被过滤会剔除的样本群——目前只是对输入做度量，并未应用：植被管线仍未接入（故障排查 §2.2）——以及一行 `NormalCheck memory`（`resident meshes`、`verts`、已用物理内存、峰值虚拟内存、可用虚拟内存），这样参数改动会以内存的形式直接可读，而不是等到之后变成一次分配失败。 |
-| `VoxelTerrain.AutoSelfTest <delaySec> [runs] [maxLod] [detail] [quantum]`、`VoxelTerrain.AutoNormalCheck [maxLod] [detail]` | 控制台命令 | 同样的两项检查，改为延迟调度，便于用命令行（`-ExecCmds=…`）在世界流送完成后再触发。本构建里每改一次流送或网格化都要跑的那对回归命令是 `VoxelTerrain.AutoSelfTest 95 2 2 10 64` 加上 `VoxelTerrain.AutoNormalCheck 2 8`；`VoxelTerrain.AutoSelfTest 95 1 2 10 1024` 是严格级别，现在出厂的已静止世界在每一个 LOD 上也能过（故障排查 §2.1）。 |
+| `VoxelTerrain.AutoSelfTest <delaySec> [runs] [maxLod] [detail] [quantum]`、`VoxelTerrain.AutoNormalCheck [maxLod] [detail]` | 控制台命令 | 同样的两项检查，改为延迟调度，便于用命令行（`-ExecCmds=…`）在世界流送完成后再触发；调度在最后一次 `AutoMoveView` 之后再过一个稳定余量，否则它量到的是中间的流送状态。本构建里每改一次流送或网格化都要跑的那对回归命令是 `VoxelTerrain.AutoSelfTest 95 2 2 10 64` 加上 `VoxelTerrain.AutoNormalCheck 2 8`；`… 10 1024` 是严格级别，`… 10 -1` 是键能允许的最严探针——出厂的已静止世界在每一个 LOD 上两者都能过（故障排查 §2.1）。`quantum 0` 的意思是“保持当前值”。 |
+| `VoxelTerrain.MemoryStats` | 控制台命令 | 打印地形握着什么（常驻体素缓存与网格 footprint，来自 `GetAllocatedBytes()`）、系统还能给出什么（进程物理 / 进程 commit / 峰值 commit，系统 commit 与物理余量），以及护栏当前在哪一层截止上流送——即 `Terrain memory:` 那行，每个护栏拍一条。改流送半径之前先读它。 |
+| `VoxelTerrain.MemoryGuard [0\|1]` | 控制台命令 | 开关护栏。`0` 用于复现固定常驻集，Testing_and_QA 里的水密基线就是这样记录的；在一台装不下所配置窗口的机器上关掉它，就是 OOM 回来的方式。 |
+| `VoxelTerrain.MemoryReserve <MB>` | 控制台命令 | 运行时修改 `MemoryGuardReserveMB`（限到 128 … 16384），例如在小机器上给诊断遍历留出空间而不改组件。 |
 | `VoxelTerrain.AutoQuit [seconds]`（默认 10） | 控制台命令 | 多少秒之后结束这次会话，即给一个脚本化的运行一条终点线：`-ExecCmds` 只在启动时执行一次，它排下的检查一分半之后才落，而游戏否则会永远 tick —— 没有这个，headless 回归只能从外面干掉，结论也就丢了。实现是 `ScheduleQuit()` -> `GEngine->Exec("Quit")`，日志为 `AutoQuit: session ends in N s` 与 `AutoQuit: ending the session, N resident chunks`。把它放在 `-ExecCmds` 列表最后，并给排定的检查留出跑完的时间。 |
 | `VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delaySec] [repeat] [stepSec]` | 控制台命令 | 排队一组视角目标移动，由 `StreamTick` 用 `AddActorWorldOffset` 施加，使从命令行启动的运行真的跨过区块边界。难以复现的流送决策全都发生在行进途中——哪个粗区块仍然需要、哪个更细区块接替它、卸载松弛什么时候不再起作用——而命令行运行没有别的办法移动相机。 |
 | `VoxelTerrain.OverlapCheck`、`VoxelTerrain.DumpPatch`、`VoxelTerrain.DumpCells`（以及 `Auto*` 变体） | 控制台命令 | LOD 重叠报告，以及逐单元 / 逐面的 transition 数据导出，用于把一次水密失败追溯回网格化的输入。 |
@@ -269,6 +275,20 @@ AutoQuit: ending the session, 5324 resident chunks
 flat edges 与 slope census 的分桶、以及 `AutoQuit: … 5324 resident chunks` 全部逐字相同。内存那一行是
 操作系统读数，每次跑会差百分之几 GiB（一次 6.97 / 11.53，重跑 7.00 / 11.51）：它有意义的是量级与改参数
 时的趋势，而不是最后一位。
+
+本构建做回归时用的容差级别，全部在出厂窗口上、全部已静止：
+
+| 命令 | 内部边数 LOD0 / LOD≤1 / LOD≤2 | 日志 |
+|---|---|---|
+| `AutoSelfTest 95 2 2 10 64`，`NormalSource 0` | 9 201 020 / 13 555 247 / 22 199 875 | `World_x_m0_64.log` |
+| `AutoSelfTest 95 1 2 10 64`，`NormalSource 1` | 9 637 729 / 13 927 544 / 22 446 166 | `World_x_m1_64.log` |
+| `AutoSelfTest 95 1 2 10 -1`（键能允许的最严），`NormalSource 0` **与** `NormalSource 1` | 9 201 072 / 13 555 326 / 22 199 935 | `World_x_m0_bit.log`、`World_x_m1_bit.log` |
+
+四次运行全部在 LOD0 / LOD≤1 / LOD≤2 上以 `RESULT CLEAN` 加 `RESULT WATERTIGHT` 结束。mode 1 的 1/64 那一行要小心读：
+它的数字更大，是因为那次会话静止在不同的常驻索引窗口（678 / 337 / 529 个区块，对比 646 / 347 / 529），而不是因为
+mode 1 网格化方式不同——在两个模式静止到同一个常驻集（5324 个区块）时，最严探针对两者报出相同的数字，这正是
+“水密结论不应依赖法线来源”这项检查。最严探针那一行也是过去无法到达的级别：`1/419430` 体素（每 0.000238 cm 一个键）
+比旧的 1/1024 上限细约 400 倍。
 
 两个容差也都用“相机在走”的方式跑过，那会换一种顺序网格化这个世界：
 `-ExecCmds="VoxelTerrain.AutoMoveView 1200 600 0 12 34 4, VoxelTerrain.AutoSelfTest 175 1 2 10 64,

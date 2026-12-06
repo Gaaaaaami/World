@@ -87,6 +87,36 @@ ApplyEdit() ──► SDF stamp into ChunkVoxelData (+ halo into 26 neighbours) 
 0.16 秒）。`StreamDiag`（每 15 秒一组）打印每级窗口、对齐值以及 cell / covered-by-finer / resident 计数
 ——重叠检查报警时先看它。如果 pawn 在区块边界来回移动时出现区块闪烁，请加大 `UnloadDelay`。
 
+### 流送内存护栏（`UpdateStreamingMemoryGuard`）
+
+流送是插件里唯一足迹随世界增长的部分，因此也是唯一会跑出机器能力的部分：每个常驻区块持有它的体素缓存、
+一份 CPU 侧网格以及它们的 GPU 拷贝，而配好的窗口静止时落在几千个区块上。机器装不下时，进程不会降级，而是死在
+`FMemory::Malloc`（"Ran out of memory allocating N bytes"），通常是在渲染线程上创建某个区块的顶点缓冲时
+—— `Saved/Crashes` 下的崩溃报告记的就是这个。
+
+`bStreamingMemoryGuard` 开启时，每一拍 `StreamTick` 都读 `FPlatformMemory::GetStats()` 并只问一个问题：还剩
+多少 **commit** 余量（commit = 页面文件上限减去所有进程已 commit 的量，在 Windows 上这正是第一个耗尽的量）。
+若它低于 `MemoryGuardReserveMB`，护栏就以更大的设置流送而不是请求更多区块，先放弃最便宜的几何：最外层
+LOD 壳层，再下一层，壳层全没了才开始削窗口半径；而且放弃掉的部分当场回收，不走 `UnloadDelay`，因为回收它就是目的。
+物理余量与 commit 余量并列打印，但从不参与决策：Windows 上的空闲物理内存包含其他进程可回收的工作集，因此它不是预算。
+
+commit 测试本身已经带了“这是地形的错吗”这个问题：余量是在引擎基线与地形各自取完份额之后量到的，所以一个装得下的
+地形不会让该测试触发，而由其他东西引起的短缺也不能靠清空世界解决。每隔几秒一个护栏拍会打印状态，其中各部分的成本是量出来的而不是模型出来的：
+
+```
+Terrain memory: process physical 8.27 GiB, process commit 12.12 GiB (peak commit 12.12 GiB)
+  | system headroom commit 2.77 GiB, physical 3.03 GiB
+  | guard on, cut level 0, streaming MaxLOD 2, radius cut 0, reserve 768 MB
+```
+
+同一块预留也供水密检查自己的边表：它的预算是 `commit 余量 − max(256 MiB, MemoryGuardReserveMB)`，而且被比较的是
+*预留量*（估算 + 25 %）而不是裸估算，因为真正提交数组内存的是 `Reserve()`。装得下的一次通过会报告它真正的成本
+（`SelfTest watertight edge table: reserved … used … arrays … GiB, process commit …, physical working set …
+-> this pass stayed inside physical memory, against a model of 48.0 B/entry and a budget of … GiB`），
+48 B/条目这个模型就是这样被量出来偏乐观 10-15 %（每个已用条目 53-56 B，每个预留条目 42-45 B）。`MaxResidentChunks`
+是一条独立的上限，不论余量如何都 gate 请求。属性与控制台命令见 `Configuration_Reference_ch.md` §2 与 §8 的
+`VoxelTerrain.MemoryStats / MemoryGuard / MemoryReserve`。
+
 ---
 
 ## 3. 生成开销（`UVoxelGenerator::GenerateChunk`）
@@ -166,8 +196,10 @@ resident meshes=5324 verts=7651024 used 6.97 GiB physical, peak 11.53 GiB virtua
 顶点，因此在一个固定的 146 个 LOD0 区块集合上，同样的 1 440 332 个三角形从 741 184 个顶点变成 4 320 996 个
 （每三角形 3.00 个，对比 0.51），进程从 2.76 GiB 物理 / 3.97 GiB 峰值虚拟变成 3.15 GiB / 4.54 GiB。在出厂
 半径下，mode 1 的世界在一台 16 GiB 机器上到了 9.66 GiB 物理与 15.74 GiB 峰值虚拟，连 49 KiB 都分配不出来。
-它的法线仍然是几何真的；停下来不起作用的是度量本身——`NormalCheck` 的共面边那一遍完全找不到共用顶点，
-报成 `flat edges … = 0 / 0`。把它当作一种着色选择保留，而不是默认值。
+它的法线仍然是几何真的；变的是 `NormalCheck` 哪一列有意义。它的“存储法线步长”几列在那里按构造就是 0（没有任何
+顶点被两个面共用，所以两个面不可能不一致），而这次检查同时会跑一份几何普查：按端点的位精确位置配对三角形边，
+并按二面角分档（`NormalCheck LOD2: shared edges (keyed on position bits)=8 554 926  dihedral <5=4 805 151
+  5-15=2 793 410  >=15=956 365  mean=7.13 deg`），对一种分面着色该读的就是这一列。把它当作一种着色选择保留，而不是默认值。
 
 条带为什么会消失：梯度法线是“相隔一个体素的密度采样”的平均，它的分量会闪到少几个格点值上，并在表面
 越过体素边界时跳变——于是一段完全平滑的坡被画成条纹，而且会有两端相差 ≥ 15° 的边对。面法线就是三角形
@@ -261,7 +293,8 @@ complex-as-simple 碰撞意味着物理场景直接 cook 原始三角网格：�
 | 帧开销在生成、渲染还是碰撞？ | **Unreal Insights**（trace 游戏线程 + `Async` 线程），或 `stat unit` + `stat scenerendering` |
 | 有多少区块常驻？ | `UVoxelTerrainComponent::ChunkMeshes.Num()` —— **仅 C++**：该 map 没有 `UPROPERTY`/`UFUNCTION`，因此没有对应的 Blueprint 节点。在 Blueprint 的 `StreamTick` 覆写里请自己维护一个计数器，或在 C++ 子类里加一个 `BlueprintCallable` 访问器。 |
 | 每个区块多少几何量？ | `Mesh->Positions.Num() / Indices.Num()`；`FVoxelSceneProxy::GetMemoryFootprint()` |
-| 存下来的法线是否与三角形一致？ | `VoxelTerrain.NormalCheck <maxLOD>`：顶点法线与其自身面的面积加权平均之间的平均夹角、“两个共面但法线差≥ 15°”的边占比，以及多少个顶点等于其自身面的平均（最后一项直接说明几何法线 pass 到底有没有跑） |
+| 存下来的法线是否与三角形一致？ | `VoxelTerrain.NormalCheck <maxLOD>`：顶点法线与其自身面的面积加权平均之间的平均夹角、“两个共面但法线差≥ 15°”的边占比，以及多少个顶点等于其自身面的平均（最后一项直接说明几何法线 pass 到底有没有跑）。在 `NormalSource 1` 下，共用顶点那几列按构造就是 0，所以该读的是几何普查：`shared edges (keyed on position bits)` 与它的二面角分档，它按位精确的端点位置配对三角形，因此对任何法线来源都适用 |
+| 一次水密检查本身需要多少内存？ | 它自己的那行日志：`SelfTest watertight edge table: reserved … entries, … used, arrays … GiB, process commit …, physical working set … -> this pass stayed inside physical memory, against a model of 48.0 B/entry and a budget of … GiB`，以及记录两次检查之间流送成本的 `Terrain memory:` 护栏行 |
 | 渲染线程开销 | 对地形的 draw call 用 `ProfileGPU` |
 | Cook / 打包行为 | 打包一个含地形的关卡，检查 `LogVoxelTerrain` 关于噪声贴图格式的警告 |
 
