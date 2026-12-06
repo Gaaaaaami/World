@@ -91,7 +91,7 @@ Nothing in this block changes gameplay behaviour: it is the surface the console 
 | Signature | Thread | Notes |
 |---|---|---|
 | `int32 SelfTestWatertight() const` | game | `UFUNCTION(BlueprintCallable, Category = "Voxel\|Debug")`. Manifold / watertight pass over every resident chunk mesh — the same test `Tools/tv_lod3.py` runs offline. Returns the number of problem edges (0 = watertight). Console: `VoxelTerrain.SelfTest`. |
-| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | game | Same check restricted to chunks with `LOD <= MaxLODToCheck`. Edge keys are 32-bit and region-relative, the table is reserved from an `EstimatedEdges` estimate, and a pass that cannot fit is reported as a clear verdict instead of dying inside an allocation. A `BROKEN` verdict is labelled `(STREAMING NOT SETTLED)` when the unsettled count accounts for it. |
+| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | game | Same check restricted to chunks with `LOD <= MaxLODToCheck`. Edge keys are 32-bit and region-relative, the table is reserved from an `EstimatedEdges` estimate, and a pass that cannot fit is reported as a clear verdict instead of dying inside an allocation. A `BROKEN` verdict is labelled `(STREAMING NOT SETTLED)` when the unsettled count accounts for it. Vertex identity is decided by `SelfTestQuantumPerVoxel` (quantisation steps per LOD0 voxel: the default 1024 is 1/1024 of a 50 cm voxel ≈ 0.049 cm, which is the strict probe; `64` ≈ 0.78 cm is the tolerance the regression commands quote). |
 | `int64 CountUnsettledChunks(int32 MaxLODToCheck, int64 OutMissing[VoxelLOD::MaxLOD + 1] = nullptr, int64 OutPendingUnload[VoxelLOD::MaxLOD + 1] = nullptr) const` | game | How far the resident set is from a settled one, in chunks: `Missing` window cells (not resident, not requested, not covered by a finer window) and `PendingUnload` residents (outside their own window plus the one chunk of slack the unload rule allows, or covered by a finer window). Both are kept for `UnloadDelay` seconds. |
 | `int32 RunVolumeOverlapCheck() const` | game | Structural duplicate test: resident chunks sharing volume with finer resident chunks. `none` is the healthy verdict; offenders print with their LOD, whether they are inside their own window, and whether they survive only on unload slack. |
 | `void RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | game | Shading-quality pass: stored vertex normal vs the area-weighted normal of the geometry that actually uses it (wound `Cross(P2 - P0, P1 - P0)`, the operand order that points *out* of the solid), dihedral-vs-normal-step over every mesh edge, count of lattice-aligned normals, plus the `slope census` (`Z<=0.5 / Z<=0.25 / Z<=0` of the stored normals) and a `NormalCheck memory` line. The census is a measurement of what the vegetation filter *would* reject — the vegetation pipeline is still not wired. |
@@ -102,6 +102,7 @@ Nothing in this block changes gameplay behaviour: it is the surface the console 
 | `void AddPendingViewMove(double DueTime, const FVector& Offset)` | game | Queues a move of the view target (the pawn or spectator the streaming anchor follows) for `StreamTick` to apply at `DueTime`. Every interesting streaming decision happens as the anchor crosses a chunk boundary, and a run started from a command line has no way to move a camera — this is how the travelling case gets measured. Console: `VoxelTerrain.AutoMoveView`. |
 | `void RunBenchEdit(float RadiusWorldUnits, int32 Iterations)` | game | Carves and fills a sphere brush next to the view target and reports where the time went, read back from `FTransvoxelMesher::GetPartialTimings()`. |
 | `void ScheduleBenchEdit(double DueTime, float RadiusWorldUnits, int32 Iterations)` | game | Defers `RunBenchEdit` to `DueTime` so the measurement is taken on a world that has streamed in instead of at startup, when nothing is resident. |
+| `void ScheduleQuit(double DueTime)` | game | Ends the session at `DueTime` (`StreamTick` calls `GEngine->Exec("Quit")` and logs `AutoQuit: ending the session, N resident chunks`). `-ExecCmds` fires once at startup, the tests it queues run a minute and a half later, and the process then ticks forever — without a finish line a headless regression run has to be killed by the clock and its verdict is lost. Console: `VoxelTerrain.AutoQuit <delaySec>`. |
 | `void DumpTransitionPatch(const FChunkKey& Key, int32 Face, int32 Cu0, int32 Cu1, int32 Cv0, int32 Cv1) const` | game | Prints what the transition layer of one chunk face sees for a window of its 64×64 transition cells: the nine full-resolution plane weights, the 9-bit case, the table class, the table's edge list, and the interpolated world position of every crossing. A crack reported by `RunWatertightCheck` can be replayed from this output in `Tools/tv_lod3.py`. |
 | `void DumpChunkCells(const FChunkKey& Key, int32 X0, int32 X1, int32 Y0, int32 Y1, int32 Z0, int32 Z1) const` | game | Same for a window of a chunk's regular cells. |
 
@@ -118,6 +119,8 @@ Nothing in this block changes gameplay behaviour: it is the surface the console 
 | `TickHandle`, `CollisionTickHandle` | `FTSTicker::FDelegateHandle` | The 0.16 s streaming and 0.33 s collision tickers. |
 | `CachedWindows` | `TArray<VoxelLOD::FLODWindow>` | The windows the streaming pass last built; the diagnostics ask their questions against the same windows. |
 | `ChunkTransitionMasks` | `TMap<FChunkKey, uint8>` | The transition mask each resident chunk was meshed with; a change forces a re-mesh. |
+| `SelfTestQuantumPerVoxel` | `int32` (default `1024`) | Vertex identity tolerance of the watertight check, in quantisation steps per LOD0 voxel; `VoxelTerrain.SelfTest` / `AutoSelfTest` set it from the console. |
+| `QuitDueTime` | `double` | Session end queued by `ScheduleQuit()`; negative means none queued. |
 | `PendingViewMoves` | `TArray<FPendingViewMove>` | Moves queued by `VoxelTerrain.AutoMoveView`, applied by `StreamTick` once `DueTime` has passed. |
 
 ### Editor-only vs packaged behaviour
@@ -275,22 +278,27 @@ public:
 
     // Full chunk (sweep over every regular cell of the padded grid) - used by streaming.
     // TransitionMask: one bit per face that has a finer resident neighbour; FineFaces: the
-    // high-resolution samples of those faces (nullptr at LOD0).
+    // high-resolution samples of those faces (nullptr at LOD0). ChunkOriginL0: this chunk's corner
+    // in the shared LOD0 lattice (VoxelLOD::L0OriginVector), folded into every vertex - Out is in
+    // the component's space, the caller must not add the chunk origin afterwards.
     static void GenerateRegular(const FVoxelChunkData& Chunk, float VoxelSize, int32 LOD,
                                uint8 TransitionMask, const VoxelLOD::FTransitionFaceData* FineFaces,
-                               const FVector3f& ChunkWorldOrigin, FVoxelMeshData& Out);
+                               const FIntVector& ChunkOriginL0, FVoxelMeshData& Out);
 
     // Transition slab covering face Face of a LOD > 0 chunk (Transvoxel 4.2 - 4.5). Appends to the
     // vertex pool GenerateRegular already filled, so the slab shares the chunk's vertices.
     static void GenerateTransitionFace(const FVoxelChunkData& Chunk,
                                       const VoxelLOD::FTransitionFaceData& FineFaces, int32 Face,
                                       uint8 TransitionMask, float VoxelSize, int32 LOD,
-                                      const FVector3f& ChunkWorldOrigin, FVoxelMeshData& Out);
+                                      const FIntVector& ChunkOriginL0, FVoxelMeshData& Out);
 
     // Only the cells inside [CellMin, CellMax] (chunk-local cell coordinates) - used after an edit.
     // Triangles outside the range are kept and the indices are remapped onto the kept vertices.
+    // ChunkWorldOrigin (cm) maps the stored world-space vertices back to cell indices; ChunkOriginL0
+    // puts the new crossings through the same arithmetic an untouched neighbour used for its half of
+    // the shared edge.
     static void GenerateRegularPartial(const FVoxelChunkData& Chunk, float VoxelSize,
-                                      const FVector3f& ChunkWorldOrigin,
+                                      const FVector3f& ChunkWorldOrigin, const FIntVector& ChunkOriginL0,
                                       const FIntVector& CellMin, const FIntVector& CellMax,
                                       FVoxelMeshData& InOut);
 
@@ -321,6 +329,15 @@ public:
 `GenerateTransitionFace` uses the transition tables for the faces of a `LOD > 0` chunk that has a
 finer resident neighbour, which is what makes multi-LOD chunk borders stitch (see
 `Troubleshooting_and_Limitations_en.md` §2.1 and `VoxelTerrain.SelfTest`).
+
+Positions out of all three calls are absolute in the component's own space. Every crossing is solved
+by `VoxelLOD::CrossingT` on endpoints that were lifted into the shared LOD0 lattice by
+`VoxelLOD::L0Global` with that chunk's `ChunkOriginL0`, then interpolated in double and scaled to cm
+by `VoxelLOD::LatticeLerp` with a single rounding to float. Meshing chunk-local coordinates and letting
+the caller add a float chunk offset afterwards was the second rounding: at the shipped 1/64-voxel
+tolerance both halves of a seam still landed in the same bin, but under the strict 1/1024 probe a
+coarse vertex and its fine twin ~740 m from the origin landed on opposite sides of a tolerance bin and
+read as a crack (Troubleshooting §2.1, `VoxelLODUtil.h` in §8 below).
 
 `GetPartialTimings()` is how the cost of an edit is attributed instead of guessed. The split that
 matters is `SweepMs` against `ShadingMs`: the sweep is proportional to the edited cell box, while the
@@ -372,3 +389,36 @@ TerrainComponent->ApplyEdit(HitLocation, 250.f, /*bIsAdd=*/false);
 | `Async(EAsyncExecution::ThreadPool, lambda)`, `AsyncTask(ENamedThreads::GameThread, lambda)` | `Runtime/Core/Public/Async/Async.h` | chunk generation |
 | `FMath::PerlinNoise1D/2D/3D`, `FMath::Clamp/Lerp/SmoothStep/IsNearlyEqual`, `HashCombine`, `FPlatformTime::Seconds` | `Runtime/Core/Public/Math/*.h`, `Runtime/Core/Public/HAL/PlatformTime.h` | noise, deterministic scatter, unload timing |
 | `APlayerController::IsInputKeyDown(FKey)`, `FKey`, `FCollisionQueryParams`, `FHitResult` | `Runtime/Engine/Classes/GameFramework/PlayerController.h`, `Runtime/InputCore/…`, `Runtime/Engine/Public/CollisionQueryParams.h` | editing |
+
+---
+
+## 8. Lattice arithmetic — `VoxelLODUtil.h` (`namespace VoxelLOD`)
+
+Pure arithmetic on the **LOD0 lattice**: every coordinate in this header is an integer number of LOD0
+voxels ("L0 units"), an LOD is a shift, and nothing in it touches a `FVector3f`, a chunk map or the
+component. It is the C++ mirror of `Tools/tv_lod3.py`, which meshes whole multi-LOD terrains with exact
+rational arithmetic; change a rule here and the simulator has to be re-run.
+
+The header opens with the seven **watertight rules** the mesher has to obey (a coarse chunk is dropped
+only when fully covered, a face gets a transition layer only when all four finer chunks across it are
+loaded, scaling is per lattice point and never per chunk or per axis, values on a transitioned plane
+come from the fine samples, a transition cell has 13 table corners but 9 independent samples,
+collapsed triangles are dropped). The functions below are those rules as code.
+
+| Function | What it answers |
+|---|---|
+| `Step(LOD)`, `CoveredBaseChunks(LOD)`, `ChunkWorldSize(LOD)`, `VoxelWorldSize(LOD)` | Sizes: a LOD L chunk holds 64 cells of edge `2^L` L0 voxels and covers `2^L` LOD0 chunks per axis; the last two give the same in cm. |
+| `AxisIndex/AxisBegin/AxisEnd(Key, Axis)`, `L0Origin(Key, Axis)`, `L0End(Key, Axis)`, `WorldOrigin(Key)` | Which L0 chunk range a chunk key addresses. A chunk key addresses its LOD, so a lattice position may only be compared with another chunk's after both are expressed in L0 units. |
+| `LatticeLocalL0(I, J, K, Mask, LOD, Out[3])` | Rule 4: the L0 position of a chunk-local coarse lattice index. A boundary point is moved inward onto the half-resolution plane only when **every** face meeting at it is transitioned; if any face there is shared with a same-LOD neighbour it keeps its primary position, which is what makes two chunks agree on that point. `LOD == 0` returns `I * S` unchanged. |
+| `TransitionWidthL0(LOD)` | Depth in L0 voxels of that inward move — `Step(LOD) >> 1`, i.e. one slab of one-cell-thick transition cells, which is also what lands the half-resolution face exactly on a coarse lattice plane. |
+| `CrossingT(int32 WA, int32 WB)` | The `t` at which the density between two lattice endpoints crosses zero: `-WA / (WB - WA)`, `WA` the solid (negative) side. An equal pair cannot cross and returns `0.5`, the degenerate case the zero-area filter then removes. **Every mesher path solves a crossing here and nowhere else.** |
+| `LatticeLerp(const double A[3], const double B[3], double T, double Scale = 1.0)` | `A + T * (B - A)` computed in double, `Scale` (pass `VoxelSize` for cm, `1.0` for a lattice position) applied inside the double, rounded to `float` exactly once. |
+| `L0OriginVector(const FChunkKey& Key)` → `FIntVector`, `L0Global(const int32 Local[3], const FIntVector& Origin, double Out[3])` | The chunk corner in the shared LOD0 lattice, and the lift of chunk-local L0 indices into it. Both mesher paths do this **before** interpolating, so a seam is evaluated as one double and rounded once. |
+| `FineFaceChunks(Key, Face, Out[4])`, `ComputeTransitionMask(Key, IsLoaded)`, `BuildFineFace(Key, Face, FineChunks, OutFaces)`, `PlaneWeight(Data, Lat, …)`, `FTransitionFaceData` / `FTransitionFineFace` | Which four finer chunks a coarse face needs, whether all four are resident (the mask bit), the 129×129 fine-lattice resampling of that face the mesher reads its boundary weights from, and the lookup of one plane sample from a coarse lattice index. |
+| `CoarseNeighbour(Key, Face, OutKey)`, `BuildLODWindows`, `CoverageAlignment`, `AlignWindowForCoverage`, `IsCoveredByFiner`, `FLODWindow`, `AxisAndSign`, `TangentAxes`, `FloorDiv/CeilDiv/AlignDown/AlignUp` | The streaming side: windows aligned to `2` in each LOD's own chunk units, the growth that keeps a coarse window a multiple of the finer one, coverage of a coarse chunk by finer windows, and the integer arithmetic those decisions need. Described with the streaming rules in `Architecture_and_Performance_en.md` §2. |
+
+Why `CrossingT` + `L0Global` are one rule and not two: two chunks meeting at an LOD seam hold the same
+world point as *different* chunk-local numbers, so sharing the solver is only half the job. Lifted into
+L0 units the endpoints are the same integers, the weights are the same `int8` values (rule 5: a
+transitioned plane is sampled from the fine chunk on both sides), and both sides therefore evaluate the
+same double and store the same float. Measured effect: Troubleshooting §2.1.

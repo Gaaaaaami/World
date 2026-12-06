@@ -1,9 +1,67 @@
 # Continue — VoxelTerrain multi-LOD Transvoxel
 
-Last updated: 2026-12-05 (latest session) — moving-camera streaming residue fixed, settled regression run
-all green, normals and LOD3 measured, docs updated, `Saved/Logs` archived.
+Last updated: 2026-12-06 (latest session) — crossings moved into the shared LOD0 lattice, the strict
+1/1024 probe is green, `VoxelTerrain.AutoQuit` exists, docs updated, code + docs committed.
 
-## 最新一轮 / Latest session digest (2026-12-05, streaming + normals + LOD3 + docs)
+## 最新一轮 / Latest session digest (2026-12-06 — 统一 crossing、严格探针转绿、AutoQuit)
+
+**状态**：插件在 UE5.8 下编译通过（`Result: Succeeded`，无新 warning）；出厂 `1/64` 回归与严格 `1/1024`
+探针**都全绿**；文档（en + ch 成对）已同步；本轮改动分两个 commit 入库（代码一个、文档一个）。
+
+**1. `Eps` 皮肤边距的单位错误（`RunWatertightCheck` 的 `OnSkin`）**
+`const double Eps = Quantum * 2.0` → `2.0 / Quantum`。`Quantum` 的单位是“每 cm 的量化步数”，所以
+`Quantum * 2` 在 1024 步/体素下是几百 cm 宽的一条带 —— 它把 LOD 皮层（粗/细接缝正好所在的位置）当成
+“区域切割边界”跳过了。现在它是两个量化步。检查日志里的 `skipped boundary edges` 因此才是真的边界。
+
+**2. 出厂 `1/64` 回归重跑（`Saved/Logs/World_epsfix2_64.log`）**
+```
+-ExecCmds="VoxelTerrain.AutoSelfTest 95 2 2 10 64, VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 185"
+  engine exited with status 0
+  Volume overlap: none (resident chunks=5324) -> RESULT CLEAN
+  LOD0 / LOD<=1 / LOD<=2 -> RESULT WATERTIGHT        (两轮都是，9 201 020 / 13 555 247 / 22 199 875 内部边)
+  NormalCheck: mean=0.000 deg, 100.00 % verts == 自己的 face 平均, 0 chunks never touched
+               -> RESULT NORMALS ARE GEOMETRY-TRUE
+  AutoQuit: ending the session, 5324 resident chunks
+```
+
+**3. 严格 `1/1024` 的 `cracks=4 / 48` —— 不是 Eps 造成的，已经修掉**
+先重跑确认（`World_epsfix_1024.log`）：cracks 仍然是 4（LOD≤1，1 个问题区块）/ 48（LOD≤2，9 个）。
+明细把性质说清楚了：同一条接缝边，LOD0 chunk `(11,−8,−3)` 存的是 `(74 104.3516, −51 200, −18 000)`，
+LOD1 chunk `(5,−5,−2)` 存的是 `(74 104.3438, …)` —— 差 0.0078 cm，在 ~740 m 处正好是 1 个 float ulp，
+而 1/1024 的量化格宽 0.0488 cm，于是两侧落到了格线两边。拓扑没错，是两次舍入。
+
+修法是“把 crossing 搬到共享的 LOD0 格点空间里去解”：
+- `VoxelLODUtil.h` 新增 `L0OriginVector(const FChunkKey&)` 与 `L0Global(const int32 Local[3], const FIntVector& Origin, double Out[3])`；
+- `GenerateRegular` / `GenerateTransitionFace` 的参数由 `const FVector3f& ChunkWorldOrigin` 改成
+  `const FIntVector& ChunkOriginL0`，`GenerateRegularPartial` 两个都要（cm 那个只留给把顶点映射回单元索引的过滤器）；
+- 两条路径都是：端点先 `L0Global` 抬进共享空间 → `CrossingT` → `LatticeLerp(..., VoxelSize)`，
+  只向 float 舍入一次、且是在最终量级上；网格输出的坐标已经是组件空间的绝对坐标；
+- `SpawnChunkAsyncTask` 里那个 `P += Offset` 循环删掉了（UV / Bounds 仍在那里算）。
+
+结果：`1/1024` 在 LOD0 / LOD≤1 / LOD≤2 全部 `RESULT WATERTIGHT`（9 201 072 / 13 555 326 / 22 199 935 内部边），
+而 `1/64` 的三个数字一位都没变 → 出厂几何无回归。`quantum 1024` 从此是一个可用的回归级别。
+
+**4. `VoxelTerrain.AutoQuit <seconds>`（默认 10）/ `ScheduleQuit(double)` / `QuitDueTime`**
+`-ExecCmds` 只在启动时执行一次，排定的检查一分半之后才跑，之后进程永远 tick —— 以前 headless 回归只能
+`taskkill`，结论也丢了。现在 `StreamTick` 在 `QuitDueTime` 调 `GEngine->Exec(GetWorld(), TEXT("Quit"))`
+（API 已对照 UE5.8 `Engine/Engine.h` 的 `UEngine::Exec(UWorld*, ...)` 核实）。回归脚本：
+`Tools/_scratch/uerun.sh "<ExecCmds>" <log 名> [秒]`，它会把引擎退出码写进 wrapper 文件。
+
+**5. 顺带收尾的三件小事**
+- `ProcessCollisionQueue` 上方写明了“碰撞只走 LOD0 key”是设计而不是遗漏（LOD>0 stub 渲染的是同一片地面，
+  给它物理体就是同一表面双重碰撞），并说明要让角色走在粗环上该怎么做。
+- 旧的 `VoxelTerrain.AutoSelfTest: no UVoxelTerrainComponent in the world.` 噪声：本轮四次运行
+  （`World_epsfix2_64` / `World_epsfix_1024` / `World_sharedspace_64` / `World_sharedspace_1024`）计数都是 0，
+  早先那批日志里的出现来自还没加 `IsValid && !IsTemplate() && GetWorld() == World` 过滤的年代。已关闭。
+- `Tools/__pycache__/` 进 `.gitignore`（根目录那个 4.3 MB 的 `pi-session-*.html` 会话导出保留在原处，
+  已被 git 忽略 —— 它是上一轮明确决定“忽略但留着”的产物）。
+
+**仍然在容差下面的东西（下一轮的候选，不是 bug）**
+crossing 参数是从两端权重解出来的：同一条边从另一端算的是 `-WB/(WA-WB)` 而不是 `-WA/(WB-WA)`，两者差约
+一个 ulp 的 `t`（~1e-6 cm，比 1/1024 的 0.0488 cm 小四个数量级）。要再把探针收紧一档，就得把 crossing 写成
+与方向无关的加权平均 `(WB·PA − WA·PB) / (WB − WA)`（IEEE 的减法与除法对符号反对称，所以那样写两端必然逐位相同）。
+
+## 上一轮 / Previous session digest (2026-12-05, streaming + normals + LOD3 + docs)
 
 **状态**：静止与移动两种场景都跑绿；法线源、编辑代价、LOD3 三件事有实测结论；中英文档已按新基线更新；
 `Saved/Logs` 里的迭代快照已归档到 `Saved/Logs/_archive/`。**改动尚未 commit。**
@@ -357,6 +415,8 @@ LOD2 chunk (2,-1,-3) tri 4815 : (67000,-1969.0469,-51200) - (67200,-1951.8066,-5
 That means the two mesher paths re-derive the same crossing through different arithmetic and do not
 agree bit-for-bit. Cosmetic for now, but worth unifying later (one shared interpolation helper in
 `TransvoxelMesher.cpp` / `TransvoxelTransition.cpp`, evaluated in double from the same two weights).
+**Done on 2026-12-06 — and the unification was not enough by itself: the endpoints had to be lifted into
+the shared LOD0 lattice as well. See the latest session digest for the measured before/after.**
 
 The 6 real ones all sit on **window outer bounds** (`X = -51200` = LOD0 window Lo, `Z = -51200` and
 `Y = 102400` = LOD1 window bounds) and they are the same shape every time: one side bridges a span
@@ -492,9 +552,9 @@ any smooth terrain.
 3. ~~Mask staleness report~~ done as an action rather than a report: `StreamTick` recomputes
    `TransitionMaskFor(Key)` over the resident set and re-queues every chunk whose stored
    `ChunkTransitionMasks` value differs.
-4. Fix the stray `VoxelTerrain.AutoSelfTest: no ... in the world.` warning: it still prints from the
-   old wording after the loop, and the exec command appears to run against a world where the
-   component is not present (the auto path itself works) — **still open**, cosmetic.
+4. ~~Fix the stray `VoxelTerrain.AutoSelfTest: no ... in the world.` warning~~ **closed 2026-12-06**:
+   every component command now filters `IsValid && !IsTemplate() && GetWorld() == World`, and the four runs
+   of this session log that string 0 times. It survives only in the archived early-December logs.
 
 ## What is still to do (next session)
 
@@ -503,19 +563,26 @@ any smooth terrain.
    `World_moving_stress_fix.log`). Still worth doing by eye in the editor: compare `StreamingMaxLOD = 0`
    against `2`, and `NormalSource 0` against `1`, for visual seams (the watertight test proves topology,
    not shading).
-2. Unify the two interpolation paths (see the float note above): one shared double-precision helper
+2. ~~Unify the two interpolation paths (see the float note above): one shared double-precision helper
    for "crossing between two weights", used by `TransvoxelMesher.cpp` and `TransvoxelTransition.cpp`,
-   so the two sides agree bit-for-bit instead of to 1e-3 cm. Not required for watertightness at
-   tolerance 1/64 voxel, but it removes the noise margin that hid this bug.
-3. Optional: expose the transition width as a property (half / cell-1 / zero all validate).
-4. Optional: LOD>0 collision is still off by design — `ProcessCollisionQueue` only walks LOD0
-   keys. Fine for terrain the player never touches, but worth a comment or a guard.
+   so the two sides agree bit-for-bit instead of to 1e-3 cm.~~ **Done (2026-12-06)**, and it turned out the
+   helper was only half of it: `VoxelLOD::CrossingT` + `LatticeLerp` were already shared, but each path was
+   feeding them chunk-local endpoints and the caller then added a float offset. Lifting the endpoints into
+   the shared LOD0 lattice (`L0OriginVector` / `L0Global`) is what made `quantum 1024` pass. See the latest
+   session digest.
+3. Optional: expose the transition width as a property (half / cell-1 / zero all validate). Still open; the
+   only code seam is `VoxelLOD::TransitionWidthL0(LOD)`, which `LatticeLocalL0` and the slab both read, so a
+   mode would have to stay identical on both sides of a seam or watertightness is gone.
+4. ~~Optional: LOD>0 collision is still off by design — `ProcessCollisionQueue` only walks LOD0
+   keys. Fine for terrain the player never touches, but worth a comment or a guard.~~ **Done (2026-12-06)**:
+   the reason is now written above `ProcessCollisionQueue` and at the LOD0 key loop.
 5. ~~Delete `Tools/dbg*.py` and the scratch files …~~ done, by archiving instead of deleting:
    `Tools/_scratch/` (47 files: `dbg*.py`, `_new_*.txt`, `_selftest_v2.txt`, `build*.txt`,
    `run_*_stdout.txt`, `_patch_component.py`, `patch_streaming_tests.py`, `editor_*.log`) and
    `Tools/_reference/` (7 paper-text extracts); `Tools/` top level now keeps only the simulator
    suites and analysis scripts (`tv_*.py`, `derive_bits.py`) that `Continue.md` and the docs refer to.
-   Still open: nothing from the last two sessions is committed yet.
+   ~~Still open: nothing from the last two sessions is committed yet.~~ Committed on 2026-12-06 as two
+   commits (mesher/streaming code + diagnostics, then documentation).
 6. `Saved/Logs` cleanup — done: the iteration snapshots now live in `Saved/Logs/_archive/` (18 files);
    kept at top level are the six named ones (`World_aligned_default`, `World_aligned_odd_radius`,
    `World_streaming_notsettled`, `World_final_clean`, `World_mode0_geometrytrue_broken`,
@@ -566,8 +633,12 @@ cd D:/Work/World/Tools && python tv_lod_fuzz.py      # random multi-LOD fields, 
 "D:/Program Files/Epic Games/Engine/UE_5.8/Engine/Build/BatchFiles/Build.bat" WorldEditor Win64 Development -Project="D:/Work/World/World.uproject" -WaitMutex
 
 # in-engine watertight check (console, after streaming has settled)
-VoxelTerrain.SelfTest
-VoxelTerrain.AutoSelfTest 85 1 2 10 64   # delay runs maxLod detailEdges quantum
+VoxelTerrain.SelfTest                      # [maxLod] [quantum]
+VoxelTerrain.AutoSelfTest 95 2 2 10 64     # delay runs maxLod detailEdges quantum
+
+# scripted headless regression (wrapper logs the exit code; AutoQuit is what ends it)
+bash Tools/_scratch/uerun.sh "VoxelTerrain.AutoSelfTest 95 2 2 10 64, VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 185" World_sharedspace_64 320
+bash Tools/_scratch/uerun.sh "VoxelTerrain.AutoSelfTest 95 1 2 10 1024, VoxelTerrain.AutoQuit 165" World_sharedspace_1024 300
 
 # dump what the mesher itself sees (queue with Auto* so it runs after the self-test)
 VoxelTerrain.AutoDumpPatch  -5 -4 0 1 1 62 63 9 11        # x y z lod face u0 u1 v0 v1

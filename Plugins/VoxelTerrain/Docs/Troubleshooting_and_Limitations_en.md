@@ -129,11 +129,36 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   cells of that chunk take their corner weights from the fine chunk (`FineFaces`). A coarse chunk is
   not meshed at all until the fine neighbours that set its mask are resident (`BuildChunkMeshJob`
   returns false and the request is retried on the next tick).
-* `VoxelTerrain.SelfTest [maxLod]` checks the result edge by edge (a shared edge carries the same
+* `VoxelTerrain.SelfTest [maxLod] [quantum]` checks the result edge by edge (a shared edge carries the same
   number of triangles, chunk borders agree on vertex positions within `SelfTestQuantumPerVoxel`,
   winding is consistent). A settled shipped-build measurement with 646 / 347 / 529 non-empty chunks
   resident at LOD0 / LOD1 / LOD2 reported 22 199 875 internal edges and `RESULT WATERTIGHT` at LOD≤2,
   with `Volume overlap: none → RESULT CLEAN`.
+* Where a crossing is computed is part of the watertight contract. `VoxelLOD::CrossingT` solves the density
+  crossing, `VoxelLOD::LatticeLerp` interpolates and scales it, and both mesher paths feed them endpoints
+  already lifted into the shared LOD0 lattice (`VoxelLOD::L0OriginVector` + `L0Global`,
+  `C++_API_Reference_en.md` §8): the chunk origin goes in *before* the interpolation and the value is
+  rounded to float once, at its final magnitude. Before that, each path interpolated chunk-local and the
+  streaming task added a float chunk offset afterwards — a second rounding. At the shipped 1/64-voxel
+  tolerance nothing moved at all (9 201 020 / 13 555 247 / 22 199 875 internal edges before and after, both
+  `RESULT WATERTIGHT`), which is what made the residue invisible; the strict 1/1024-voxel probe found
+  `cracks=4` at LOD≤1 (1 problem chunk) and `cracks=48` at LOD≤2 (9 problem chunks) around
+  (74 100, −51 200, −18 000): chunk (11,−8,−3) LOD0 stored the crossing of a seam edge as
+  (74 104.3516, −51 200.0000, −18 000.0000) while chunk (5,−5,−2) LOD1 stored that very crossing as
+  (74 104.3438, …) — 0.0078 cm apart, one float ulp at that magnitude and enough to land on opposite sides of
+  a 0.0488 cm quantum boundary. A tolerance artefact, not a topology fault, and one that made the strict
+  level unusable. With the shared
+  lattice space the same world is `RESULT WATERTIGHT` at LOD0 / LOD≤1 / LOD≤2 under the strict probe
+  (9 201 072 / 13 555 326 / 22 199 935 internal edges), so `quantum 1024` is now a regression level and not
+  a known failure. Still sitting under the quantum: the crossing parameter is solved from the two endpoint
+  weights, so the same edge walked from the other end evaluates `-WB/(WA-WB)` instead of `-WA/(WB-WA)`, and
+  those differ by about an ulp of `t` — ~1e-6 cm, four orders below the 1/1024 quantum. A probe stricter than
+  that would want the crossing written as the direction-symmetric weighted average
+  `(WB·PA − WA·PB) / (WB − WA)` instead of `PA + t·(PB − PA)`.
+* The check's own skin filter had a unit error worth knowing when reading a `skipped boundary edges` count:
+  the band around the region corner that is treated as a cut boundary rather than a crack was
+  `Quantum * 2` — at 1024 steps per voxel that is hundreds of cm wide, wide enough to swallow the LOD skin,
+  which is exactly where a coarse/fine seam lives. It is now two quantisation steps (`2.0 / Quantum`).
 * The seam bug that used to make this unreliable is fixed. Windows were snapped only to 2 in their own
   units, so an odd bound cut an LOD1 / LOD2 chunk in half: a half-covered coarse chunk is not
   "covered", so it stayed resident and meshed the same surface its finer children meshed. A run in that

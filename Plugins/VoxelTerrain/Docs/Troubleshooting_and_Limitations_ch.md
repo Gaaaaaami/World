@@ -115,10 +115,28 @@ LOD≤2 都是 `RESULT WATERTIGHT`。
 * transition 单元**确实会生成**：对于有更细常驻邻居的 `LOD > 0` 区块，`FTransvoxelMesher::GenerateTransitionFace`
   会在它的每个面上执行（`TransitionMaskFor`），并且该区块的边界单元会从细区块取得角权重（`FineFaces`）。
   在负责设置掩码的细邻居常驻之前，粗区块根本不会被网格化（`BuildChunkMeshJob` 返回 false，下一拍重试）。
-* `VoxelTerrain.SelfTest [maxLod]` 逐边检查结果（公共边两侧的三角形数一致、区块边界上的顶点位置在
+* `VoxelTerrain.SelfTest [maxLod] [quantum]` 逐边检查结果（公共边两侧的三角形数一致、区块边界上的顶点位置在
   `SelfTestQuantumPerVoxel` 内一致、绕序一致）。一次已稳定的发布构建实测常驻 646 / 347 / 529 个非空区块
   （LOD0 / LOD1 / LOD2），LOD≤2 共 22 199 875 条内部边，结果 `RESULT WATERTIGHT`，并且
   `Volume overlap: none → RESULT CLEAN`。
+* crossing 算在哪里，本身就是水密契约的一部分。`VoxelLOD::CrossingT` 求解密度穿越，`VoxelLOD::LatticeLerp`
+  插值并缩放，而两条网格化路径送给它们的端点都已经抬进共享的 LOD0 格点空间（`VoxelLOD::L0OriginVector` +
+  `L0Global`，见 `C++_API_Reference_ch.md` §8）：区块原点是在插值*之前*进去的，结果只向 float 舍入一次，
+  而且是在它的最终量级上。以前每条路径按区块局部坐标插值，然后由流送任务在后面加上一个 float 区块偏移 ——
+  那是第二次舍入。在出厂的 1/64 体素容差下什么都没变（前后都是 9 201 020 / 13 555 247 / 22 199 875 条内部边，
+  都是 `RESULT WATERTIGHT`），这正是残留看不出来的原因；严格的 1/1024 体素探针在 LOD≤1 报了 `cracks=4`
+  （1 个问题区块）、在 LOD≤2 报了 `cracks=48`（9 个问题区块），位置在 (74 100, −51 200, −18 000) 附近：
+  区块 (11,−8,−3) LOD0 把一条接缝边的 crossing 存成 (74 104.3516, −51 200.0000, −18 000.0000)，而区块
+  (5,−5,−2) LOD1 把同一个 crossing 存成 (74 104.3438, …) —— 相差 0.0078 cm，在那个量级上就是一个 float ulp，
+  足够落到 0.0488 cm 量化格线的两侧。那是容差伪像，不是拓扑缺陷，但它让严格级别变得不可用。改用共享格点
+  空间后，同一个世界在严格探针下于 LOD0 / LOD≤1 / LOD≤2 都是 `RESULT WATERTIGHT`（9 201 072 / 13 555 326 /
+  22 199 935 条内部边），于是 `quantum 1024` 现在是一个回归级别，而不是一个已知失败项。仍藏在容差下面的东西：
+  crossing 参数是从两个端点权重解出来的，所以同一条边从另一端走过来时算的是 `-WB/(WA-WB)` 而不是
+  `-WA/(WB-WA)`，两者差大约一个 ulp 的 `t` —— 约 1e-6 cm，比 1/1024 的容差小四个数量级。要比这更严的探针，
+  就得把 crossing 写成与方向无关的加权平均 `(WB·PA − WA·PB) / (WB − WA)`，而不是 `PA + t·(PB − PA)`。
+* 检查自己的 skin 过滤器有一个是量纲错误，读 `skipped boundary edges` 时值得知道：把区域角点附近一圈当作
+  “采样区域的切割边界”而不是裂缝的那条带，宽度以前写的是 `Quantum * 2` —— 在每体素 1024 步下那是几百 cm，
+  宽到会把 LOD 皮层吞进去，而那恰恰是粗/细接缝所在的位置。现在它是两个量化步（`2.0 / Quantum`）。
 * 以前不可靠的那个接缝 bug 已修复。窗口过去只在自己单位下对齐到 2，因此一个奇数边界会把一个 LOD1 / LOD2
   区块剖成两半：半覆盖的粗区块并不算“被覆盖”，于是它继续常驻并网格化它的更细子区块也覆盖的那个表面。
   处于这种状态的运行（常驻 5 379 个区块）报了 `fully redundant=169, partially overlapped=201`、370 个被更细

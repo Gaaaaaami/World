@@ -154,9 +154,10 @@ ApplyEdit() ──► SDF stamp into ChunkVoxelData (+ halo into 26 neighbours) 
 | 结论 | `NORMALS DO NOT MATCH GEOMETRY` | `NORMALS ARE GEOMETRY-TRUE` |
 
 `0` 那一列就是发布的回归运行：在默认半径下用 `-ExecCmds="VoxelTerrain.AutoSelfTest 95 2 2 10 64,
-VoxelTerrain.AutoNormalCheck 2 8"`，同一次运行还报了 `Volume overlap: none → RESULT CLEAN`、在 LOD0 /
-LOD≤1 / LOD≤2 都是 `RESULT WATERTIGHT`，以及 `NormalCheck memory: resident meshes=5324 verts=7651024
-used 7.00 GiB physical, peak 11.52 GiB virtual`。
+VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 185"` —— 最后那条命令就是这次运行能被脚本化、
+而不必从外面干掉的原因（Configuration_Reference_ch.md §8）——同一次运行还报了 `Volume overlap: none →
+RESULT CLEAN`、在 LOD0 / LOD≤1 / LOD≤2 都是 `RESULT WATERTIGHT`，以及 `NormalCheck memory:
+resident meshes=5324 verts=7651024 used 6.97 GiB physical, peak 11.53 GiB virtual`。
 
 然后故意用同样的方式测了 `1`（`ApplyFlatFaceNormals`），因为它正是那个看起来很便宜、其实不便宜的选项。
 几何完全不变——三角形数相同、内部边数相同、`RESULT WATERTIGHT` 也相同——但每个三角形拿到属于自己的三个

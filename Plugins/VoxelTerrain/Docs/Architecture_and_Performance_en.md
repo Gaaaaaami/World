@@ -176,9 +176,10 @@ different resident sets (meshing speed differs), so the ratios matter more than 
 | verdict | `NORMALS DO NOT MATCH GEOMETRY` | `NORMALS ARE GEOMETRY-TRUE` |
 
 The `0` column is the shipped regression run, `-ExecCmds="VoxelTerrain.AutoSelfTest 95 2 2 10 64,
-VoxelTerrain.AutoNormalCheck 2 8"` at the default radii, which on the same run reported
-`Volume overlap: none → RESULT CLEAN`, `RESULT WATERTIGHT` at LOD0 / LOD≤1 / LOD≤2 and
-`NormalCheck memory: resident meshes=5324 verts=7651024 used 7.00 GiB physical, peak 11.52 GiB virtual`.
+VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 185"` at the default radii — the last command is what
+lets that run be scripted instead of killed from outside (Configuration_Reference_en.md §8) — which on the
+same run reported `Volume overlap: none → RESULT CLEAN`, `RESULT WATERTIGHT` at LOD0 / LOD≤1 / LOD≤2 and
+`NormalCheck memory: resident meshes=5324 verts=7651024 used 6.97 GiB physical, peak 11.53 GiB virtual`.
 
 `1` (`ApplyFlatFaceNormals`) was then measured on purpose, because it is the option that looks free and is
 not. The geometry is untouched — same triangle counts, same internal edge counts, same `RESULT WATERTIGHT`

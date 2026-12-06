@@ -90,7 +90,7 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | 签名 | 线程 | 说明 |
 |---|---|---|
 | `int32 SelfTestWatertight() const` | 游戏 | `UFUNCTION(BlueprintCallable, Category = "Voxel\|Debug")`。对全部常驻区块网格做流形 / 水密检查 —— 与 `Tools/tv_lod3.py` 离线跑的是同一个测试，返回问题边数（0 = 水密）。控制台：`VoxelTerrain.SelfTest`。 |
-| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 同一检查，只限 `LOD <= MaxLODToCheck` 的区块。边键是 32 位、区域相对的，表按 `EstimatedEdges` 估算预留；装不下时输出一个明确结论而不是死在分配里。当未稳定数量能解释时，`BROKEN` 会被标成 `(STREAMING NOT SETTLED)`。 |
+| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 同一检查，只限 `LOD <= MaxLODToCheck` 的区块。边键是 32 位、区域相对的，表按 `EstimatedEdges` 估算预留；装不下时输出一个明确结论而不是死在分配里。当未稳定数量能解释时，`BROKEN` 会被标成 `(STREAMING NOT SETTLED)`。顶点是否算同一个点由 `SelfTestQuantumPerVoxel` 决定（每个 LOD0 体素的量化步数：默认 1024 就是 1/1024 个 50 cm 体素 ≈ 0.049 cm，即严格探针；`64` ≈ 0.78 cm 是回归命令用的出厂容差）。 |
 | `int64 CountUnsettledChunks(int32 MaxLODToCheck, int64 OutMissing[VoxelLOD::MaxLOD + 1] = nullptr, int64 OutPendingUnload[VoxelLOD::MaxLOD + 1] = nullptr) const` | 游戏 | 以区块数衡量常驻集离“已稳定”还差多少：`Missing` 窗口格（未常驻、未请求、未被更细窗口覆盖）与 `PendingUnload` 常驻（在自己窗口之外再加卸载规则允许的那 1 格 slack，或已被更细窗口覆盖）。两者都按 `UnloadDelay` 保留若干秒。 |
 | `int32 RunVolumeOverlapCheck() const` | 游戏 | 结构性重叠检查：常驻区块与更细的常驻区块共享体积。健康结论是 `none`；违规项会带出它的 LOD、是否在自己的窗口内、以及是否只靠卸载 slack 活着。 |
 | `void RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 着色质量测量：存储的顶点法线 vs 真正使用它的几何的面积加权法线（绕序为 `Cross(P2 - P0, P1 - P0)`，即指向实体**外侧**的那个顺序）、逐边的二面角与法线跳变对比、格点对齐法线计数，另加 `slope census`（存储法线的 `Z<=0.5 / Z<=0.25 / Z<=0`）与一行 `NormalCheck memory`。slope census 只是测量植被过滤器*将来*会剔除多少，植被管线仍未接线。 |
@@ -101,6 +101,7 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `void AddPendingViewMove(double DueTime, const FVector& Offset)` | 游戏 | 为 `StreamTick` 排一个在 `DueTime` 执行的视角目标移动（即流送锚点跟随的那个 pawn / 观察者）。所有值得关注的流送判定都发生在锚点跨过区块边界的那一刻，而从命令行启动的运行没法移动相机 —— 这就是行走情形能被测出来的方式。控制台：`VoxelTerrain.AutoMoveView`。 |
 | `void RunBenchEdit(float RadiusWorldUnits, int32 Iterations)` | 游戏 | 在视角目标旁边刻挖并回填一个球形笔刷，并报告时间去了哪里 —— 数据从 `FTransvoxelMesher::GetPartialTimings()` 读回。 |
 | `void ScheduleBenchEdit(double DueTime, float RadiusWorldUnits, int32 Iterations)` | 游戏 | 把 `RunBenchEdit` 推迟到 `DueTime`，以便测量跑在一个已经流送好的世界上，而不是跑在还没有任何区块常驻的启动阶段。 |
+| `void ScheduleQuit(double DueTime)` | 游戏 | 在 `DueTime` 结束这次会话（`StreamTick` 调 `GEngine->Exec("Quit")`，并日志 `AutoQuit: ending the session, N resident chunks`）。`-ExecCmds` 只在启动时执行一次，它排下的检查一分半之后才跑，然后进程就一直 tick —— 没有终点线，headless 回归运行只能靠外部计时干掉，结论也就丢了。控制台：`VoxelTerrain.AutoQuit <delaySec>`。 |
 | `void DumpTransitionPatch(const FChunkKey& Key, int32 Face, int32 Cu0, int32 Cu1, int32 Cv0, int32 Cv1) const` | 游戏 | 打印某个区块面的 transition 层对它 64×64 个 transition 单元里一段窗口所看到的东西：9 个全分辨率平面权重、9 位 case、表类别、表的边列表，以及每个 crossing 插值出的世界坐标。`RunWatertightCheck` 报出的一条裂缝可以用这份输出在 `Tools/tv_lod3.py` 里复现。 |
 | `void DumpChunkCells(const FChunkKey& Key, int32 X0, int32 X1, int32 Y0, int32 Y1, int32 Z0, int32 Z1) const` | 游戏 | 同样针对某区块 regular 单元的一段窗口。 |
 
@@ -117,6 +118,8 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `TickHandle`、`CollisionTickHandle` | `FTSTicker::FDelegateHandle` | 0.16 秒流送 / 0.33 秒碰撞两个 ticker。 |
 | `CachedWindows` | `TArray<VoxelLOD::FLODWindow>` | 流送上一轮构建的窗口；诊断用的就是同一批窗口。 |
 | `ChunkTransitionMasks` | `TMap<FChunkKey, uint8>` | 每个常驻区块当初网格化用的 transition mask；mask 变化会强制重建。 |
+| `SelfTestQuantumPerVoxel` | `int32`（默认 `1024`） | 水密检查的顶点同一性容差，单位是每个 LOD0 体素的量化步数；`VoxelTerrain.SelfTest` / `AutoSelfTest` 从控制台设置它。 |
+| `QuitDueTime` | `double` | `ScheduleQuit()` 排下的会话结束时刻；负数表示没有。 |
 | `PendingViewMoves` | `TArray<FPendingViewMove>` | `VoxelTerrain.AutoMoveView` 排入的移动，`DueTime` 到期后由 `StreamTick` 执行。 |
 
 ### 仅编辑器 / 仅打包 的行为差异
@@ -273,22 +276,27 @@ public:
 
     // Full chunk (sweep over every regular cell of the padded grid) - used by streaming.
     // TransitionMask: one bit per face that has a finer resident neighbour; FineFaces: the
-    // high-resolution samples of those faces (nullptr at LOD0).
+    // high-resolution samples of those faces (nullptr at LOD0). ChunkOriginL0: this chunk's corner
+    // in the shared LOD0 lattice (VoxelLOD::L0OriginVector), folded into every vertex - Out is in
+    // the component's space, the caller must not add the chunk origin afterwards.
     static void GenerateRegular(const FVoxelChunkData& Chunk, float VoxelSize, int32 LOD,
                                uint8 TransitionMask, const VoxelLOD::FTransitionFaceData* FineFaces,
-                               const FVector3f& ChunkWorldOrigin, FVoxelMeshData& Out);
+                               const FIntVector& ChunkOriginL0, FVoxelMeshData& Out);
 
     // Transition slab covering face Face of a LOD > 0 chunk (Transvoxel 4.2 - 4.5). Appends to the
     // vertex pool GenerateRegular already filled, so the slab shares the chunk's vertices.
     static void GenerateTransitionFace(const FVoxelChunkData& Chunk,
                                       const VoxelLOD::FTransitionFaceData& FineFaces, int32 Face,
                                       uint8 TransitionMask, float VoxelSize, int32 LOD,
-                                      const FVector3f& ChunkWorldOrigin, FVoxelMeshData& Out);
+                                      const FIntVector& ChunkOriginL0, FVoxelMeshData& Out);
 
     // Only the cells inside [CellMin, CellMax] (chunk-local cell coordinates) - used after an edit.
     // Triangles outside the range are kept and the indices are remapped onto the kept vertices.
+    // ChunkWorldOrigin (cm) maps the stored world-space vertices back to cell indices; ChunkOriginL0
+    // puts the new crossings through the same arithmetic an untouched neighbour used for its half of
+    // the shared edge.
     static void GenerateRegularPartial(const FVoxelChunkData& Chunk, float VoxelSize,
-                                      const FVector3f& ChunkWorldOrigin,
+                                      const FVector3f& ChunkWorldOrigin, const FIntVector& ChunkOriginL0,
                                       const FIntVector& CellMin, const FIntVector& CellMax,
                                       FVoxelMeshData& InOut);
 
@@ -318,6 +326,13 @@ public:
 `GenerateRegular` / `GenerateRegularPartial` 使用 Transvoxel 的 regular 单元表，而
 `GenerateTransitionFace` 对有细常驻邻居的 `LOD > 0` 区块使用 transition 单元表 —— 这正是多 LOD 区块边界能
 无缝衔接的原因（见 `Troubleshooting_and_Limitations_ch.md` §2.1 与 `VoxelTerrain.SelfTest`）。
+
+三个函数输出的坐标都是组件自身空间里的绝对坐标。每个 crossing 都由 `VoxelLOD::CrossingT` 求解，它的
+端点先用该区块的 `ChunkOriginL0` 经 `VoxelLOD::L0Global` 抬进共享的 LOD0 格点空间，再由
+`VoxelLOD::LatticeLerp` 在 double 里插值、缩放到 cm，并只做一次到 float 的舍入。以前是先按区块局部
+坐标网格化、再由调用方加上一个 float 区块偏移 —— 那是第二次舍入：在出厂的 1/64 体素容差下接缝两侧仍
+落进同一个量化格，但在严格的 1/1024 探针下，距原点约 740 m 处一个粗区块顶点与它的细区块孪生顶点会落在
+容差格线的两侧，读出来就是一条裂缝（Troubleshooting §2.1，以及下面 §8 的 `VoxelLODUtil.h`）。
 
 `GetPartialTimings()` 是把编辑代价归因而不是猜测的办法。真正要紧的拆分是 `SweepMs` 对 `ShadingMs`：
 扫描正比于被编辑的单元盒，而着色那一趟正比于整个区块网格 —— 因为局部重建已经删掉了三角形，它留下的
@@ -366,3 +381,33 @@ TerrainComponent->ApplyEdit(HitLocation, 250.f, /*bIsAdd=*/false);
 | `Async(EAsyncExecution::ThreadPool, lambda)`、`AsyncTask(ENamedThreads::GameThread, lambda)` | `Runtime/Core/Public/Async/Async.h` | 区块生成 |
 | `FMath::PerlinNoise1D/2D/3D`、`FMath::Clamp/Lerp/SmoothStep/IsNearlyEqual`、`HashCombine`、`FPlatformTime::Seconds` | `Runtime/Core/Public/Math/*.h`、`Runtime/Core/Public/HAL/PlatformTime.h` | 噪声、确定性散布、卸载计时 |
 | `APlayerController::IsInputKeyDown(FKey)`、`FKey`、`FCollisionQueryParams`、`FHitResult` | `Runtime/Engine/Classes/GameFramework/PlayerController.h`、`Runtime/InputCore/…`、`Runtime/Engine/Public/CollisionQueryParams.h` | 编辑 |
+
+---
+
+## 8. 格点算术 —— `VoxelLODUtil.h`（`namespace VoxelLOD`）
+
+这个头文件里全是关于 **LOD0 格点空间**的纯算术：每一个坐标都是「多少个 LOD0 体素」的整数（"L0 units"），
+一个 LOD 就是一次位移，里面没有任何函数碰 `FVector3f`、区块映射或组件。它是 `Tools/tv_lod3.py` 的 C++
+镜像 —— 那个模拟器用精确有理算术网格化整片多 LOD 地形；在这里改一条规则，就得重跑一次模拟器。
+
+头文件开头列着网格化必须遵守的七条 **水密规则**（粗区块只有在被更细窗口完全覆盖时才丢弃；一个面只有当
+它对面四个更细区块都常驻时才有 transition 层；缩放是按格点做的、绝不按区块或按轴；transition 平面上的值
+取自细区块采样；一个 transition 单元有 13 个表角但只有 9 个独立采样；退化零面积三角形被丢弃）。下面的函数
+就是这些规则的代码化。
+
+| 函数 | 回答什么问题 |
+|---|---|
+| `Step(LOD)`、`CoveredBaseChunks(LOD)`、`ChunkWorldSize(LOD)`、`VoxelWorldSize(LOD)` | 尺寸：一个 LOD L 区块装 64 个边长为 `2^L` 个 L0 体素的单元，每轴覆盖 `2^L` 个 LOD0 区块；后两个给的是 cm。 |
+| `AxisIndex/AxisBegin/AxisEnd(Key, Axis)`、`L0Origin(Key, Axis)`、`L0End(Key, Axis)`、`WorldOrigin(Key)` | 一个区块 key 寻址哪一段 L0 区块区间。key 寻址的是它自己的 LOD，所以一个格点坐标只有在双方都换算成 L0 单位之后才能和另一个区块的比较。 |
+| `LatticeLocalL0(I, J, K, Mask, LOD, Out[3])` | 规则 4：区块局部粗格点索引的 L0 位置。边界点只有当**所有**经过它的面都被 transition 时才向内挪到半分辨率平面上；只要有一个面是与同 LOD 邻居共享的，它就保持主位置 —— 这正是两个区块在这些点上达成一致的原因。`LOD == 0` 时原样返回 `I * S`。 |
+| `TransitionWidthL0(LOD)` | 这次向内挪动的 L0 深度 —— `Step(LOD) >> 1`，即一层一个单元厚的 transition 板；这也正是让半分辨率面正好落在粗格点平面上的那个量。 |
+| `CrossingT(int32 WA, int32 WB)` | 密度在两个格点端点之间穿过零时的 `t`：`-WA / (WB - WA)`，`WA` 是实体（负）那一侧。权重相等的一对不可能穿越，返回 `0.5`，即零面积过滤器随后会移除的退化情形。**每条网格化路径都在这里、而不是在别处求解 crossing。** |
+| `LatticeLerp(const double A[3], const double B[3], double T, double Scale = 1.0)` | 在 double 里算 `A + T * (B - A)`，`Scale`（要 cm 就传 `VoxelSize`，要格点位置就传 `1.0`）也在 double 里施加，并且只舍入到 `float` 一次。 |
+| `L0OriginVector(const FChunkKey& Key)` → `FIntVector`、`L0Global(const int32 Local[3], const FIntVector& Origin, double Out[3])` | 区块角点在共享 LOD0 格点空间里的位置，以及把区块局部的 L0 索引抬进那个空间。两条网格化路径都在插值**之前**做这件事，于是一条接缝被算成一个 double、只舍入一次。 |
+| `FineFaceChunks(Key, Face, Out[4])`、`ComputeTransitionMask(Key, IsLoaded)`、`BuildFineFace(Key, Face, Fine[4], Out)`、`PlaneWeight(Data, Lat, Mask, LOD, OutWeight)`、`FTransitionFaceData` / `FTransitionFineFace` | 一个粗面需要哪四个更细的区块、这四个是否都常驻（即那个 mask 位）、网格化从哪儿读边界权重（那张 129×129 的细格点重采样），以及从一个粗格点索引取出一个平面样本。 |
+| `CoarseNeighbour(Key, Face, OutKey)`、`BuildLODWindows`、`CoverageAlignment`、`AlignWindowForCoverage`、`IsCoveredByFiner`、`FLODWindow`、`AxisAndSign`、`TangentAxes`、`FloorDiv/CeilDiv/AlignDown/AlignUp` | 流送那一侧：窗口在每个 LOD 自己的区块单位里对齐到 `2`、保持粗窗口是细窗口整数倍的 Growth、一个粗区块是否被更细窗口覆盖，以及这些判定需要的整数算术。与流送规则一起写在 `Architecture_and_Performance_ch.md` §2。 |
+
+为什么 `CrossingT` 与 `L0Global` 是一条规则而不是两条：在一条 LOD 接缝处相遇的两个区块，会把同一个世界点
+写成**不同的**区块局部数字，所以共用同一个求解函数只解决了一半问题。抬进 L0 单位之后，端点变成相同的整数，
+权重变成相同的 `int8` 值（规则 5：一个被 transition 的平面在两侧都取自细区块），于是两侧算的是同一个 double、
+存的也是同一个 float。实测效果见 Troubleshooting §2.1。
