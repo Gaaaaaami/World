@@ -678,6 +678,11 @@ and at the surface (`AutoMoveView 1200 600 0 12 20 4`, `margin_shell1_surface2.l
 `RESULT WATERTIGHT` at every LOD below the streamed maximum, `RESULT NORMALS ARE GEOMETRY-TRUE`, 0 churn, and the
 memory guard on at cut level 0 (peak commit 4.21-7.22 GiB against 5.88-8.15 GiB of headroom).
 
+The frame *drops* move the same way, which is the half that matters for a descending camera. Counting only the
+`StreamDiag fps` windows in which chunks were actually becoming resident during the descent (11 such windows in each
+run): `4 1 2` reads 124.6 min / 132.8 mean / 140.0 max, `4 1 1` reads 152.2 / 160.3 / 173.3 — +21 % while streaming,
+the same margin as the settled numbers.
+
 **What shell 1 buys with those frames is view distance, and the docs should not pretend otherwise.** The coarsest
 window sets the outer edge of the streamed region and the `StreamDiag` window lines give it exactly: `4 1 2` streams an
 LOD2 window 10 chunks wide = 2 560 m across, `4 1 1` streams 8 LOD2 chunks = 2 048 m across, `8 2 2` streams 12 =
