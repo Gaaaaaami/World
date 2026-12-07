@@ -501,12 +501,22 @@ LOD0 / LOD≤1 / LOD≤2 三处 WATERTIGHT，830 常驻 / 3.21 M 三角形下 15
 的 LOD2 区块 -6 本该去网格化的平面。`maxLod 3` 以同样的方式失败（`World_next64_maxlod3.log`：LOD2 有 6 个、LOD3 有
 4 个未填满的窗口格，LOD≤2 有 968 条裂缝、LOD≤3 有 2 496 条，而 LOD0 与 LOD≤1 都 WATERTIGHT），对齐规则改变之前
 记录的那些运行也一样（`World_lod3_small.log`，5 774 条裂缝）。两套对齐规则都失败，所以这不是对齐改动带来的：这是
-粗区块请求路径里的停滞。候选是 `BuildChunkMeshJob`，它在某个更细邻居缺失时拒绝派发粗区块
+粗区块请求路径里的停滞，而这半现在已由实验证实。`BuildChunkMeshJob` 在某个更细邻居缺失时拒绝派发粗区块
 （`!ChunkVoxelData.Contains(Fine[i]) && !ChunkMeshes.Contains(Fine[i]) && IsInStreamingWindow(Fine[i])`）：这个判断
-对覆盖是盲的，于是一个 Rule 1 永远不会填上的更细格——因为更细一级的窗口覆盖了它，所以它的体素数据从未生成——
-让每个碰到它的粗区块在每个 tick 上都推迟，永远如此。`CountUnsettledChunks` 是看得见结果的那一步，而这也是为什么
-结论读成“流送还在中途”而不是点名一个网格化缺陷。在它被修好之前，`LODShellChunks 2` 是这个构建出厂的最小壳，
-而 `StreamingMaxLOD 3` 仍然是不支持的（故障排查 §2.1）。
+对覆盖是盲的，于是一个 Rule 2 永远不会填上的更细格——因为更细一级的窗口覆盖了它，所以它的体素数据从未生成——
+让每个碰到它的粗区块在每个 tick 上都推迟，永远如此。加上 `&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)`
+之后停滞完全消失（`ab_shell1_covfix.log`）：同一个地下 `4 1 1 2` 把所有窗口都填满（LOD0 400/400 格、LOD1 206 常驻
++ 50 被更细覆盖、LOD2 224/224），0 个未填满窗口格、`requested=0`、每窗口 0 个 churn，并在 830 常驻 / 402 有几何 /
+3.46 M 三角形下跑 162.3-162.8 fps。出厂回归带这个改动逐字不变（`World_next64_covfix.log`：常驻 4 225、
+有几何 439 / 404 / 529、内部边 6 544 233 / 11 556 293 / 20 200 921、`RESULT CLEAN` 加 LOD0 / LOD≤1 / LOD≤2 三处
+WATERTIGHT、NormalCheck 4.45 %），所以这个等待从来不是出厂窗口正确性的来源。
+
+剩下的一个缺陷是网格化层面的，而且现在看得见而不被遮蔽：同一个运行报 `cracks=1983 -> RESULT BROKEN`，落在五个
+`mask=0` 的 LOD2 区块上（问题边 1043 / 424 / 337 / 90 / 89，第一条问题边 (-25 331.25, 8 800, -153 600) cm）。
+一个粗区块的更细邻居被一个*更更细*的窗口覆盖时，那一侧没有格点数据可用——`TransitionMaskFor` 只看下一层，
+也就是 `Key.LOD - 1` 的 `FineFaceChunks`——于是它把整个面当普通面网格化，而真正填那个体积的几何细两级。
+修它要么需要跨两级的 transition 面，要么需要为一个被覆盖的更细区块保留体素数据但不建网格；两者都还没做。
+因此 `LODShellChunks 2` 仍然是这个构建出厂的最小壳，`StreamingMaxLOD 3` 仍然不支持（故障排查 §2.1）。
 
 ---
 

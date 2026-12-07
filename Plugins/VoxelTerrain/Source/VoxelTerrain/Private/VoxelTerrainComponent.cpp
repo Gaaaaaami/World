@@ -902,9 +902,19 @@ bool UVoxelTerrainComponent::BuildChunkMeshJob(const FChunkKey& Key, FChunkMeshJ
             // A chunk that is already resident is not a reason to wait: its geometry exists, which is what
             // the seam rule needs, and refusing it here would starve this coarse chunk forever, because a
             // resident chunk is never requested again.
+            //
+            // A finer neighbour the windows will never ask for is not a reason to wait either. Rule 2 drops a
+            // chunk that a finer window covers, so such a neighbour never gets voxel data and never gets a
+            // mesh: without this second test every coarse chunk touching it defers on every tick, and the
+            // window cell it sits in ends up neither resident, requested, nor covered - which is what
+            // CountUnsettledChunks reports as an unfilled cell, and what a settled check then reads as
+            // "streaming has not settled" instead of naming a meshing defect. Shell-1 windows and MaxLOD 3
+            // showed it at LOD2 underground, where a coarse shell row sat permanently behind covered LOD1
+            // cells (unfilled cells 9 of 224 / 15 of 141, requested=0, resident frozen 50 s after movement).
             if (!ChunkVoxelData.Contains(Fine[i])
                 && !ChunkMeshes.Contains(Fine[i])
-                && IsInStreamingWindow(Fine[i]))
+                && IsInStreamingWindow(Fine[i])
+                && !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows))
             {
                 return false;
             }

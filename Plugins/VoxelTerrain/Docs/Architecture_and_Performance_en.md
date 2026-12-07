@@ -588,13 +588,26 @@ which is exactly the plane LOD2 chunk -6 of that column was asked to mesh. `maxL
 (`World_next64_maxlod3.log`: 6 unfilled cells at LOD2 and 4 at LOD3, 968 cracks at LOD≤2 and 2 496 at LOD≤3, while
 LOD0 and LOD≤1 pass WATERTIGHT), and so did the runs recorded before this alignment change
 (`World_lod3_small.log`, 5 774 cracks). Both alignment rules fail, so this is not the alignment change: it is a
-stall in the coarse request path. The candidate is `BuildChunkMeshJob`, which refuses to dispatch a coarse chunk
-while a finer neighbour is missing (`!ChunkVoxelData.Contains(Fine[i]) && !ChunkMeshes.Contains(Fine[i]) &&
-IsInStreamingWindow(Fine[i])`): that test is coverage-blind, so a finer cell that Rule 1 will never fill — because
-an even finer window covers it, and whose voxel data was therefore never generated — makes every coarse chunk that
-touches it defer on every tick, forever. `CountUnsettledChunks` is what sees the result, and it is why the verdict
-reads "streaming is mid-move" instead of naming a mesher defect. Until that is fixed, `LODShellChunks 2` is the
-smallest shell this build ships and `StreamingMaxLOD 3` stays unsupported (§2.1 of Troubleshooting).
+stall in the coarse request path, and that part is now confirmed by experiment. `BuildChunkMeshJob` refuses to
+dispatch a coarse chunk while a finer neighbour is missing (`!ChunkVoxelData.Contains(Fine[i]) &&
+!ChunkMeshes.Contains(Fine[i]) && IsInStreamingWindow(Fine[i])`): that test is coverage-blind, so a finer cell that
+Rule 2 will never fill — an even finer window covers it, so its voxel data is never generated — makes every coarse
+chunk that touches it defer on every tick, forever. Adding `&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)`
+clears the stall completely (`ab_shell1_covfix.log`): the same deep `4 1 1 2` run fills every window (LOD0 400 of 400
+cells, LOD1 206 resident + 50 covered-by-finer, LOD2 224 of 224), reports 0 unfilled window cells and `requested=0`,
+churns 0 chunks per window, and runs at 162.3-162.8 fps with 830 resident / 402 with geometry / 3.46 M triangles.
+The shipped regression is byte-identical with that change in place (`World_next64_covfix.log`: 4 225 resident,
+439 / 404 / 529 chunks with geometry, 6 544 233 / 11 556 293 / 20 200 921 internal edges, `RESULT CLEAN` plus
+WATERTIGHT at LOD0 / LOD≤1 / LOD≤2, NormalCheck 4.45 %), so this wait was never what kept the shipped windows correct.
+
+What is left is a meshing gap, and it is now visible instead of hidden: the same run reports
+`cracks=1983 … -> RESULT BROKEN` on five LOD2 chunks that all carry `mask=0` (1043 / 424 / 337 / 90 / 89 problem
+edges, first problem edge (-25 331.25, 8 800, -153 600) cm). A coarse chunk whose fine neighbour is covered by a
+*finer* window has no lattice data on that side — `TransitionMaskFor` looks one level down only, at the
+`FineFaceChunks` of `Key.LOD - 1` — so it meshes that face flat while the geometry actually filling that volume is
+two levels finer. Fixing it means either a two-level transition face or keeping voxel data for a covered fine chunk
+without meshing it; neither is done. `LODShellChunks 2` therefore stays the smallest shell this build ships and
+`StreamingMaxLOD 3` stays unsupported (§2.1 of Troubleshooting).
 
 ---
 

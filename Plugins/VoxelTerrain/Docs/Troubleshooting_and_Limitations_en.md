@@ -281,8 +281,13 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   count frozen 50 s after the movement stops, and `AutoSelfTest` then reads `RESULT BROKEN (STREAMING NOT SETTLED)`
   with 2 310 / 811 cracks. At the surface the same `4 1 1 2` window is fully settled and watertight, so this is a
   deep-view stall in the coarse request path rather than a shell rule that never works; both alignment rules fail
-  it, so it predates the coverage-alignment change. Architecture §7 names the candidate (`BuildChunkMeshJob`'s
-  coverage-blind wait for a finer neighbour). Until it is fixed, keep `LODShellChunks 2` or larger.
+  it, so it predates the coverage-alignment change. Making that wait coverage-aware
+  (`&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)` in `BuildChunkMeshJob`) does clear the stall - the deep
+  `4 1 1 2` window then fills completely (224 of 224 LOD2 cells, 0 unfilled, `requested=0`, 162.3-162.8 fps) and the
+  shipped `8 2 2` regression stays byte-identical - but the same run then reports `cracks=1983` on five LOD2 chunks
+  with `mask=0`: a coarse chunk facing a fine neighbour that a *finer* window covers has no lattice data on that side
+  (`TransitionMaskFor` looks one level down only) and meshes that face flat. Architecture §7 has both halves.
+  Until that second half is fixed, keep `LODShellChunks 2` or larger.
 * A chunk kept only by the one chunk of unload slack used to be kept forever, and that was the source of
   both moving-camera failures. After the view moved, a row of LOD0 chunks left in the slack kept meshing
   ground its resident LOD1 parent already covered (`fully redundant=0, partially overlapped=68`), and at

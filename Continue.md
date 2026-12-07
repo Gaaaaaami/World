@@ -54,10 +54,19 @@ LOD2 缺 6 格、LOD3 缺 4 格，LOD0 与 LOD≤1 仍 WATERTIGHT），旧记录
 830 常驻 / 3.21 M 三角形、157.9-158.3 fps，`World_shell1_surface.log`）。所以这是深视角下粗区块请求的停滞，
 两套对齐规则都失败 ⇒ 早于本次对齐改动。
 
-候选根因（已读源码确认形态，尚未做实验）：`BuildChunkMeshJob`（`VoxelTerrainComponent.cpp:871`）的等待条件
+根因已实验确认（不再是候选）：`BuildChunkMeshJob`（`VoxelTerrainComponent.cpp:871`）的等待条件
 `!ChunkVoxelData.Contains(Fine[i]) && !ChunkMeshes.Contains(Fine[i]) && IsInStreamingWindow(Fine[i])` 对覆盖是盲的：
-一个被更细窗口覆盖、因此永远不会被请求的更细邻居，会让每个碰到它的粗区块每个 tick 都返回 false，于是那个窗口格
-既不常驻、也未请求、也未被覆盖。修法（待验证）：加上 `&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)`。
+一个被更细窗口覆盖、因此永远不会被请求的更细邻居，会让每个碰到它的粗区块每个 tick 都返回 false。加上
+`&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)` 后停滞完全消失（`ab_shell1_covfix.log`）：LOD0 400/400、
+LOD1 206 常驻 + 50 covered-by-finer、LOD2 224/224，0 个未填满格、`requested=0`、churn 0、162.3-162.8 fps
+（830 常驻 / 402 有几何 / 3.46 M）；出厂 `8 2 2` 回归带这个改动逐字不变（`World_next64_covfix.log`：4 225 常驻、
+6 544 233 / 11 556 293 / 20 200 921、`RESULT CLEAN` + 三处 WATERTIGHT、NormalCheck 4.45 %）。
+
+剩下的缺陷以网格化形式现形：同一个运行报 `cracks=1983 -> RESULT BROKEN`，落在五个 `mask=0` 的 LOD2 区块上
+（问题边 1043 / 424 / 337 / 90 / 89，第一条问题边 (-25 331.25, 8 800, -153 600) cm）：粗区块的更细邻居被一个
+更更细的窗口覆盖时，那一侧没有格点数据（`TransitionMaskFor` 只看 `Key.LOD - 1` 的 `FineFaceChunks`），
+于是那个面被平平地网格化，而真正填那个体积的几何细两级。修法二选一：跨两级的 transition 面，或者
+为被覆盖的更细区块保留体素数据但不建网格。
 
 ### 3. 没有用的杆（实测）
 
@@ -81,8 +90,10 @@ LOD2 缺 6 格、LOD3 缺 4 格，LOD0 与 LOD≤1 仍 WATERTIGHT），旧记录
 
 ### 5. 下一步（顺序）
 
-1. 试 `BuildChunkMeshJob` 的覆盖感知等待（一行），重建，跑 shell-1 地下（`AutoStreamRadius 4 1 1` +
-   `AutoSelfTest`）看未填满格是否归零；然后必须重跑 `8 2 2` 回归，边数与 `RESULT CLEAN` 不许变。
+1. 壳 1 / maxLod 3 的下一个障碍现在是网格化：让粗区块能对“被更更细窗口覆盖的更细邻居”做出正确的面
+   （跨两级 transition，或为被覆盖的 LOD1 区块保留体素数据但不建网格）。验证命令：
+   `VoxelTerrain.StreamRadius 4 1 1 2` + `AutoMoveView 0 0 -1600 6 100 0.5 0 0` + `AutoSelfTest 115 1 2 10 64`
+   （现在是 `cracks=1983`、五个 `mask=0` 的 LOD2 区块），并且必须重跑 `8 2 2` 回归（现在也是逐字不变）。
 2. 若修好：决定出厂默认（`4 1 1` maxLod 3 或 `4 1 1` maxLod 2）；修不好就出厂 mode 0 + shell 2，并把
    shell 1 / MaxLOD 3 在文档里标成不支持（已写）。
 3. 剩下的帧数杠杆是提交数（Basepass 424 → 193 当窗口变小时）：`FVoxelSceneProxy::GetDynamicMeshElements` /

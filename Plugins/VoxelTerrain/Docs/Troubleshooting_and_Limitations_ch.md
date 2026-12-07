@@ -236,8 +236,12 @@ LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同�
   224 个 LOD2 格里缺 9 个（mode 0）或 141 个里缺 15 个（mode 1），`requested=0`，常驻数在移动停止 50 秒后仍然冻结，
   `AutoSelfTest` 于是读成 `RESULT BROKEN (STREAMING NOT SETTLED)`，裂缝 2 310 / 811 条。在地表同一个 `4 1 1 2` 窗口
   完全静止且水密，所以这是一个深视角下的粗区块请求停滞，而不是一条永远不管用的壳规则；两套对齐规则都失败，
-  因此它早于覆盖对齐这项改动。架构篇 §7 写明了候选（`BuildChunkMeshJob` 对更细邻居那个对覆盖盲的等待）。
-  在它被修好之前，`LODShellChunks` 保持 2 或更大。
+  因此它早于覆盖对齐这项改动。把那个等待改成覆盖 aware（在 `BuildChunkMeshJob` 里加
+  `&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)`）确实消除停滞：地下 `4 1 1 2` 窗口全部填满（224/224 个
+  LOD2 格、0 个未填满、`requested=0`、162.3-162.8 fps），而出厂 `8 2 2` 回归逐字不变；但同一个运行接着报
+  `cracks=1983`，落在五个 `mask=0` 的 LOD2 区块上：粗区块面对一个被*更更细*窗口覆盖的更细邻居时，那一侧没有
+  格点数据（`TransitionMaskFor` 只看下一层），于是那个面被平平地网格化。架构篇 §7 两半都写了。第二半修好之前，
+  保持 `LODShellChunks 2` 或更大。
 * 只靠“一格卸载松弛”留下的区块过去会被永久保留，而两个移动相机的故障都源于此。视角移动后，留在松弛里的那一行 LOD0 区块会继续网格化它已常驻的 LOD1 父区块覆盖的地面（`fully redundant=0,
   partially overlapped=68`）；而在最外一层流送 LOD 上，一个没有粗父区块交接体积的松弛环每一拍都活下来，
   把常驻集的外壳推到所有窗口之外，于是流送区域边缘的开边被计为 `cracks=1 311`。两者都已消除：松弛不能比
