@@ -1263,6 +1263,12 @@ TArray<VoxelLOD::FLODWindow> UVoxelTerrainComponent::BuildCoverageWindows(
         VoxelLOD::AlignWindowForCoverage(W, EffMaxLod, AlignMode);
     }
 
+    // Coverage is decided by the finer window, so aligning a window is not enough to keep the interface
+    // between two levels existent: the coarser window also has to keep a chunk of its own outside the
+    // footprint of the finer one. Without this, a shell of 1 puts an LOD-L chunk directly against a region
+    // that only chunks two levels finer cover, and the mesher cracks or skips that face group.
+    VoxelLOD::EnsureNestingMargin(Windows, EffMaxLod, AlignMode, FMath::Max(0, MinNestingMarginChunks));
+
     return Windows;
 }
 
@@ -1284,10 +1290,11 @@ void UVoxelTerrainComponent::LogCoverageAlignment() const
     const int32 EffRadiusZ = FMath::Max(1, LOD0RadiusChunksZ - FMath::Max(0, Cut - MaxLod));
 
     UE_LOG(LogVoxelTerrain, Display,
-        TEXT("AlignPolicy: mode %d (%s) active; streaming LOD0 radius %d x %d x %d chunks, shell %d, max LOD %d%s."),
+        TEXT("AlignPolicy: mode %d (%s) active; streaming LOD0 radius %d x %d x %d chunks, shell %d, nesting margin %d, max LOD %d%s."),
         CoverageAlignMode,
         CoverageAlignMode == 0 ? TEXT("two chunks per level") : TEXT("2^(MaxLOD-LOD)"),
-        EffRadiusXY, EffRadiusXY, EffRadiusZ, FMath::Max(1, LODShellChunks), EffMaxLod,
+        EffRadiusXY, EffRadiusXY, EffRadiusZ, FMath::Max(1, LODShellChunks),
+        FMath::Max(0, MinNestingMarginChunks), EffMaxLod,
         Cut > 0 ? TEXT(" (memory guard cut level applied)") : TEXT(""));
 
     for (int32 Mode = 0; Mode <= 1; ++Mode)
@@ -1301,9 +1308,10 @@ void UVoxelTerrainComponent::LogCoverageAlignment() const
         {
             const int64 Slots = (int64)(W.Hi[0] - W.Lo[0]) * (int64)(W.Hi[1] - W.Lo[1]) * (int64)(W.Hi[2] - W.Lo[2]);
             TotalSlots += Slots;
-            Parts += FString::Printf(TEXT(" | LOD%d [%d..%d)x[%d..%d)x[%d..%d) align=%d %lld slots"),
+            Parts += FString::Printf(TEXT(" | LOD%d [%d..%d)x[%d..%d)x[%d..%d) align=%d margin=%d %lld slots"),
                 W.LOD, W.Lo[0], W.Hi[0], W.Lo[1], W.Hi[1], W.Lo[2], W.Hi[2],
-                VoxelLOD::CoverageAlignment(W.LOD, EffMaxLod, Mode), Slots);
+                VoxelLOD::CoverageAlignment(W.LOD, EffMaxLod, Mode),
+                W.LOD > 0 ? VoxelLOD::WindowNestingMargin(W, Windows[W.LOD - 1]) : 0, Slots);
         }
 
         UE_LOG(LogVoxelTerrain, Display,
@@ -1945,11 +1953,31 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
                 }
             }
 
+            // The margin is why a window policy is watertight, so print it instead of leaving it to be
+            // inferred from a crack list. It is a conservative reading: 0 only says the window of the level
+            // below ends at the same plane as this one, which *may* leave a coarse chunk bordering a region
+            // that only chunks two levels finer cover. The watertight SelfTest is what decides.
+            FString MarginText;
+            if (W.LOD > 0)
+            {
+                const int32 Margin = VoxelLOD::WindowNestingMargin(W, Windows[W.LOD - 1]);
+                MarginText = FString::Printf(TEXT(" nesting-margin=%d"), Margin);
+                if (Margin <= 0)
+                {
+                    UE_LOG(LogVoxelTerrain, Warning,
+                        TEXT("StreamDiag LOD%d ends at the same plane as the LOD%d window on at least one side "
+                            "(shell %d): chunks there can border a region only finer chunks cover."),
+                        W.LOD, W.LOD - 1, LODShellChunks);
+                }
+            }
+
             UE_LOG(LogVoxelTerrain, Display,
-                TEXT("StreamDiag LOD%d: window [%d..%d)x[%d..%d)x[%d..%d) align=%d cells=%lld covered-by-finer=%lld need=%lld resident=%lld"),
+                TEXT("StreamDiag LOD%d: window [%d..%d)x[%d..%d)x[%d..%d) align=%d%s cells=%lld covered-by-finer=%lld need=%lld resident=%lld"),
                 W.LOD, W.Lo[0], W.Hi[0], W.Lo[1], W.Hi[1], W.Lo[2], W.Hi[2],
                 VoxelLOD::CoverageAlignment(W.LOD, EffMaxLod, CoverageAlignMode),
+                *MarginText,
                 Cells, Covered, Cells - Covered, Resident);
+
 
             // The headline load metric: how long the windows took to be served. Logged once per LOD, so a
             // run that is only there to measure loading does not need a profiler attached.
@@ -5186,6 +5214,44 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAlignPolicyCmd(
         if (RunCount == 0)
         {
             UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AlignPolicy: no UVoxelTerrainComponent in the world."));
+        }
+    }));
+
+// Console entry: VoxelTerrain.NestingMargin [n]
+// The watertight margin between neighbouring LOD windows (VoxelLOD::EnsureNestingMargin). 1 is the shipped
+// value; 0 turns it off, which is how the cost of the margin - and the cracks it prevents - are measured.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainNestingMarginCmd(
+    TEXT("VoxelTerrain.NestingMargin"),
+    TEXT("VoxelTerrain.NestingMargin [n] : chunks a LOD window must keep between itself and the level below (default 1, 0 = align only, no margin guarantee); no argument reports the current value."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        const bool bReportOnly = (Args.Num() < 1);
+        const int32 Margin = bReportOnly ? -1 : FMath::Clamp(FCString::Atoi(*Args[0]), 0, 4);
+
+        int32 RunCount = 0;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            if (Margin >= 0)
+            {
+                const int32 Old = Comp->MinNestingMarginChunks;
+                Comp->MinNestingMarginChunks = Margin;
+                UE_LOG(LogVoxelTerrain, Display,
+                    TEXT("VoxelTerrain.NestingMargin: window margin %d chunk(s) (was %d); the next streaming tick rebuilds the LOD windows with it."),
+                    Margin, Old);
+            }
+
+            Comp->LogCoverageAlignment();
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.NestingMargin: no UVoxelTerrainComponent in the world."));
         }
     }));
 

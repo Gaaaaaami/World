@@ -24,7 +24,9 @@
  *     the finer lattice along each tangent axis.
  *   - LOD windows are aligned to 2 in each LOD's own chunk units. That is what makes the
  *     decision "this coarse chunk is replaced by finer chunks" atomic: a window boundary
- *     never cuts a coarse chunk in half.
+ *     never cuts a coarse chunk in half. Alignment alone is not enough: alignment may only
+ *     move one bound, and a window that ends at the same plane as the window below it leaves no
+ *     room for a resident chunk of that level at the interface. See rule 8.
  *
  * WATERTIGHT RULES (all validated by Tools/tv_lod3.py, Tools/tv_lod_suite.py,
  * Tools/tv_lod_suite2.py and Tools/tv_lod_corner.py):
@@ -44,6 +46,16 @@
  *   6. A transition cell has 13 table corners but only 9 independent samples: the four
  *      half-resolution corners copy the full-resolution corner directly above them.
  *   7. Zero-area triangles (collapsed transition layers) are dropped.
+ *   8. Every coarser window keeps at least one whole chunk of its own between itself and the
+ *      footprint of the window of the level below, on all six sides (VoxelLOD::EnsureNestingMargin,
+ *      UVoxelTerrainComponent::MinNestingMarginChunks). Coverage is decided by the FINER window, so
+ *      an LOD-(L-1) chunk inside the LOD-(L-2) footprint is dropped however the LOD-(L-1) window is
+ *      bounded; if the LOD-(L) window then ends at the same plane, the resident LOD-L chunk there has
+ *      no LOD-(L-1) neighbour for rule 2 to find, while chunks two levels finer are directly across
+ *      that face. The mesher then either meshes a plain coarse face against a plain fine face (open
+ *      edges) or fails BuildFineFace and skips the whole face group (a hole). This rule is what
+ *      `LODShellChunks >= 2` used to guarantee by accident; with it enforced, a shell of 1 is watertight
+ *      too and the shell count is only a cost knob.
  */
 namespace VoxelLOD
 {
@@ -330,19 +342,81 @@ namespace VoxelLOD
 
     /**
      * Grow a window until its bounds are multiples of CoverageAlignment. Only ever enlarges the
-     * window, so a chunk that was covered or requested before stays covered or requested; the span
-     * grows by at most Alignment - 1 per axis (aligning the low bound down and taking an aligned
-     * size, rather than aligning both bounds, is what keeps that growth in half).
+     * window, so a chunk that was covered or requested before stays covered or requested.
+     *
+     * Both bounds move outward, which is not a detail: the windows are nested, and a level's shell
+     * thickness over the level below it is exactly `Shell` chunks of that level (BuildLODWindows
+     * halves the window below and adds `Shell`). Rounding only the low bound and re-deriving the
+     * high bound from an aligned *size* throws that margin away on the other side - at shell 1 it
+     * made the LOD0 window and the LOD1 window share their outer plane, so every LOD1 chunk at that
+     * plane counted as covered-by-finer and was dropped, and the LOD2 chunk there had no LOD1
+     * neighbour left to stitch against. It meshed a plain coarse face against a plain fine face two
+     * levels down (cracks), or failed BuildFineFace and skipped the whole face group (a hole).
+     * Growing both bounds keeps the margin at least `Shell` on all six sides.
      */
     inline void AlignWindowForCoverage(FLODWindow& Window, int32 MaxLod, int32 AlignMode = 0)
     {
         const int32 Align = CoverageAlignment(Window.LOD, MaxLod, AlignMode);
         for (int32 a = 0; a < 3; ++a)
         {
-            const int32 Lo = AlignDown(Window.Lo[a], Align);
-            const int32 Size = FMath::Max(Align, AlignUp(Window.Hi[a] - Window.Lo[a], Align));
-            Window.Lo[a] = Lo;
-            Window.Hi[a] = Lo + Size;
+            Window.Lo[a] = AlignDown(Window.Lo[a], Align);
+            Window.Hi[a] = AlignUp(Window.Hi[a], Align);
+        }
+    }
+
+    /**
+     * How many chunks of `Coarse` lie between the finer window and the window that has to cover the
+     * region outside it, taken as the smallest of the six gaps. This is the shell thickness the
+     * watertight contract asks for: the interface between a LOD-L chunk and the level below it is
+     * only watertight when a resident LOD-(L-1) chunk exists on that interface, and that chunk exists
+     * only while this margin is at least 1. A margin of 0 means a coarse chunk touches a region that
+     * only finer chunks cover, which is the two-level contact `ComputeTransitionMask` cannot express.
+     *
+     * Windows are in their own absolute chunk indices, so the finer bounds are converted to the
+     * coarser unit before comparing them.
+     */
+    inline int32 WindowNestingMargin(const FLODWindow& Coarse, const FLODWindow& Fine)
+    {
+        if (Coarse.LOD <= Fine.LOD) return 0;
+        const int32 S = 1 << (Coarse.LOD - Fine.LOD);
+        int32 Margin = MAX_int32;
+        for (int32 a = 0; a < 3; ++a)
+        {
+            Margin = FMath::Min(Margin, FloorDiv(Fine.Lo[a], S) - Coarse.Lo[a]);
+            Margin = FMath::Min(Margin, Coarse.Hi[a] - CeilDiv(Fine.Hi[a], S));
+        }
+        return Margin;
+    }
+
+    /**
+     * Grow each coarser window until at least `MinMargin` of its own chunks are left between it and the
+     * window of the level below, on all six sides.
+     *
+     * This is the part a shell count alone cannot promise. Coverage is decided by the *finer* window, so
+     * an LOD-(L-1) chunk whose volume the LOD-(L-2) window contains is dropped no matter how the LOD-(L-1)
+     * window itself is bounded; if the LOD-(L) window ends at the same plane, the resident LOD-L chunk at
+     * that plane has no LOD-(L-1) neighbour to stitch against while chunks two levels finer are right
+     * there. The mesher then either builds a plain coarse face against a plain fine face (cracks) or fails
+     * BuildFineFace and skips the whole face group (a hole). Requiring one whole chunk of margin makes the
+     * interface between neighbouring levels exist everywhere, which is what `LODShellChunks >= 2` was
+     * really standing in for, and it lets a shell of 1 be used on purpose instead of by accident.
+     *
+     * Only the coarser window moves, and only outward in steps of its own coverage alignment, so its bounds
+     * stay multiples of that alignment and no chunk of any coarser level is left half covered.
+     */
+    inline void EnsureNestingMargin(TArray<FLODWindow>& Windows, int32 MaxLod, int32 AlignMode = 0,
+        int32 MinMargin = 1)
+    {
+        for (int32 L = 1; L < Windows.Num(); ++L)
+        {
+            const int32 Align = FMath::Max(1, CoverageAlignment(L, MaxLod, AlignMode));
+            for (int32 a = 0; a < 3; ++a)
+            {
+                const int32 FootLo = FloorDiv(Windows[L - 1].Lo[a], 2);
+                const int32 FootHi = CeilDiv(Windows[L - 1].Hi[a], 2);
+                while (FootLo - Windows[L].Lo[a] < MinMargin) Windows[L].Lo[a] -= Align;
+                while (Windows[L].Hi[a] - FootHi < MinMargin) Windows[L].Hi[a] += Align;
+            }
         }
     }
 

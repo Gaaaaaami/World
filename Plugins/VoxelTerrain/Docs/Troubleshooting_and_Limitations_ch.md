@@ -86,9 +86,13 @@ LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同�
   在出厂规则下同样的窗口更小（架构篇 §7 两套都有，也包括地下那一半：-1 600 m 处 `8 2 2` 在旧规则下是
   常驻 5 324 区块 / 14.81 M 三角形 / 123.5-124.0 fps，在新规则下是 4 225 常驻 / 13.48 M 三角形 /
   124.6-125.8 fps；那里 `4 1 2` 是 1 850 常驻 / 10.73 M 三角形 / 124.6-125.8 fps）。
-  当前构建上的出厂窗口实测：地表左右行走 1 850 常驻 / 751 有几何 / 6.81 M 三角形，**150.1-152.5 fps**；
-  -1 600 m 静止 124.5-125.1 fps；-2 400 m 静止 195.5-197.8 fps（`World_covfix_surface.log`、
-  `World_covfix_412.log`、`World_covfix_deep2400.log`；架构篇 §7）。
+  当前构建上的出厂窗口实测：地表左右行走 1 850 常驻 / 751 有几何 / 6.81 M 三角形，**154.2-154.5 fps**；-1 600 m
+  静止 124.6-125.1 fps（`audit_surface.log`、`audit_deep2.log`、`margin_822.log`；架构篇 §7）。把壳削到 1
+  （`VoxelTerrain.AutoStreamRadius 4 1 1 2`）实测地表 1 110 / 440 / 3.90 M，**164.3 fps**，-1 600 m 静止
+  1 181 / 554 / 4.90 M，**148.9-149.9 fps**，而且它现在也是水密的——但 `StreamDiag` 的窗口行说明这不是免费的：
+  它最粗的窗口宽 8 块 LOD2（2 048 m），而 `4 1 2` 流送 10 块（2 560 m）、`8 2 2` 流送 12 块（3 072 m）。壳 1 靠少
+  流送世界买到帧，这是一个正当的旋钮而不是白赚的收益（架构篇 §7 有完整对比，包括 `maxLod 3`：1 517 常驻、地下
+  131 fps，能到达 4 096 m）。
 * 实测无效的：`r.HZBOcclusion 1`（124.5-124.7 fps，且 `DrawCall/BeginOcclusionTests` 始终是 0.00）、
   `r.AmbientOcclusion.Compute 0`（125.1-125.2 fps），以及靠抬高 `LODShellChunks` 保住视距（`4 1 4` 实测
   33.46 M 常驻三角形、101 fps，比默认更差）。拆掉深度预通道也没有用：用 `-cvarsini=` 传一个
@@ -275,16 +279,25 @@ LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同�
 * 对齐的代价：最细一级的窗口每轴最多增长 `VoxelLOD::WindowAlign - 1` = 1 个区块；旧规则（`AlignPolicy 1`）在同一个
   `8 2 2` 运行里把 LOD0 窗口从 1 944 个 cell 变成 3 200 个，这就是它要多花将近一倍 LOD0 区块数的地方。`VoxelTerrain.StreamRadius
   <xy> [z] [shell] [maxLod]` 可以在运行时改变半径，奇数组偶校验就是用它验证的。
-* `LODShellChunks 1`（以及 `StreamingMaxLOD 3`）在视角位于地下时会留下未填满的窗口格：-1 600 m 处 `4 1 1 2` 要求的
-  224 个 LOD2 格里缺 9 个（mode 0）或 141 个里缺 15 个（mode 1），`requested=0`，常驻数在移动停止 50 秒后仍然冻结，
-  `AutoSelfTest` 于是读成 `RESULT BROKEN (STREAMING NOT SETTLED)`，裂缝 2 310 / 811 条。在地表同一个 `4 1 1 2` 窗口
-  完全静止且水密，所以这是一个深视角下的粗区块请求停滞，而不是一条永远不管用的壳规则；两套对齐规则都失败，
-  因此它早于覆盖对齐这项改动。把那个等待改成覆盖 aware（在 `BuildChunkMeshJob` 里加
-  `&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)`）确实消除停滞：地下 `4 1 1 2` 窗口全部填满（224/224 个
-  LOD2 格、0 个未填满、`requested=0`、162.3-162.8 fps），而出厂 `8 2 2` 回归逐字不变；但同一个运行接着报
-  `cracks=1983`，落在五个 `mask=0` 的 LOD2 区块上：粗区块面对一个被*更更细*窗口覆盖的更细邻居时，那一侧没有
-  格点数据（`TransitionMaskFor` 只看下一层），于是那个面被平平地网格化。架构篇 §7 两半都写了。第二半修好之前，
-  保持 `LODShellChunks 2` 或更大。
+* `LODShellChunks 1` 与 `StreamingMaxLOD 3` 不再坏掉了；两者过去都坏在两个 LOD 窗口结束于同一平面的地方，而修的是
+  一条窗口规则。这段历史值得留着，因为症状一直在误导人。第一个故障是停滞：-1 600 m 处 `4 1 1 2` 要求的 224 个
+  LOD2 格里缺 9 个（mode 0）或 141 个里缺 15 个（mode 1），`requested=0`，常驻数在移动停止 50 秒后仍然冻结，
+  `AutoSelfTest` 读成 `RESULT BROKEN (STREAMING NOT SETTLED)`，裂缝 2 310 / 811 条。把那个等待改成覆盖 aware
+  （在 `BuildChunkMeshJob` 里加 `&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)`）确实消除了停滞——窗口全部
+  填满（224/224，`requested=0`，162.3-162.8 fps）——而它一直藏着的东西这才露出来：`cracks=1983`，落在五个 `mask=0`
+  的 LOD2 区块上，全都在 LOD0 窗口结束的那个平面。那条线底下叠着两个缺陷：`AlignWindowForCoverage` 只舍入下界、
+  由一个对齐过的*尺寸*推出上界，那是平移窗口而不是撑大窗口；而单靠对齐本身无法保证一个层级界面存在，因为覆盖由
+  *更细*的窗口决定。`VoxelLOD::EnsureNestingMargin`（`VoxelLODUtil.h` 第 8 条）现在会把每一级较粗的窗口增长到它与
+  下一级窗口的覆盖范围之间、在所有六个方向上都留下至少一个属于它自己的整块；`MinNestingMarginChunks`（默认 1）设定
+  它，控制台命令 `VoxelTerrain.NestingMargin <n>` 在运行时改它，每条 `StreamDiag LOD<n>` 行报告算出的值
+  （`nesting-margin=N`，为 0 时有警告）。修好之后，-1 600 m 那个 `4 1 1 2` 行走是 `RESULT CLEAN` 且 LOD0 / LOD≤1 /
+  LOD≤2 三处 `RESULT WATERTIGHT`（内部边 1 684 902 / 3 869 620 / 7 707 591，跳过边界边 6 666 / 7 558 / 13 323），
+  常驻 1 181、有几何 554、4.90 M 三角形、148.9-149.9 fps、0 个 churn、physical 3.22 GiB / commit 4.09 GiB（峰值
+  4.49），闸门开启停在 cut level 0；地表同一个窗口同样水密（1 110 常驻、3.90 M 三角形、164.3 fps），而在带余量规则
+  之前的构建上那里是 1 040 常驻、1 396 条裂缝。`maxLod 3` 在两个高度都通过（`margin_lod3_deep.log` 常驻 1 517、
+  四级全部水密、131.1-131.5 fps、峰值 commit 5.59 GiB；`margin_lod3_surface.log` 常驻 1 110、6.02 M 三角形、
+  143.2-144.2 fps、峰值 commit 4.76 GiB）。带这条规则 `8 2 2` 逐字不变——壳 2 本来就报 `nesting-margin=2`——所以
+  之前出厂的一切行为都没变。壳 1 真正改变的是视距：见上面那段实测与架构篇 §7。
 * 只靠“一格卸载松弛”留下的区块过去会被永久保留，而两个移动相机的故障都源于此。视角移动后，留在松弛里的那一行 LOD0 区块会继续网格化它已常驻的 LOD1 父区块覆盖的地面（`fully redundant=0,
   partially overlapped=68`）；而在最外一层流送 LOD 上，一个没有粗父区块交接体积的松弛环每一拍都活下来，
   把常驻集的外壳推到所有窗口之外，于是流送区域边缘的开边被计为 `cracks=1 311`。两者都已消除：松弛不能比

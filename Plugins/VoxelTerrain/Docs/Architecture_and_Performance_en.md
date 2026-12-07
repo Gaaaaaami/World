@@ -537,6 +537,12 @@ ships now, `1` keeps the old one for A/B); with no argument it logs the mode and
 build for the current view. The rounding uses the *effective* MaxLOD — after a memory-guard cut — so a level the
 guard stopped streaming cannot leave its children rounded for it.
 
+Alignment is only half of what the coverage rule needs. `BuildCoverageWindows` then calls `VoxelLOD::EnsureNestingMargin`,
+which grows each coarser window until it keeps at least `MinNestingMarginChunks` (default 1) chunks of its own beyond
+the footprint of the level below, and the `StreamDiag LOD<n>: window … nesting-margin=N` field reports what it computed
+(`nesting-margin=2` at `8 2 2`, `1` at `4 1 1`). Why a margin is needed and alignment is not — that is the shell-1 story
+later in this section.
+
 One session, same descent (`VoxelTerrain.AutoMoveView 0 0 -1600 6 100 0.5 0 0`, view target at Z = -1 600 m, the
 settled `StreamDiag fps` windows taken after the movement stops; `ab_newalign.csv` / `ab_oldalign.csv`):
 
@@ -577,7 +583,7 @@ Frame time follows `GPUTime` and the submission count one for one, while the str
 costs the same. That second configuration is **not shippable** — see the shell-1 note below — but it is the number
 that says how much of a frame is the terrain's own submissions.
 
-### What did not work: the depth prepass, and `LODShellChunks 1` underground
+### What did not work: the depth prepass, and what a level interface used to cost
 
 **The depth prepass.** `r.EarlyZPass 0` in a `[Startup]` block of a `ConsoleVariables.ini` passed with
 `-cvarsini=` (confirmed in the log: `LogConfig: Set CVar [[r.EarlyZPass:0]] … LastSetBy: ConsoleVariablesIni`)
@@ -625,16 +631,63 @@ The shipped regression is byte-identical with that change in place (`World_next6
 439 / 404 / 529 chunks with geometry, 6 544 233 / 11 556 293 / 20 200 921 internal edges, `RESULT CLEAN` plus
 WATERTIGHT at LOD0 / LOD≤1 / LOD≤2, NormalCheck 4.45 %), so this wait was never what kept the shipped windows correct.
 
-What is left is a meshing gap, and it is now visible instead of hidden: the same run reports
-`cracks=1983 … -> RESULT BROKEN` on five LOD2 chunks that all carry `mask=0` (1043 / 424 / 337 / 90 / 89 problem
-edges, first problem edge (-25 331.25, 8 800, -153 600) cm). A coarse chunk whose fine neighbour is covered by a
-*finer* window has no lattice data on that side — `TransitionMaskFor` looks one level down only, at the
-`FineFaceChunks` of `Key.LOD - 1` — so it meshes that face flat while the geometry actually filling that volume is
-two levels finer. Fixing it means either a two-level transition face or keeping voxel data for a covered fine chunk
-without meshing it; neither is done. The practical reading is that `LODShellChunks 2` is not only a performance
-knob: a shell of 2 is what keeps every resident chunk's face group adjacent to at most a one-level LOD difference,
-which is what `TransitionMaskFor` can express. `LODShellChunks 2` therefore stays the smallest shell this build ships and
-`StreamingMaxLOD 3` stays unsupported (§2.1 of Troubleshooting).
+### What was wrong at a level interface: `LODShellChunks 1` and `StreamingMaxLOD 3`
+
+Both are fixed, and the fix is a window rule, not a mesher change. The meshing gap above was the last symptom of two
+stacked defects, and the log lines that recorded them are kept here because each one is what identified the layer.
+
+**Defect 1: alignment could shift a window instead of growing it.** `AlignWindowForCoverage` rounded only the low
+bound to `WindowAlign` and re-derived the high bound from an aligned *size*. At shell 1 that put the LOD1 window at
+`[-3..3)`, exactly the plane the LOD0 window ends at, so every LOD1 chunk there had its footprint inside the LOD0
+window and `IsCoveredByFiner` dropped it - the failing run prints `covered-by-finer=50` of its 256 LOD1 window cells.
+Only growing both bounds fixes it: `[-4..4)` is aligned *and* leaves `[-4..-3)` free, which is where the LOD1 chunk
+that must stitch against LOD0 chunk (-2, 1, -13) lives. `Tools/tv_lod_policy.py` grew both bounds all along, which is
+why the offline model never reproduced this.
+
+**Defect 2: alignment alone cannot guarantee that a level interface exists.** Coverage is decided by the *finer*
+window, so an LOD-(L-1) chunk whose footprint lies inside the LOD-(L-2) window is dropped however its own window is
+bounded. If the LOD-(L) window then ends at the same plane, the resident LOD-(L) chunk there has no LOD-(L-1)
+neighbour for Rule 2 to find while chunks two levels finer sit directly across that face. `VoxelTerrain.AutoDumpPatch
+-1 0 -6 2 4 0 1 0 1` proves it: all four LOD1 face neighbours of that LOD2 chunk are `MISSING`, and the run logs
+`BuildFineFace failed (the mesher skips this face)` for a chunk with two of four missing - the whole face group is
+skipped, which is also why 1 043 of that chunk's 4 096 boundary edges were simply unused rather than open.
+
+**The rule that fixes both** is rule 8 of `VoxelLODUtil.h`: every coarser window keeps at least one whole chunk of its
+own between itself and the footprint of the window of the level below, on all six sides. It is implemented as
+`VoxelLOD::EnsureNestingMargin` (grow outward in alignment steps until the margin holds, then re-align) and
+`UVoxelTerrainComponent::MinNestingMarginChunks` (default 1; `VoxelTerrain.NestingMargin 0` removes it for
+measurement, and `2` reproduces the thickness a shell of 2 used to guarantee). `BuildCoverageWindows` aligns and then
+enforces, in each LOD's own chunk units, and each `StreamDiag LOD<n>` line prints what it computed
+(`nesting-margin=N`, plus a warning when it is 0) - that field is what flagged the broken frames before the rule existed.
+Shell 2 already satisfies it, so nothing shipped changes: with the rule in place `8 2 2` measures byte-identical
+(`margin_822.log`: 4 225 resident, 1 372 with geometry, 12.85 M triangles, 128.0-128.8 fps, internal edges
+6 544 233 / 11 556 293 / 20 200 921, skipped boundary 8 460 / 12 836 / 24 022, `nesting-margin=2` at LOD1 and LOD2).
+
+Measured with rule 8, deep view (`AutoStreamRadius 4 1 1 2`, `AutoMoveView 0 0 -1600 6 100 0.5 0 0`, checks after it
+settles, `margin_shell1_deep.log`, `margin_lod3_deep.log`):
+
+| window | resident | with geometry | triangles | settled fps | verdict |
+|---|---|---|---|---|---|
+| `4 1 2` shell 2, MaxLOD 2 | 1 850 | 1 146 | 10.73 M | 124.6-125.1 | CLEAN, WATERTIGHT LOD0 / ≤1 / ≤2 |
+| `4 1 1` shell 1, MaxLOD 2 | 1 181 | 554 | 4.90 M | **148.9-149.9** | CLEAN, WATERTIGHT LOD0 / ≤1 / ≤2 |
+| `4 1 1 2 3` shell 1, MaxLOD 3 | 1 517 | 879 | 10.36 M | 131.1-131.5 | CLEAN, WATERTIGHT LOD0 / ≤1 / ≤2 / ≤3 |
+
+and at the surface (`AutoMoveView 1200 600 0 12 20 4`, `margin_shell1_surface2.log`, `margin_lod3_surface.log`):
+`4 1 2` = 1 850 / 751 / 6.81 M / 154.2-154.5 fps; `4 1 1` = 1 110 / 440 / 3.90 M / **164.3 fps**; `4 1 1 2 3` =
+1 110 / 545 / 6.02 M / 143.2-144.2 fps. Every one of those runs prints `Volume overlap: none … RESULT CLEAN`,
+`RESULT WATERTIGHT` at every LOD below the streamed maximum, `RESULT NORMALS ARE GEOMETRY-TRUE`, 0 churn, and the
+memory guard on at cut level 0 (peak commit 4.21-7.22 GiB against 5.88-8.15 GiB of headroom).
+
+**What shell 1 buys with those frames is view distance, and the docs should not pretend otherwise.** The coarsest
+window sets the outer edge of the streamed region and the `StreamDiag` window lines give it exactly: `4 1 2` streams an
+LOD2 window 10 chunks wide = 2 560 m across, `4 1 1` streams 8 LOD2 chunks = 2 048 m across, `8 2 2` streams 12 =
+3 072 m across, while `4 1 1 2 3` streams 8 LOD3 chunks of 512 m = 4 096 m across. Shell 1 draws a fifth less world at
+the same radii, which is why it is faster. The fourth LOD level puts the outer edge further out than shell 2 has ever
+reached (4 096 m against 3 072 m for `8 2 2`) and pays for it in chunks - 1 517 resident and 131 fps deep, 143 fps at
+the surface, i.e. not faster than shipping shell 2 at a shorter range. The shipping default therefore stays
+`LODShellChunks 2`, and `LODShellChunks` is now what it should always have been: a cost and range knob, with
+`MinNestingMarginChunks 1` as the watertightness contract. `StreamingMaxLOD 3` is no longer broken (§2.1 of
+Troubleshooting); it is a second way to spend the same draw volume further out.
 
 ---
 

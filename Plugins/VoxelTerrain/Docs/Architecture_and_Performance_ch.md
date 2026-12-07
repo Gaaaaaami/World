@@ -456,6 +456,11 @@ LOD1 441 / 3.11 M、LOD2 1 043 / 10.95 M。细节没有消失，它换到了一�
 视角建出的窗口。舍入用的是*有效* MaxLOD，也就是内存门控削减之后的值，于是一个被门控停止流送的级别不会再把
 它的子区块按它去舍入。
 
+对齐只是覆盖规则需要的一半。`BuildCoverageWindows` 接着调用 `VoxelLOD::EnsureNestingMargin`，它把每一级较粗的
+窗口增长到至少比下一级窗口的覆盖范围多守住 `MinNestingMarginChunks`（默认 1）个属于自己的区块，而
+`StreamDiag LOD<n>: window … nesting-margin=N` 字段报告算出来的值（`8 2 2` 是 `nesting-margin=2`，`4 1 1` 是 `1`）。
+为什么需要余量而对齐不够——就是本节后面壳 1 那段故事。
+
 同一会话、同一趟下降（`VoxelTerrain.AutoMoveView 0 0 -1600 6 100 0.5 0 0`，视角目标在 Z = -1 600 m，静止的
 `StreamDiag fps` 窗口取在移动停止之后；`ab_newalign.csv` / `ab_oldalign.csv`）：
 
@@ -492,7 +497,7 @@ LOD0 439 / 4.37 M、LOD1 404 / 3.34 M、LOD2 529 / 5.77 M——`RESULT CLEAN` �
 帧时间一对一地跟着 `GPUTime` 和提交数走，而两半的流送侧代价相同。第二个配置**不能出厂**——见下面关于壳 1
 的说明——但它量化了一个帧里有多少是地形自己的提交。
 
-### 没有用的两条路：深度 prepass，以及地下的 `LODShellChunks 1`
+### 没有用的深度 prepass，以及一个层级界面曾经坏在哪里
 
 **深度 prepass。** 用 `-cvarsini=` 传一个 `ConsoleVariables.ini`，在 `[Startup]` 段里写 `r.EarlyZPass 0`（日志里
 确认：`LogConfig: Set CVar [[r.EarlyZPass:0]] … LastSetBy: ConsoleVariablesIni`）测不出任何变化：静止 124.9-125.0 fps、
@@ -531,12 +536,54 @@ LOD0 / LOD≤1 / LOD≤2 三处 WATERTIGHT，830 常驻 / 3.21 M 三角形下 15
 有几何 439 / 404 / 529、内部边 6 544 233 / 11 556 293 / 20 200 921、`RESULT CLEAN` 加 LOD0 / LOD≤1 / LOD≤2 三处
 WATERTIGHT、NormalCheck 4.45 %），所以这个等待从来不是出厂窗口正确性的来源。
 
-剩下的一个缺陷是网格化层面的，而且现在看得见而不被遮蔽：同一个运行报 `cracks=1983 -> RESULT BROKEN`，落在五个
-`mask=0` 的 LOD2 区块上（问题边 1043 / 424 / 337 / 90 / 89，第一条问题边 (-25 331.25, 8 800, -153 600) cm）。
-一个粗区块的更细邻居被一个*更更细*的窗口覆盖时，那一侧没有格点数据可用——`TransitionMaskFor` 只看下一层，
-也就是 `Key.LOD - 1` 的 `FineFaceChunks`——于是它把整个面当普通面网格化，而真正填那个体积的几何细两级。修它要么需要跨两级的 transition 面，要么需要为一个被覆盖的更细区块保留体素数据但不建网格；两者都还没做。
-实际结论是：`LODShellChunks 2` 不只是性能旋钮——壳厚 2 才能保证每个常驻区块的面组最多只碰到一级的 LOD 差，而那正是
-`TransitionMaskFor` 能表达的范围。因此 `LODShellChunks 2` 仍然是这个构建出厂的最小壳，`StreamingMaxLOD 3` 仍然不支持（故障排查 §2.1）。
+**层级界面上的两个缺陷现在都修好了，而且修的是窗口规则，不是网格化器。** 上面那个网格化缺口是两层缺陷叠在
+一起的最后症状，记录它们的日志行都留在这里，因为每一行正是辨认那一层的依据。
+
+**缺陷 1：对齐可能把窗口平移而不是撑大。** `AlignWindowForCoverage` 只把下界舍入到 `WindowAlign`，再由一个
+对齐过的*尺寸*推出上界——那是平移，不是增长。壳 1 时 LOD1 窗口因此落在 `[-3..3)`，正是 LOD0 窗口结束的那个平面，
+于是那平面上的每个 LOD1 区块的覆盖范围都在 LOD0 窗口之内，被 `IsCoveredByFiner` 丢弃——失败的运行打印的是 256 个
+LOD1 窗口格里 `covered-by-finer=50`。只有两个界一起向外才能修：`[-4..4)` 既对齐，又留出 `[-4..-3)`，而那正是必须
+与 LOD0 区块 (-2, 1, -13) 缝合的那个 LOD1 区块所在的位置。`Tools/tv_lod_policy.py` 一直都是两个界一起增长的，
+这就是离线模型从不复现这个缺陷的原因。
+
+**缺陷 2：单靠对齐无法保证一个层级界面存在。** 覆盖由*更细*的窗口决定，所以一个 LOD-(L-1) 区块只要覆盖范围落在
+LOD-(L-2) 窗口之内就会被丢弃，无论它自己的窗口怎么界定。如果此时 LOD-(L) 窗口正好结束在同一平面，那常驻的
+LOD-(L) 区块就没有 LOD-(L-1) 邻居可让 Rule 2 找到，而直接隔着那个面的却是细两级的区块。`VoxelTerrain.AutoDumpPatch
+-1 0 -6 2 4 0 1 0 1` 证明了这点：那个 LOD2 区块的四个 LOD1 面邻居全是 `MISSING`，而运行里另一个缺四个中两个的区块
+报 `BuildFineFace failed (the mesher skips this face)`——整个面组被跳过，这也正是它 4 096 条边界边里有 1 043 条根本
+未被使用、而不是开口子的原因。
+
+**修好两者的规则**是 `VoxelLODUtil.h` 的第 8 条：每一级较粗的窗口必须在所有六个方向上，与下一级窗口的覆盖范围
+之间留下至少一个属于它自己的整块。实现是 `VoxelLOD::EnsureNestingMargin`（按对齐步长向外增长直到余量成立，再重新
+对齐）与 `UVoxelTerrainComponent::MinNestingMarginChunks`（默认 1；`VoxelTerrain.NestingMargin 0` 关掉它以便测量，
+`2` 重现壳厚 2 原本保证的厚度）。`BuildCoverageWindows` 先对齐再强制，用的都是各个 LOD 自己的区块单位，每条
+`StreamDiag LOD<n>` 行都会打印算出来的值（`nesting-margin=N`，为 0 时另有一条警告）——这条字段正是规则存在之前
+指出那些坏帧的东西。壳 2 本来就满足它，所以出厂行为没有任何变化：带着这条规则 `8 2 2` 测得逐字不变
+（`margin_822.log`：常驻 4 225、有几何 1 372、12.85 M 三角形、128.0-128.8 fps、内部边
+6 544 233 / 11 556 293 / 20 200 921、跳过边界边 8 460 / 12 836 / 24 022、LOD1 与 LOD2 都是 `nesting-margin=2`）。
+
+带规则 8 的实测，地下视角（`AutoStreamRadius 4 1 1 2`、`AutoMoveView 0 0 -1600 6 100 0.5 0 0`，等它静止后再检查，
+`margin_shell1_deep.log`、`margin_lod3_deep.log`）：
+
+| 窗口 | 常驻 | 有几何 | 三角形 | 静止帧率 | 结论 |
+|---|---|---|---|---|---|
+| `4 1 2` 壳 2，MaxLOD 2 | 1 850 | 1 146 | 10.73 M | 124.6-125.1 | CLEAN，LOD0 / ≤1 / ≤2 WATERTIGHT |
+| `4 1 1` 壳 1，MaxLOD 2 | 1 181 | 554 | 4.90 M | **148.9-149.9** | CLEAN，LOD0 / ≤1 / ≤2 WATERTIGHT |
+| `4 1 1 2 3` 壳 1，MaxLOD 3 | 1 517 | 879 | 10.36 M | 131.1-131.5 | CLEAN，LOD0 / ≤1 / ≤2 / ≤3 WATERTIGHT |
+
+地表（`AutoMoveView 1200 600 0 12 20 4`，`margin_shell1_surface2.log`、`margin_lod3_surface.log`）：`4 1 2` =
+1 850 / 751 / 6.81 M / 154.2-154.5 fps；`4 1 1` = 1 110 / 440 / 3.90 M / **164.3 fps**；`4 1 1 2 3` =
+1 110 / 545 / 6.02 M / 143.2-144.2 fps。这些运行每一条都打印 `Volume overlap: none … RESULT CLEAN`、低于流送上限的
+每一级 `RESULT WATERTIGHT`、`RESULT NORMALS ARE GEOMETRY-TRUE`、0 个 churn，以及开启的记忆闸门停在 cut level 0
+（峰值 commit 4.21-7.22 GiB，对应 5.88-8.15 GiB 的系统余量）。
+
+**壳 1 用这些帧换来的是视距，文档不该假装那不是代价。** 最粗的那一级窗口决定流送区域的外缘，`StreamDiag` 的窗口行
+给出精确值：`4 1 2` 的 LOD2 窗口宽 10 块 = 2 560 m，`4 1 1` 是 8 块 LOD2 = 2 048 m，`8 2 2` 是 12 块 = 3 072 m，而
+`4 1 1 2 3` 是 8 块 512 m 的 LOD3 = 4 096 m。壳 1 在同样半径下少画五分之一的世界，所以它更快。加第四级 LOD 把外缘
+推到壳 2 从未到达的地方（4 096 m，对比 `8 2 2` 的 3 072 m），代价是区块数——地下 1 517 常驻、131 fps，地表 143 fps，
+也就是并不比在更短视距出厂的壳 2 更快。因此出厂默认仍然是 `LODShellChunks 2`，而 `LODShellChunks` 现在才是它本来该
+是的东西：一个成本与视距旋钮，水密性的契约由 `MinNestingMarginChunks 1` 承担。`StreamingMaxLOD 3` 不再坏掉（故障
+排查 §2.1）；它只是把同样的绘制体量花得更远的第二种方式。
 
 ---
 

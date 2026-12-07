@@ -195,13 +195,20 @@ public:
      * Highest LOD streaming is allowed to use. 0 reproduces the single-LOD behaviour.
      * A LOD L chunk covers a 2^L cube of LOD0 chunks, so this trades triangles for draw
      * calls in the outer shells. The rules that keep the shells watertight (aligned windows,
-     * fully covered chunks dropped, four finer chunks per transitioned face, per-lattice-point
-     * primary/secondary positions) are documented in VoxelLODUtil.h.
+     * a nesting margin over the level below, fully covered chunks dropped, four finer chunks per
+     * transitioned face, per-lattice-point primary/secondary positions) are documented in VoxelLODUtil.h.
+     * Streaming to VoxelLOD::MaxLOD (3) is measured watertight since MinNestingMarginChunks exists:
+     * `4 1 1 2 3` puts the outer edge 4 096 m across for 1 517 resident chunks at 131 fps deep, which is
+     * more range and less frame rate than shipping shell 2 (Architecture_and_Performance §7).
      */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "Max Streaming LOD", ClampMin = "0", ClampMax = "3"))
     int32 StreamingMaxLOD = 2;
 
-    /** Extra thickness added to every LOD shell, in that shell's own chunk units. */
+    /**
+     * Extra thickness added to every LOD shell, in that shell's own chunk units. This is the outer-range
+     * knob, not the watertightness knob: MinNestingMarginChunks is what guarantees a level interface exists,
+     * so a shell of 1 is watertight too and only sees less (2 048 m across where a shell of 2 sees 2 560 m).
+     */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "LOD Shell Thickness", ClampMin = "1", ClampMax = "8"))
     int32 LODShellChunks = 2;
 
@@ -213,6 +220,17 @@ public:
      * against the rule it replaces (`VoxelTerrain.AlignPolicy 1`).
      */
     int32 CoverageAlignMode = 0;
+
+    /**
+     * How many chunks of its own a LOD window must keep between itself and the window of the level below,
+     * on every side (VoxelLOD::EnsureNestingMargin). 1 is the watertight minimum: it is what guarantees a
+     * resident LOD-L chunk always has an LOD-(L-1) neighbour to stitch a transition face against, which a
+     * shell count alone does not promise once the coverage rule starts dropping covered chunks. 0 restores
+     * the older behaviour - a window is only aligned, never grown for margin - and exists to measure the
+     * difference (`VoxelTerrain.NestingMargin 0`), not for shipping.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "Nesting Margin Chunks", ClampMin = "0", ClampMax = "4"))
+    int32 MinNestingMarginChunks = 1;
 
     /**
      * Streaming memory governor.

@@ -79,7 +79,7 @@ LOD1 206 常驻 + 50 covered-by-finer、LOD2 224/224，0 个未填满格、`requ
 （问题边 1043 / 424 / 337 / 90 / 89，第一条问题边 (-25 331.25, 8 800, -153 600) cm）：粗区块的更细邻居被一个
 更更细的窗口覆盖时，那一侧没有格点数据（`TransitionMaskFor` 只看 `Key.LOD - 1` 的 `FineFaceChunks`），
 于是那个面被平平地网格化，而真正填那个体积的几何细两级。修法二选一：跨两级的 transition 面，或者
-为被覆盖的更细区块保留体素数据但不建网格。
+为被覆盖的更细区块保留体素数据但不建网格。→ 实际的修法不是这个（见 §6b）：网格化器不需要动，坏的是窗口规则。
 
 ### 3. 没有用的杆（实测）
 
@@ -213,20 +213,63 @@ LOD1 206 常驻 + 50 covered-by-finer、LOD2 224/224，0 个未填满格、`requ
   `audit_deep` vs `audit_deep2` vs `audit_surface`）→ SelfTest 的 GB 级边表会把大量页 fault 进来，它结束后的一段窗口
   帧数偏低。文档里不要把这两种窗口放进同一列。
 
+### 6b. 层级界面缺陷：定位完成并修好（对齐只平移不增长 + EnsureNestingMargin）
+
+证据链（不再是假设）：`ab_shell1_covfix.log` 里五个 `mask=0` 的 LOD2 区块全在 Z 带 -6，即 LOD0 窗口结束的那个平面；
+`VoxelTerrain.AutoDumpPatch -1 0 -6 2 4 0 1 0 1` 报那个 LOD2 区块的四个 LOD1 面邻居全是 `MISSING`，另一个缺 2/4 的区块
+报 `BuildFineFace failed (the mesher skips this face)` ⇒ 整个面组被跳过（1043 条边界边不是开口子，是根本没被用到）。
+
+- **缺陷 1**：`AlignWindowForCoverage` 只舍入下界、由一个对齐过的*尺寸*推出上界 ⇒ 平移窗口而不是撑大窗口。壳 1 时
+  LOD1 窗口落在 `[-3..3)`，与 LOD0 窗口同界，于是那个平面上的每个 LOD1 区块都被 `IsCoveredByFiner` 丢弃（日志里
+  `covered-by-finer=50`）。改成两界都向外。`Tools/tv_lod_policy.py` 本来就两界都增长，这就是离线模型不复现的原因。
+- **缺陷 2**：覆盖由*更细*的窗口决定 ⇒ 只对齐无法保证层级界面存在。新增规则 8（`VoxelLODUtil.h` 顶部契约段）+
+  `VoxelLOD::WindowNestingMargin` / `EnsureNestingMargin`（`VoxelLODUtil.h:378` / `:407`）+ UPROPERTY
+  `MinNestingMarginChunks = 1`（`VoxelTerrainComponent.h:226`，Clamp 0…4）+ 控制台命令 `VoxelTerrain.NestingMargin [n]`
+  （`VoxelTerrainComponent.cpp:5220+`）+ `StreamDiag LOD<n>: … nesting-margin=N`（为 0 时额外警告）。
+  `BuildCoverageWindows` 先对齐再强制（cpp:1270），诊断处读取实际值（cpp:1314 / :1963）。
+
+实测（同一构建、同一走法、空机器、`-ExecCmds` 用逗号）：
+
+| 窗口 | 视角 | 常驻 | 有几何 | 三角形 | 静止 fps | 结论 | 日志 |
+|---|---|---|---|---|---|---|---|
+| `4 1 2` maxLod 2（出厂） | -1 600 m | 1 850 | 1 146 | 10.73 M | 124.6-125.1 | CLEAN + 三级 WATERTIGHT | `audit_deep2.log` |
+| `4 1 2` | 地表行走 | 1 850 | 751 | 6.81 M | 154.2-154.5 | 同上 | `audit_surface.log` |
+| `8 2 2` | -1 600 m | 4 225 | 1 372 | 12.85 M | 128.0-128.8 | 逐字不变，`nesting-margin=2` | `margin_822.log` |
+| `4 1 1` maxLod 2 | -1 600 m | 1 181 | 554 | 4.90 M | **148.9-149.9** | CLEAN + 三级 WATERTIGHT | `margin_shell1_deep.log` |
+| `4 1 1` maxLod 2 | 地表行走 | 1 110 | 440 | 3.90 M | **164.3** | CLEAN + 三级 WATERTIGHT（修之前这里 cracks=1396） | `margin_shell1_surface2.log` |
+| `4 1 1 2 3` maxLod 3 | -1 600 m | 1 517 | 879 | 10.36 M | 131.1-131.5 | CLEAN + 四级 WATERTIGHT，峰值 commit 5.59 GiB | `margin_lod3_deep.log` |
+| `4 1 1 2 3` maxLod 3 | 地表行走 | 1 110 | 545 | 6.02 M | 143.2-144.2 | CLEAN + 四级 WATERTIGHT，峰值 commit 4.76 GiB | `margin_lod3_surface.log` |
+
+边数：壳 1 maxLod 2 地下 1 684 902 / 3 869 620 / 7 707 591（跳过边界边 6 666 / 7 558 / 13 323），地表
+2 886 570 / 4 465 134 / 6 136 798（4 566 / 4 698 / 8 068）；maxLod 3 地下再加 16 274 369（28 853）、地表 10 226 056（16 453）。
+NormalCheck 全部 `RESULT NORMALS ARE GEOMETRY-TRUE`（地下壳 1 310 667 / 5 361 657 = 5.79 %，地表 115 568 / 4 372 166 = 2.64 %）。
+
+**视距账（诚实版）**：最粗窗口的宽度决定视距——`4 1 2` 是 10 块 LOD2 = 2 560 m，`4 1 1` 是 8 块 LOD2 = 2 048 m，
+`8 2 2` 是 12 块 = 3 072 m，`4 1 1 2 3` 是 8 块 512 m 的 LOD3 = 4 096 m。壳 1 的帧数是少画五分之一的世界换来的，
+maxLod 3 把外缘推到最远但更贵（地下 131 fps）。**出厂默认不动（`LODShellChunks 2`）**；`LODShellChunks` 从此只是成本与
+视距旋钮，水密契约是 `MinNestingMarginChunks 1`。
+
+文档已同步（en+ch）：`VoxelLODUtil.h` 规则 8 + 约定段；Architecture §7 新增“层级界面”小节（含表格与视距账）；
+Troubleshooting §2.1 的 shell 1 条目重写为已修并给出实测；Configuration_Reference 属性表补 `LODShellChunks`（原本缺行）
+与 `MinNestingMarginChunks`、命令表补 `VoxelTerrain.NestingMargin`、`StreamRadius` 里“maxLod 3 不受支持”改成受支持；
+C++_API_Reference 的 VoxelLOD 行补 `WindowNestingMargin` / `EnsureNestingMargin`。
+
+新的测量坑（本轮踩到）：一次 surface 运行被外部关掉游戏窗口中断（`LogEngine: All Windows Closed` →
+`RequestExit(0, UGameEngine::Tick.ViewportClosed)`），而且它的 `StreamDiag fps` 行自己带了 “no window focus” 节流警告
+⇒ 那个 log 作废重跑。判据：`grep -c "no window focus" <log>` 必须为 0。
+
 ### 7. 下一步（顺序）
 
 1. 用户在 DebugGame 编辑器里按 Stop 复测崩溃（DebugGame DLL 已重建）：期望不再 `0xC0000005`，并且日志里有
    `StreamDiag teardown: N chunk worker task(s) were in flight when UEDPIE_0_DIM-2 began tearing down; …`。
    如果还崩，把这行贴出来：它在不在，决定下一刀是查 worker 还是查别的东西。
-2. 壳 1 / maxLod 3 的下一个障碍现在是网格化：让粗区块能对“被更更细窗口覆盖的更细邻居”做出正确的面
-   （跨两级 transition，或为被覆盖的 LOD1 区块保留体素数据但不建网格）。验证命令：
-   `VoxelTerrain.StreamRadius 4 1 1 2` + `AutoMoveView 0 0 -1600 6 100 0.5 0 0` + `AutoSelfTest 115 1 2 10 64`
-   （现在是 `cracks=1983`、五个 `mask=0` 的 LOD2 区块），并且必须重跑 `8 2 2` 回归（现在也是逐字不变）。
-3. 若修好：决定出厂默认（`4 1 1` maxLod 3 或 `4 1 1` maxLod 2）；修不好就出厂 mode 0 + shell 2，并把
-   shell 1 / MaxLOD 3 在文档里标成不支持（已写）。
+2. 由用户决定出厂窗口：`4 1 2`（地表 154.2-154.5 / -1 600 m 124.6-125.1，视距 2 560 m）还是 `4 1 1`（164.3 /
+   148.9-149.9，视距 2 048 m）——现在两者都水密，差别只是看多远。切换：组件 `LODShellChunks`，或会话里
+   `VoxelTerrain.AutoStreamRadius 4 1 1 2`。要多视距而不是多帧数就用 `maxLod 3`（4 096 m、1 517 常驻、131 fps）。
+3. 在编辑器与实玩里目视核对窗口（近处细节与 transition 带）——目前只有 headless 自测跑过。
 4. 剩下的帧数杠杆是提交数（Basepass 424 → 193 当窗口变小时）：`FVoxelSceneProxy::GetDynamicMeshElements` /
    批量合并区块网格。
-5. 出厂 `StreamingMaxLOD 3` 之前重测内存（更大半径、空机器）。
+5. 如果要把 `maxLod 3` 出厂，先在更大半径、空机器上重测内存（现在的最深实测：1 517 常驻、峰值 commit 5.59 GiB）。
 6. 可选小项（不影响契约）：`CreateSceneProxy` 的重放缺口（Troubleshooting §2.8）；植被没接线时可以考虑关掉
    `PrewarmHISMPool(256)`。
 

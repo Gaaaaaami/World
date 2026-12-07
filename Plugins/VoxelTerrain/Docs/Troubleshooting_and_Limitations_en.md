@@ -97,8 +97,13 @@ This is draw volume, not streaming, and it is measurable in the log (§7 of Arch
   `8 2 2` at -1 600 m is 5 324 resident / 14.81 M triangles / 123.5-124.0 fps under mode 1 and 4 225 resident /
   13.48 M triangles / 124.6-125.8 fps under mode 0, and `4 1 2` there is 1 850 / 10.73 M / 124.6-125.8).
   The shipped window on the current build measures 1 850 resident / 751 with geometry / 6.81 M triangles at
-  **150.1-152.5 fps** walking at the surface, 124.5-125.1 fps settled at -1 600 m and 195.5-197.8 fps settled at
-  -2 400 m (`World_covfix_surface.log`, `World_covfix_412.log`, `World_covfix_deep2400.log`; Architecture §7).
+  **154.2-154.5 fps** walking at the surface and 124.6-125.1 fps settled at -1 600 m (`audit_surface.log`,
+  `audit_deep2.log`, `margin_822.log`; Architecture §7). Shrinking the shell to 1 (`VoxelTerrain.AutoStreamRadius 4 1 1 2`)
+  measures 1 110 / 440 / 3.90 M at **164.3 fps** at the surface and 1 181 / 554 / 4.90 M at **148.9-149.9 fps** at -1 600 m,
+  and it is now watertight - but the `StreamDiag` window lines show why that is not free: its coarsest window is 8 LOD2
+  chunks wide (2 048 m across) where `4 1 2` streams 10 (2 560 m) and `8 2 2` streams 12 (3 072 m). Shell 1 buys frames by
+  streaming less world, which is a legitimate dial and not a free win (Architecture §7 has the whole comparison, including
+  `maxLod 3`, which reaches 4 096 m for 1 517 resident chunks at 131 fps deep).
 * What does not help, measured on this map: `r.HZBOcclusion 1` (124.5-124.7 fps, and
   `DrawCall/BeginOcclusionTests` stays 0.00), `r.AmbientOcclusion.Compute 0` (125.1-125.2 fps), and trying to
   keep the view distance by raising `LODShellChunks` (`4 1 4` measured 33.46 M resident triangles and 101 fps,
@@ -325,18 +330,29 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   older rule (`AlignPolicy 1`) grew the LOD0 window from 1 944 to 3 200 cells in the same `8 2 2` run, which is why
   it pays for about half again as many LOD0 chunks. `VoxelTerrain.StreamRadius <xy> [z] [shell] [maxLod]` changes
   the radii at runtime, which is how the odd-parity cases were verified.
-* `LODShellChunks 1` (and `StreamingMaxLOD 3`) leave window cells unfilled when the view is underground: 9 of the
-  224 LOD2 cells a `4 1 1 2` window demands at -1 600 m (mode 0) or 15 of 141 (mode 1), `requested=0`, the resident
-  count frozen 50 s after the movement stops, and `AutoSelfTest` then reads `RESULT BROKEN (STREAMING NOT SETTLED)`
-  with 2 310 / 811 cracks. At the surface the same `4 1 1 2` window is fully settled and watertight, so this is a
-  deep-view stall in the coarse request path rather than a shell rule that never works; both alignment rules fail
-  it, so it predates the coverage-alignment change. Making that wait coverage-aware
-  (`&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)` in `BuildChunkMeshJob`) does clear the stall - the deep
-  `4 1 1 2` window then fills completely (224 of 224 LOD2 cells, 0 unfilled, `requested=0`, 162.3-162.8 fps) and the
-  shipped `8 2 2` regression stays byte-identical - but the same run then reports `cracks=1983` on five LOD2 chunks
-  with `mask=0`: a coarse chunk facing a fine neighbour that a *finer* window covers has no lattice data on that side
-  (`TransitionMaskFor` looks one level down only) and meshes that face flat. Architecture §7 has both halves.
-  Until that second half is fixed, keep `LODShellChunks 2` or larger.
+* `LODShellChunks 1` and `StreamingMaxLOD 3` are no longer broken; both used to fail at the plane where two LOD windows
+  end at the same place, and the fix is a window rule. The history is worth keeping because the symptom was misleading.
+  The first failure was a stall: 9 of the 224 LOD2 cells a `4 1 1 2` window demands at -1 600 m (mode 0) or 15 of 141
+  (mode 1), `requested=0`, the resident count frozen 50 s after the movement stops, `AutoSelfTest` reading
+  `RESULT BROKEN (STREAMING NOT SETTLED)` with 2 310 / 811 cracks. Making the coarse request wait coverage-aware
+  (`&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)` in `BuildChunkMeshJob`) cleared that - the window filled
+  completely (224 of 224, `requested=0`, 162.3-162.8 fps) - and what remained is what it had been hiding:
+  `cracks=1983` on five LOD2 chunks with `mask=0`, all of them at the plane where the LOD0 window ends. Two defects were
+  stacked under that line: `AlignWindowForCoverage` rounded only the low bound and re-derived the high bound from an
+  aligned *size*, which shifts a window instead of growing it, and alignment by itself cannot guarantee that a level
+  interface exists because coverage is decided by the *finer* window. `VoxelLOD::EnsureNestingMargin` (rule 8 of
+  `VoxelLODUtil.h`) now grows every coarser window until at least one whole chunk of its own is left between it and the
+  footprint of the level below, on all six sides; `MinNestingMarginChunks` (default 1) sets it, the console command
+  `VoxelTerrain.NestingMargin <n>` changes it at runtime for measurement, and each `StreamDiag LOD<n>` line reports what
+  was computed (`nesting-margin=N`, with a warning when it is 0). After the fix the `4 1 1 2` walk at -1 600 m is
+  `RESULT CLEAN` and `RESULT WATERTIGHT` at LOD0 / LOD≤1 / LOD≤2 (1 684 902 / 3 869 620 / 7 707 591 internal edges,
+  6 666 / 7 558 / 13 323 skipped boundary), 1 181 resident, 554 with geometry, 4.90 M triangles, 148.9-149.9 fps, 0 churn,
+  physical 3.22 GiB / commit 4.09 GiB (peak 4.49), guard on at cut level 0; at the surface the same window is watertight
+  too (1 110 resident, 3.90 M triangles, 164.3 fps) where the pre-margin build cracked 1 396 edges at 1 040 resident.
+  `maxLod 3` passes at both heights (`margin_lod3_deep.log` 1 517 resident, 4 levels watertight, 131.1-131.5 fps, peak
+  commit 5.59 GiB; `margin_lod3_surface.log` 1 110 resident, 6.02 M triangles, 143.2-144.2 fps, peak commit 4.76 GiB).
+  `8 2 2` is byte-identical with the rule in place - shell 2 already reports `nesting-margin=2` - so nothing that shipped
+  before changed behaviour. What shell 1 does change is range: see the measurement paragraph above and Architecture §7.
 * A chunk kept only by the one chunk of unload slack used to be kept forever, and that was the source of
   both moving-camera failures. After the view moved, a row of LOD0 chunks left in the slack kept meshing
   ground its resident LOD1 parent already covered (`fully redundant=0, partially overlapped=68`), and at
