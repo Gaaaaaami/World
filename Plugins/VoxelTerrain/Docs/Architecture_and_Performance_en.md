@@ -623,7 +623,9 @@ edges, first problem edge (-25 331.25, 8 800, -153 600) cm). A coarse chunk whos
 *finer* window has no lattice data on that side — `TransitionMaskFor` looks one level down only, at the
 `FineFaceChunks` of `Key.LOD - 1` — so it meshes that face flat while the geometry actually filling that volume is
 two levels finer. Fixing it means either a two-level transition face or keeping voxel data for a covered fine chunk
-without meshing it; neither is done. `LODShellChunks 2` therefore stays the smallest shell this build ships and
+without meshing it; neither is done. The practical reading is that `LODShellChunks 2` is not only a performance
+knob: a shell of 2 is what keeps every resident chunk's face group adjacent to at most a one-level LOD difference,
+which is what `TransitionMaskFor` can express. `LODShellChunks 2` therefore stays the smallest shell this build ships and
 `StreamingMaxLOD 3` stays unsupported (§2.1 of Troubleshooting).
 
 ---
