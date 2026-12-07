@@ -504,6 +504,12 @@ LOD0 439 / 4.37 M、LOD1 404 / 3.34 M、LOD2 529 / 5.77 M——`RESULT CLEAN` �
 `ShouldRenderInDepthPass`（`FPrimitiveSceneProxy::ComputeViewRelevance`）。再把 Nanite 与 Virtual Textures 一起去掉
 （`r.Nanite 0 r.VirtualTextures 0`）量到 124.3 fps、`GPUTime` 7.80 ms——仍然和基线同一个帧时间。prepass 不是帧的去向。
 
+**`-ExecCmds` 的列表是用逗号分隔，不是分号。** `-ExecCmds="A; B; C"` 只会跑 `A`：分号留在第一条命令的参数文本里，
+对其余部分日志里什么都不会写，于是一个本来应当“检查完再退出”的会话会永远流送下去，必须从外部 kill，它的结论也就丢了
+——而日志看上去倒像是 `VoxelTerrain.AutoSelfTest` 与 `VoxelTerrain.AutoQuit` 被从命令行里删掉了。写成
+`-ExecCmds="A, B, C"`。插件每一个排期命令在被接受时都会打印自己的那一行（`AutoQuit: session ends in N s`、
+`AutoSelfTest …`、`AutoStreamRadius: … in N s`），所以某个排期步骤假设都没有 = 它根本没被执行。
+
 **地下的 `LODShellChunks 1`。** 壳 1 才是帧率所在（821–830 常驻、3.2–3.4 M 三角形、静止 158–170 fps），而且它在地
 表是可靠的：视角目标在 Z ≈ 0 的 `4 1 1 2` 完全静止——0 个未填满的窗口格、0 个窗口外的常驻区块、`RESULT CLEAN`、
 LOD0 / LOD≤1 / LOD≤2 三处 WATERTIGHT，830 常驻 / 3.21 M 三角形下 157.9–158.3 fps。它在地下坏掉：同一个 `4 1 1 2`

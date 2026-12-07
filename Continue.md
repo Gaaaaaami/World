@@ -5,7 +5,7 @@ Last updated: 2026-12-07 (latest session) — 窗口覆盖对齐改为出厂 mod
 深度 prepass 被实测否定；`LODShellChunks 1` 在地表可用、在地下停滞（未填满的窗口格）。文档（en + ch）同步。
 本轮的实测数据、验证命令、遗留问题与下一步见下一节。
 
-## 最新一轮 / Latest session digest (2026-12-07 晚段 — 覆盖对齐 mode 0、AlignPolicy、窗口策略 A/B、prepass 否定、shell 1 停滞)
+## 最新一轮 / Latest session digest (2026-12-07 晚段 — 覆盖对齐 mode 0、AlignPolicy、窗口策略 A/B、prepass 否定、shell 1 停滞、崩溃修复与稳定性审计)
 
 **状态**：`Result: Succeeded`（UE5.8 Win64 Development，`Tools/_scratch/build_alignpolicy.txt`，无新 warning）。
 当前构建重现出厂回归：`VoxelTerrain.StreamRadius 8 2 2 2` + `AutoSelfTest 95 2 2 10 64` + `AutoNormalCheck 2 8`
@@ -117,7 +117,7 @@ LOD1 206 常驻 + 50 covered-by-finer、LOD2 224/224，0 个未填满格、`requ
 
 修：
 - `VoxelGenerator.cpp`：`TexFbm2D` / `TexFbm3D` 改成取共享层数组的**副本**（`const TSharedPtr<…> Layers = Global…`），
-  采样期间数组一定活着。数值行为逐字不变。
+  采样期间数组一定活着。数值行为逐字不变。（**本轮已被 §6 的发布/快照机制取代**：安全的代价是每次采样两次引用计数。）
 - `VoxelTerrainComponent.h/.cpp`：新增 `WorkerTasksInFlight`（`TSharedPtr<std::atomic<int32>>`，构造里创建）+
   `FWorkerTaskGuard`（在每个 worker 体最前面声明，早退路径也计数）+ `WaitForWorkerTasks(TimeoutMs=15000)`；
   调用点两处：`FWorldDelegates::OnWorldBeginTearDown`（最早的拆卸信号，先于 `CleanupWorld` 与 GC，句柄
@@ -130,22 +130,105 @@ LOD1 206 常驻 + 50 covered-by-finer、LOD2 224/224，0 个未填满格、`requ
 坑（留给下一轮）：
 - **DebugGame 还没重建**：用户的 `UnrealEditor-Win64-DebugGame.exe`（PID 13752）开着 →
   `Unable to build while Live Coding is active`。改了组件成员布局必须关编辑器再建 DebugGame。
+  （**本轮已解决**：没有编辑器进程时 `Build.bat WorldEditor Win64 DebugGame` 成功，见 §6。）
 - 那次 `8 2 2` 回归重跑（`Saved/Logs/crashfix_regression.log`）**作废**：机器上有 2.6 GB 的编辑器进程 →
   physical headroom 掉到 1.9-2.2 GiB → 内存护栏 cut level 2 → `streaming MaxLOD 0` → 未填满窗口格 949/562 →
   `RESULT BROKEN (STREAMING NOT SETTLED)`。这是护栏+邻居进程的测量结果，不是新 bug；要在空机器上重跑再比对
   6 544 233 / 11 556 293 / 20 200 921。
 
-### 6. 下一步（顺序）
+### 6. 稳定性审计：其余崩溃点与内存泄漏（不改性能的那一轮）
 
-1. 壳 1 / maxLod 3 的下一个障碍现在是网格化：让粗区块能对“被更更细窗口覆盖的更细邻居”做出正确的面
+**修掉的三处**
+
+1. 噪声表的生命周期改成显式发布：`VoxelNoiseTables::Publish(New2D, New3D)`（`VoxelGenerator.h` 声明，
+   `VoxelGenerator.cpp` 实现：锁里一次性交换两半 + `std::atomic<uint32>` 版本号）+ `Get()`（**每线程**快照，
+   版本号不同才进锁重拷）。上一轮的修法（每次调用拷贝一次 `TSharedPtr`）虽然安全，但给洞穴路径每个体素加了两次
+   引用计数；现在每次调用只剩一个 relaxed 读 + 可预测分支。`LoadNoiseTextureData()` 里两处直接赋值合并成函数末尾
+   一次 `Publish`（旧写法会让 worker 一瞬间看到新 2D 配旧 3D，而且是在被读的同时写那个 shared_ptr 对象本身）。
+2. worker 早退时的派发记录泄漏：新增私有 `ForgetRequestedChunk(FChunkKey)`，worker 用
+   `AsyncTask(ENamedThreads::GameThread, …)` 回报。不清记录的话那个区块永不重新派发（只有相机回到那里才看到的洞），
+   并且永久占用 `MaxConcurrentChunkRequests` 一个名额 → 其他窗口整场被限流。
+3. `BeginPlay` 里订阅 `OnWorldBeginTearDown` 之前先移除旧句柄（组件可以 BeginPlay 多次，而 EndPlay 只能移除一个
+   句柄）。同时把拆卸日志改成**每次拆卸都打**（含 0 在飞）：
+   `StreamDiag teardown: N chunk worker task(s) were in flight when <world> began tearing down; waited X s for them
+   (M resident chunks left)` —— 崩溃报告里它的缺失才能区分“屏障没跑”和“没有东西要等”。
+
+**查过、确认不需要改的地方**（列出来免得下一轮重查）
+
+- 工作线程派发只有两处：`SpawnChunkAsyncTask`（`Async(ThreadPool)`，行 859）与 `DispatchVegetationTask`（行 3389，
+  实际未被调用，行 2519 注释掉），两者都被 `FWorkerTaskGuard` 计数；其余 `AsyncTask` 都是 GameThread 且用
+  `WeakThis.Get()` 保护，拆卸后跑到也不会碰已销毁对象。
+- 四个 `ENQUEUE_RENDER_COMMAND`（1080 / 2252 / 2468 / 2822）捕获裸 `FVoxelSceneProxy*`：安全。proxy 只经引擎的正常
+  延迟删除路径（`FRenderProxy::FinishDestroy` → `QueueDeleteRenderProxy`）消失，同一个渲染队列里顺序保证 Add/Remove
+  先于删除；`if (Proxy)` 的判定在游戏线程上，不可能排在 `DestroySceneProxy` 之后入队；插件里没有手动 `delete SceneProxy`。
+- `FVoxelSceneProxy::DestroyRenderThreadResources()` 释放每个 chunk 的 VertexFactory + 三个 VB + IB ✓（GPU 缓冲不泄）；
+  `AddChunk_RenderThread` 对空网格与重复 key 都先释放旧资源 ✓；proxy 不存组件指针（构造里只取材质）✓ 渲染线程不碰游戏线程数据。
+- 卸载路径（行 2240-2245）把 `ChunkMeshes` / `ChunkVoxelData` / `ChunkLastActiveTime` / `ChunkTransitionMasks` /
+  `RequestedChunks` / `ChunkVersions` 全清 ✓（`ChunkTransitionMasks` 是覆盖规则新加的，曾被怀疑只增不删，实际有删）。
+- 碰撞池：`RemoveCollisionForChunk` → `ReturnCollisionComponent`（卸载 2287、重派 1115 都调）✓ 池只会长到并发峰值，
+  `ClearAllCollisions()`（EndPlay）销毁 pool + active。HISMI 池同理 `ReturnHISM` ✓。植被没接线 → 预热的 256 个 HISM
+  组件 `SetVisibility(false)` 且没有实例 → 不建 scene proxy，只是少量 UObject 内存，可忽略（若要省可关掉预热）。
+- BulkData：三处 `Lock(LOCK_READ_ONLY)` 都有配对 `Unlock()`，失败分支在 Lock 之后立即 continue/return ✓ 不会漏 Unlock。
+- `check(` 在插件里只有 1 处且不在 worker 路径，生成器 / 网格化 / proxy 里 0 处 ✓ DebugGame 不会因 check 崩。
+- 无 `AddToRoot` / `TStrongObjectPtr` / 裸 `new`（`new FVoxelSceneProxy` 交给组件所有权）✓；`Async(ThreadPool)` 丢弃
+  返回句柄在 DebugGame 日志里没有 “task handle destroyed without waiting” 警告 ✓。
+
+**确认存在但故意不改**
+
+- 编辑与粗区块网格化共享同一个 `FVoxelChunkData`（`ApplyEdit` 就地写体素，worker 通过 `Job->Sources` 读细区块）：
+  该数组一次分配、从不 resize，`FVoxel` 就是一个权重 → 最坏读到一个半写的边界体素，而编辑已经 bump 了
+  `ChunkVersions` → 下一拍重建。加锁等于给每个区块付钱。已写进 Troubleshooting §2.6。
+- `CreateSceneProxy()` 不把 `ChunkMeshes` 重放进新 proxy：今天插件与关卡里没有任何东西触发 proxy 重建（没有
+  `MarkRenderStateDirty` / `RecreateSceneProxy` / 可见性开关），所以是潜在缺口；正确重放点是
+  `FVoxelSceneProxy::CreateRenderThreadResources`（`GetScene()` 到那里才有效，`AddChunk_RenderThread` 要用它取
+  feature level）。已写进 Troubleshooting §2.8。
+
+**验证（全部逐字复现契约，性能未变差）**
+
+- Development 与 **DebugGame** 构建都成功：`Tools/_scratch/build_audit2.txt`、`build_audit3.txt`、
+  `build_audit_dbg.txt`（`UnrealEditor-VoxelTerrain-Win64-DebugGame.dll` 已更新 → 用户可直接在 DebugGame 编辑器按 Stop 复测）。
+- 出厂 `8 2 2` 回归在空机器上重跑（`Saved/Logs/audit_822.log`，补上上一轮作废的 `crashfix_regression.log`）：
+  `RESULT CLEAN` @ 4225 常驻，LOD0/1/2 = 439 / 404 / 529（`requested=0 unfilled window cells=0`），内部边
+  6 544 233 / 11 556 293 / 20 200 921（边界 8 460 / 12 836 / 24 022）→ `RESULT WATERTIGHT` ×3，NormalCheck 100.00 %
+  GEOMETRY-TRUE（615 564 / 13 818 334 = 4.45 %，lattice 19 608），`guard on, cut level 0`，physical 4.74 GiB /
+  commit 6.17 GiB（peak）/ headroom physical 3.93 GiB，`StreamDiag teardown: 0 … waited 0.00 s`，正常退出。
+- 深视口出厂窗口（`Saved/Logs/audit_deep2.log`，与 `World_covfix_412.log` 同命令）：RESULT CLEAN ×2、LOD≤2 内部边
+  16 867 434（边界 23 508）WATERTIGHT、125.0 / 125.1 / 124.7 / 124.6 fps @ 1850 常驻 / 1146 带几何 / 10.73 M tri、
+  churn 0 —— 与基线 124.5-125.1 一致。最后一对构建（Development + DebugGame）建完后再跑一遍同一命令
+  （`Saved/Logs/audit_final.log`）：边表逐字相同（1 026 152 / 6 984 599 / 16 867 434，边界 23 508）、NormalCheck
+  759 544 / 11 215 460、lattice 3 138、124.2-125.5 fps、`StreamDiag teardown: 0 … waited 0.00 s`、正常退出。
+- 地表出厂窗口（`Saved/Logs/audit_surface.log`）：154.2-154.5 fps @ 1850 / 751 / 6.81 M tri，physical 3.51 GiB /
+  commit 4.55 GiB（peak 4.59） —— 基线 150.1-152.5，未变差。
+- 拆卸屏障实跑（`Saved/Logs/audit_heavyquit3.log`）：`AutoStreamRadius 8 2 2 6 2` + `AutoQuit 7` →
+  `BeginTearingDown for /Game/Map/DIM-2` 之后打印 `StreamDiag teardown: 12 chunk worker task(s) were in flight when
+  DIM-2 began tearing down; waited 0.11 s for them (2155 resident chunks left)`，随后 `CleanupWorld …
+  bSessionEnded=true`、正常退出。这正是用户崩溃的那个时间窗。
+
+**本轮踩到的工具坑**
+
+- `-ExecCmds` 的分隔符是**逗号**，不是分号：`"A; B; C"` 只执行 A，而且日志对 B/C 半个字都没有 → 会话不退出、检查不
+  排期，看起来像命令被删了（`Saved/Logs/audit_deep.log` 就是这样：6 分钟不退出、没有 AutoSelfTest / AutoQuit 行）。
+  已写进架构篇 §7（中英）。
+- 顺带量到：同一场景、同一常驻集合，刚跑过 `AutoSelfTest` 的窗口是 124-125 fps，没跑过的是 152-154 fps（
+  `audit_deep` vs `audit_deep2` vs `audit_surface`）→ SelfTest 的 GB 级边表会把大量页 fault 进来，它结束后的一段窗口
+  帧数偏低。文档里不要把这两种窗口放进同一列。
+
+### 7. 下一步（顺序）
+
+1. 用户在 DebugGame 编辑器里按 Stop 复测崩溃（DebugGame DLL 已重建）：期望不再 `0xC0000005`，并且日志里有
+   `StreamDiag teardown: N chunk worker task(s) were in flight when UEDPIE_0_DIM-2 began tearing down; …`。
+   如果还崩，把这行贴出来：它在不在，决定下一刀是查 worker 还是查别的东西。
+2. 壳 1 / maxLod 3 的下一个障碍现在是网格化：让粗区块能对“被更更细窗口覆盖的更细邻居”做出正确的面
    （跨两级 transition，或为被覆盖的 LOD1 区块保留体素数据但不建网格）。验证命令：
    `VoxelTerrain.StreamRadius 4 1 1 2` + `AutoMoveView 0 0 -1600 6 100 0.5 0 0` + `AutoSelfTest 115 1 2 10 64`
    （现在是 `cracks=1983`、五个 `mask=0` 的 LOD2 区块），并且必须重跑 `8 2 2` 回归（现在也是逐字不变）。
-2. 若修好：决定出厂默认（`4 1 1` maxLod 3 或 `4 1 1` maxLod 2）；修不好就出厂 mode 0 + shell 2，并把
+3. 若修好：决定出厂默认（`4 1 1` maxLod 3 或 `4 1 1` maxLod 2）；修不好就出厂 mode 0 + shell 2，并把
    shell 1 / MaxLOD 3 在文档里标成不支持（已写）。
-3. 剩下的帧数杠杆是提交数（Basepass 424 → 193 当窗口变小时）：`FVoxelSceneProxy::GetDynamicMeshElements` /
+4. 剩下的帧数杠杆是提交数（Basepass 424 → 193 当窗口变小时）：`FVoxelSceneProxy::GetDynamicMeshElements` /
    批量合并区块网格。
-4. 出厂 `StreamingMaxLOD 3` 之前重测内存（更大半径）。
+5. 出厂 `StreamingMaxLOD 3` 之前重测内存（更大半径、空机器）。
+6. 可选小项（不影响契约）：`CreateSceneProxy` 的重放缺口（Troubleshooting §2.8）；植被没接线时可以考虑关掉
+   `PrewarmHISMPool(256)`。
 
 ## 上一轮 / 2026-12-07 中段 session digest (碰撞 cook 延后、绘制量诊断、EditDiag/AutoMoveView 诊断)
 

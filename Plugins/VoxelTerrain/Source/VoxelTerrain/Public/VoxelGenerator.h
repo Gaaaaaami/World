@@ -58,9 +58,13 @@ public:
         FVector Offset = FVector::ZeroVector;
     };
 
+    /**
+     * Process-wide noise tables. Replace them only through VoxelNoiseTables::Publish() (below), and read them
+     * through VoxelNoiseTables::Get() - defined in VoxelGenerator.cpp, which is what TexFbm2D / TexFbm3D do.
+     * Never touch either from a worker thread directly: see the Publish() comment for the race.
+     */
     static TSharedPtr<TArray<FNoiseLayerData>> GlobalNoiseLayers;
     static TSharedPtr<TArray<FNoiseLayer3DData>> GlobalNoiseLayers3D;
-
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     FVoxelGeneratorSettings Settings;
@@ -80,3 +84,21 @@ public:
     virtual float TexFbm2D(const FVector2D& WorldXY) const;
     virtual float TexFbm3D(const FVector& WorldXYZ) const;
 };
+
+/**
+ * The only legal way to replace UVoxelGenerator::GlobalNoiseLayers / GlobalNoiseLayers3D.
+ *
+ * Every UVoxelTerrainComponent::BeginPlay rebuilds them (LoadNoiseTextureData), while worker threads are
+ * sampling them for chunks dispatched a moment earlier. Assigning the statics directly races those readers on
+ * the shared pointer itself and can free the layer array (and with it the per-layer float arrays a sample is
+ * walking) under them. Publish() swaps both halves under a lock and bumps a version counter, which is what
+ * VoxelNoiseTables::Get() uses to decide that its per-thread snapshot has to be refreshed - so a reader pays
+ * one relaxed load per sample instead of a reference-count operation, and can never see a half-written
+ * publication or a freed array.
+ */
+namespace VoxelNoiseTables
+{
+    VOXELTERRAIN_API void Publish(
+        TSharedPtr<TArray<UVoxelGenerator::FNoiseLayerData>> Layers2D,
+        TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> Layers3D);
+}

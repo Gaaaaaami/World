@@ -591,6 +591,14 @@ runtime.`, an unknown name answers `r.<name> is not a console variable or comman
 at all. Dropping Nanite and Virtual Textures as well (`r.Nanite 0 r.VirtualTextures 0`) reads 124.3 fps with
 `GPUTime` 7.80 ms — the same frame time as the baseline. The prepass is not where the frames are.
 
+**A `-ExecCmds` list is comma separated, not semicolon separated.** `-ExecCmds="A; B; C"` runs only `A`: the
+semicolons stay inside the first command's argument text and nothing at all is logged about the rest, so a run that
+was supposed to check and then quit streams forever, has to be killed from outside, and its verdict is lost - while
+the log looks as if `VoxelTerrain.AutoSelfTest` and `VoxelTerrain.AutoQuit` had been deleted from the command line.
+Write `-ExecCmds="A, B, C"`. Every scheduled command of the plugin prints its own acceptance line
+(`AutoQuit: session ends in N s`, `AutoSelfTest …`, `AutoStreamRadius: … in N s`), so a scheduled step that printed
+nothing was never executed.
+
 **`LODShellChunks 1` underground.** Shell 1 is where the frame rate would be (821-830 resident, 3.2-3.4 M
 triangles, 158-170 fps settled) and it is sound at the surface: `4 1 1 2` with the view target at Z ≈ 0 settles
 completely — 0 unfilled window cells, 0 resident chunks outside a window, `RESULT CLEAN`, WATERTIGHT at LOD0 /

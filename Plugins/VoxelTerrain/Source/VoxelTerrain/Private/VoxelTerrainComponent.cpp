@@ -83,20 +83,32 @@ void UVoxelTerrainComponent::BeginPlay()
     // Earliest teardown barrier. UWorld::BeginTearingDown is the first thing a stopping PIE session does
     // (the log line "BeginTearingDown for /Game/Map/UEDPIE_0_...") and it happens before CleanupWorld and
     // before the garbage collection that frees the generator this component's workers are calling into.
+    // A component can begin play more than once (level streaming, an Activate/Deactivate cycle), so the
+    // previous subscription is dropped first: EndPlay can only remove one handle, and a leftover one would
+    // keep firing on a component that is on its way out.
+    if (TearDownBarrierHandle.IsValid())
+    {
+        FWorldDelegates::OnWorldBeginTearDown.Remove(TearDownBarrierHandle);
+        TearDownBarrierHandle.Reset();
+    }
+
     TearDownBarrierHandle = FWorldDelegates::OnWorldBeginTearDown.AddWeakLambda(this,
         [this](UWorld* TearDownWorld)
         {
             if (TearDownWorld == GetWorld())
             {
+                // Logged unconditionally, including the usual 0 in flight: when a stop does crash, this line is
+                // the difference between "the barrier held" and "the barrier never ran".
+                const int32 InFlightAtStart = WorkerTasksInFlight.IsValid()
+                    ? WorkerTasksInFlight->load(std::memory_order_acquire) : 0;
                 const double StartWall = FPlatformTime::Seconds();
                 WaitForWorkerTasks();
                 const double Waited = FPlatformTime::Seconds() - StartWall;
-                if (Waited > 0.05)
-                {
-                    UE_LOG(LogVoxelTerrain, Display,
-                        TEXT("StreamDiag teardown: waited %.2f s for in-flight chunk workers before the world was torn down"),
-                        Waited);
-                }
+
+                UE_LOG(LogVoxelTerrain, Display,
+                    TEXT("StreamDiag teardown: %d chunk worker task(s) were in flight when %s began tearing down; "
+                         "waited %.2f s for them (%d resident chunks left)"),
+                    InFlightAtStart, *TearDownWorld->GetName(), Waited, ChunkMeshes.Num());
             }
         });
 
@@ -178,6 +190,15 @@ void UVoxelTerrainComponent::WaitForWorkerTasks(int32 TimeoutMs)
         }
         FPlatformProcess::Sleep(0.001f);
     }
+}
+
+void UVoxelTerrainComponent::ForgetRequestedChunk(const FChunkKey& Key)
+{
+    if (!RequestedChunks.Remove(Key)) return;
+
+    UE_LOG(LogVoxelTerrain, Verbose,
+        TEXT("ForgetRequestedChunk: chunk (%d, %d, %d) LOD %d - its generation task gave up before producing a result"),
+        Key.X, Key.Y, Key.Z, Key.LOD);
 }
 
 // ============================================================
@@ -317,7 +338,10 @@ void UVoxelTerrainComponent::LoadNoiseTextureData()
         NewLayers2D->Add(NewLayer);
     }
 
-    UVoxelGenerator::GlobalNoiseLayers = NewLayers2D;
+    // Not published here. Both halves of the table are swapped together at the end of this function, through
+    // VoxelNoiseTables::Publish: a worker that starts sampling between the two assignments would otherwise see
+    // the new 2D set and the previous level's 3D set, and the statics themselves must not be written while
+    // readers are walking them (see VoxelGenerator.h).
 
     // ==================== 3D 噪声层 ====================
     TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> NewLayers3D = MakeShared<TArray<UVoxelGenerator::FNoiseLayer3DData>>();
@@ -445,7 +469,7 @@ void UVoxelTerrainComponent::LoadNoiseTextureData()
         NewLayers3D->Add(NewLayer);
     }
 
-    UVoxelGenerator::GlobalNoiseLayers3D = NewLayers3D;
+    VoxelNoiseTables::Publish(NewLayers2D, NewLayers3D);
 #endif
 }
 
@@ -850,7 +874,23 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
             const FWorkerTaskGuard Guard(InFlight);
 
             if (!WeakVoxelGenerator.IsValid() || !WeakThis.IsValid())
+            {
+                // The dispatch record has to be cleared from the game thread, because nothing else ever will:
+                // a key left in RequestedChunks is never re-dispatched (a hole that only shows up when the
+                // camera comes back to that place) and it permanently eats one slot of the in-flight budget,
+                // which throttles every other window. A dead component takes its records with it; a component
+                // whose generator was dropped (cleared in the Details panel, or collected while the world goes
+                // away) is the case that would leave the record behind.
+                if (WeakThis.IsValid())
+                {
+                    AsyncTask(ENamedThreads::GameThread, [WeakThis, Key]()
+                    {
+                        if (auto* Self = WeakThis.Get()) Self->ForgetRequestedChunk(Key);
+                    });
+                }
+
                 return;
+            }
 
             const int32 Lod = FMath::Clamp(Key.LOD, 0, VoxelLOD::MaxLOD);
             const int64 T0 = VoxelChunkTiming::NowNs();

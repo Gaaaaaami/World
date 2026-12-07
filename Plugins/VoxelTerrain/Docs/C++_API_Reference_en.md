@@ -75,7 +75,7 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `void PrewarmCollisionPool(int32 PoolSize)` | game | Pre-creates N hidden `UProceduralMeshComponent`s (256 by default in `BeginPlay`). |
 | `UProceduralMeshComponent* AcquireCollisionComponent()` | game | Takes one from the pool, enables `COLLISION_QUERY \| COLLISION_PHYSICS`. Returns `nullptr` when the pool is empty. |
 | `void ReturnCollisionComponent(UProceduralMeshComponent* PMC)` | game | `ClearAllMeshSections()`, disables collision, returns it to the pool. |
-| `void LoadNoiseTextureData()` | game | Reads `NoiseLayers` / `NoiseLayers3D` into float arrays and publishes them as `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D`. |
+| `void LoadNoiseTextureData()` | game | Reads `NoiseLayers` / `NoiseLayers3D` into float arrays and publishes them as `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D` — both halves together, through `VoxelNoiseTables::Publish()`; assigning those statics directly races the worker threads that are sampling them (Troubleshooting §1). |
 | `virtual FPrimitiveSceneProxy* CreateSceneProxy() override` | render | Always returns `new FVoxelSceneProxy(this, TerrainMaterial)` — the shipped code has no preview-world or `bDisableRender` special case. |
 | `virtual FBoxSphereBounds CalcBounds(const FTransform& LocalToWorld) const override` | render/game | Returns `LocalBounds`; returns `FBoxSphereBounds(FBox(FVector(-100000), FVector(100000)))` while no chunk is loaded yet, so early culling does not hide the terrain. |
 | `virtual void GetUsedMaterials(TArray<UMaterialInterface*>&, bool bGetDebugMaterials = false) const override` | game/render | Reports `TerrainMaterial`; reports the engine default surface material when none is set — required so the Cooker keeps the material in the package. |
@@ -105,6 +105,8 @@ Nothing in this block changes gameplay behaviour: it is the surface the console 
 | `void ScheduleQuit(double DueTime)` | game | Ends the session at `DueTime` (`StreamTick` calls `GEngine->Exec("Quit")` and logs `AutoQuit: ending the session, N resident chunks`). `-ExecCmds` fires once at startup, the tests it queues run a minute and a half later, and the process then ticks forever — without a finish line a headless regression run has to be killed by the clock and its verdict is lost. Console: `VoxelTerrain.AutoQuit <delaySec>`. |
 | `void DumpTransitionPatch(const FChunkKey& Key, int32 Face, int32 Cu0, int32 Cu1, int32 Cv0, int32 Cv1) const` | game | Prints what the transition layer of one chunk face sees for a window of its 64×64 transition cells: the nine full-resolution plane weights, the 9-bit case, the table class, the table's edge list, and the interpolated world position of every crossing. A crack reported by `RunWatertightCheck` can be replayed from this output in `Tools/tv_lod3.py`. |
 | `void DumpChunkCells(const FChunkKey& Key, int32 X0, int32 X1, int32 Y0, int32 Y1, int32 Z0, int32 Z1) const` | game | Same for a window of a chunk's regular cells. |
+| `void WaitForWorkerTasks(int32 TimeoutMs = 15000)` | game, private | Teardown barrier: blocks until `WorkerTasksInFlight` reaches 0, i.e. until every `GenerateChunk` / vegetation cook that this component dispatched has finished. Called from the `FWorldDelegates::OnWorldBeginTearDown` lambda (before `CleanupWorld` and the GC that would free the generator) and again from `EndPlay`. On timeout it logs `WaitForWorkerTasks: N worker task(s) still running after … s` and lets teardown continue rather than hanging. |
+| `void ForgetRequestedChunk(const FChunkKey& Key)` | game, private | Clears one `RequestedChunks` record whose worker gave up before producing a result, posted from the worker with `AsyncTask(ENamedThreads::GameThread, …)`. Without it a never-generated chunk is never re-requested and its record keeps eating one slot of `MaxConcurrentChunkRequests`. Logs `ForgetRequestedChunk: …` at `Verbose`. |
 
 ### Public data members (game thread only)
 
@@ -173,8 +175,24 @@ class VOXELTERRAIN_API UVoxelGenerator : public UObject
 | `SampleDensityWithSurface` | `virtual float SampleDensityWithSurface(const FVector& WorldPos, float SurfaceZ) const` | Density at a world point; override it in C++ to design your own terrain (dunes, caves, strata…). Returns `> 0` on the solid side. Not `BlueprintNativeEvent` (it is called per voxel). |
 | `Fbm` / `Fbm2D` | `float Fbm(const FVector&) const`, `float Fbm2D(const FVector2D&) const` | Fractal Perlin (`FMath::PerlinNoise3D/2D`), normalised by the amplitude sum. |
 | `TexFbm2D` / `TexFbm3D` | `float TexFbm2D(const FVector2D&) const`, `float TexFbm3D(const FVector&) const` | Texture-layer sampling; fall back to `Fbm2D`/`Fbm` when no layers are loaded. |
-| `GlobalNoiseLayers`, `GlobalNoiseLayers3D` | `static TSharedPtr<TArray<FNoiseLayerData>>`, `static TSharedPtr<TArray<FNoiseLayer3DData>>` | Published once per component by `LoadNoiseTextureData()`; shared by all chunks. |
+| `GlobalNoiseLayers`, `GlobalNoiseLayers3D` | `static TSharedPtr<TArray<FNoiseLayerData>>`, `static TSharedPtr<TArray<FNoiseLayer3DData>>` | Process-wide, published once per component by `LoadNoiseTextureData()` and shared by all chunks. Read them through `VoxelNoiseTables::Get()` (a per-thread snapshot, which is what `TexFbm2D` / `TexFbm3D` do) and replace them only with `VoxelNoiseTables::Publish()` — see the block below. |
 | `FNoiseLayerData`, `FNoiseLayer3DData` | internal flattened float arrays + `Size` | Filled by the component. |
+
+### `VoxelNoiseTables` (in `VoxelGenerator.h`) — the lifetime rule for those two statics
+
+```cpp
+namespace VoxelNoiseTables
+{
+    VOXELTERRAIN_API void Publish(
+        TSharedPtr<TArray<UVoxelGenerator::FNoiseLayerData>> Layers2D,
+        TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> Layers3D);
+}
+```
+
+| Function | Thread | Notes |
+|---|---|---|
+| `Publish(Layers2D, Layers3D)` | game | The only supported way to replace the tables: swaps both halves under a lock and bumps a version counter. Every `UVoxelTerrainComponent::BeginPlay` publishes a new set, so a second terrain component (or a second PIE instance) republishes while other threads are still sampling the previous set. |
+| `Get()` | any | Defined in `VoxelGenerator.cpp`, so it is not callable from another translation unit - it is what the plugin's own samplers use. What that means for a custom generator: reach the layers through `TexFbm2D` / `TexFbm3D` (which already read the snapshot) instead of touching the statics. It returns this thread's own snapshot (`Layers2D`, `Layers3D`) and refreshes it only when the published version changed - one relaxed `std::atomic` load per call, no reference counting in the sampling path - and the snapshot's own reference is what keeps the array a sample is walking alive. Not re-entrant: a caller holding the returned reference must not call `Get()` again before using it (the samplers do not recurse). |
 
 ### Custom generator example
 

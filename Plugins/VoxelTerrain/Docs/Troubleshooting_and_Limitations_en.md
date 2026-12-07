@@ -202,18 +202,30 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   on every `BeginPlay` of every component instance, so a PIE instance starting or stopping re-places the arrays
   that another instance's workers are still sampling - and `TexFbm2D` / `TexFbm3D` used to iterate them through a
   *reference* to the static.
-* Fix, both halves. (1) `VoxelGenerator.cpp`: `TexFbm2D` and `TexFbm3D` now take a **copy** of the shared layer
-  array instead of a reference to the static, so the array a sample is reading cannot be freed under it. (2)
-  `VoxelTerrainComponent.h/.cpp`: `WorkerTasksInFlight` (a `TSharedPtr<std::atomic<int32>>`, held by an
-  `FWorkerTaskGuard` declared first in every worker body) counts the tasks that are inside `GenerateChunk` or the
-  vegetation cook, and `WaitForWorkerTasks()` blocks the game thread until it reaches zero. It runs from
+* Fix, both halves. (1) `VoxelGenerator.cpp`: the samplers no longer touch the statics. `TexFbm2D` and `TexFbm3D`
+  read a **per-thread snapshot** (`VoxelNoiseTables::Get()`), and the only way to replace the tables is
+  `VoxelNoiseTables::Publish(New2D, New3D)`, which swaps both halves under a lock and bumps a version counter the
+  snapshots compare against. A snapshot is what keeps the array a sample is walking alive; a copy *per sample*
+  would have worked too but costs two reference-count operations per call, and `TexFbm3D` is called twice per voxel
+  a cave can reach. (2) `VoxelTerrainComponent.h/.cpp`: `WorkerTasksInFlight` (a `TSharedPtr<std::atomic<int32>>`,
+  held by an `FWorkerTaskGuard` declared first in every worker body) counts the tasks that are inside `GenerateChunk`
+  or the vegetation cook, and `WaitForWorkerTasks()` blocks the game thread until it reaches zero. It runs from
   `FWorldDelegates::OnWorldBeginTearDown` - the earliest teardown signal, broadcast by `UWorld::BeginTearingDown`,
   before `CleanupWorld` and long before the garbage collection - and again from `EndPlay`, before the collision
   pools are destroyed. The wait is bounded (15 s default) and reports `WaitForWorkerTasks: N worker task(s) still
   running after … s` instead of hanging if a worker is stuck for some other reason.
-* How to see it work: a session stopped while it is still loading prints `StreamDiag teardown: waited 0.43 s for
-  in-flight chunk workers before the world was torn down` between the stop request and `LogExit: Preparing to exit`
-  (`Saved/Logs/crashfix_quickquit2.log`, 1 307 resident chunks of the 1 848 the window wants).
+* How to see it work: every teardown prints one line, in the usual case with 0 in flight. A session quit one second
+  after a `VoxelTerrain.AutoStreamRadius 8 2 2` jump - i.e. with the queue full - prints
+  `StreamDiag teardown: 12 chunk worker task(s) were in flight when DIM-2 began tearing down; waited 0.11 s for them
+  (2155 resident chunks left)` between `BeginTearingDown for /Game/Map/DIM-2` and `UWorld::CleanupWorld …
+  bSessionEnded=true`, and then exits normally (`Saved/Logs/audit_heavyquit3.log`). An idle teardown prints
+  `0 chunk worker task(s) were in flight … waited 0.00 s` (`Saved/Logs/audit_822.log`), which is what makes the line
+  useful in a crash report: its absence means the barrier never ran, not that there was nothing to wait for.
+* A worker that gives up before generating anything reports back instead of leaving its dispatch record behind:
+  `ForgetRequestedChunk` clears the `RequestedChunks` entry on the game thread (`Verbose`). Without it a chunk whose
+  generator disappeared mid-flight is never re-requested - a hole that only shows up when the camera returns to that
+  place - and the record keeps eating one slot of `MaxConcurrentChunkRequests`, which throttles every other window
+  for the rest of the session.
 * After changing `UVoxelTerrainComponent` (a new member), a **DebugGame** target has to be rebuilt from a closed
   editor: Live Coding refuses (`Unable to build while Live Coding is active`) and cannot add a member to the class
   layout of an object that is already instantiated in the running editor anyway.
@@ -444,6 +456,14 @@ simultaneous edits (e.g. a shotgun burst of 600 cm brushes) still cause frame sp
 part that is synchronous, and the collision cook is capped at 2 ms per frame whatever
 `CollisionRebuildsPerTick` says. Keep the per-frame edit amount small or spread it over several frames.
 
+An edit and a coarse chunk being meshed on a worker can therefore touch the same `FVoxelChunkData`: `ApplyEdit`
+writes voxel values in place while `BuildChunkMeshJob` hands a worker the resident fine chunks as sources. That is a
+benign race, not a crash, and it is not fixed because the cheap fix does not exist: `FVoxelChunkData` is allocated
+once at `VoxelConfig::PaddedStride`³ samples and never resized (`FVoxel` is a single weight), so the array a worker
+is reading cannot move or be freed under it - at worst one border voxel of one transition face is read mid-write,
+and the edit has already bumped that chunk's `ChunkVersions` entry, so the mesh is rebuilt on the next tick. Putting
+a lock or an atomic copy in the mesher would pay for every chunk to protect against one frame of a rare case.
+
 ### 2.7 Blueprint support — exposed, but not finished
 
 What is available from Blueprint today: the demo `BP_VoxelTerrain` actor, the `BlueprintReadWrite`
@@ -455,6 +475,21 @@ Still C++-only (planned, no Blueprint node yet): overriding the custom generator
 sampling functions, reading the chunk maps and `LocalBounds`, the collision-pool API, and swapping
 noise / biome textures at runtime. In other words: the core API is Blueprint-friendly, deeper control
 requires C++. See the full table in `Blueprint_Reference_en.md` §1.
+
+### 2.8 A recreated scene proxy does not re-upload the chunks that are already resident
+
+`CreateSceneProxy()` returns an empty `FVoxelSceneProxy`: it does not replay `ChunkMeshes` into the new proxy. If the
+render proxy is ever recreated - `TerrainMaterial` swapped in the Details panel, the component unregistered and
+registered again, a level-streaming cell brought back - the terrain draws nothing until those chunks are meshed
+again, while their CPU meshes and voxel caches stay resident for nothing. Nothing in the plugin or the demo level
+triggers a recreation today (no `MarkRenderStateDirty`, `RecreateSceneProxy` or visibility toggle is called on the
+component), so this is a latent gap rather than a reproducible bug; it is listed because "terrain is gone but the
+memory statistics still say 1 850 resident chunks with geometry" is what it would look like.
+
+The re-upload belongs in `FVoxelSceneProxy::CreateRenderThreadResources` - the render-thread point at which
+`GetScene()` is valid, which is where `AddChunk_RenderThread` reads the feature level - and not in
+`CreateSceneProxy`, which runs on the game thread before the proxy is in the scene and would need the resident meshes
+copied into the proxy first.
 
 ---
 
@@ -468,3 +503,9 @@ requires C++. See the full table in `Blueprint_Reference_en.md` §1.
   `RequestedChunks.Num()` in a `StreamTick` override — note that both maps are plain C++ members, so
   this is **C++-only** (there is no Blueprint node for them; log them in
   `StreamTick_Implementation` of a C++ subclass).
+* Every world teardown prints `StreamDiag teardown: N chunk worker task(s) were in flight when <world> began tearing
+  down; waited X s for them (M resident chunks left)`, including the normal `0 … 0.00 s` case - see §1 for what the
+  line proves and what its absence would mean.
+* Two reports are `Verbose` and therefore hidden at the default filter: `ForgetRequestedChunk: chunk (x, y, z) LOD n
+  - its generation task gave up before producing a result` and `OnChunkGenerated: dropped the result for chunk …, it
+  is no longer requested`. Raise the filter (`Log VoxelTerrain Verbose`) when a window fills slowly or a hole stays.

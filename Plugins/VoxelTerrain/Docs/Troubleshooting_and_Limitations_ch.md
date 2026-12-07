@@ -172,21 +172,31 @@ LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同�
 * 原因：区块生成是用 `Async(EAsyncExecution::ThreadPool, …)` 派发的，没有任务句柄，所以没有任何东西等它结束。
   worker 在**开始**时校验自己的 `TWeakObjectPtr<UVoxelGenerator>`，然后在 `GenerateChunk` 里待上几十毫秒。停止一个
   PIE 会话会先走 `UWorld::BeginTearingDown`，然后 `CleanupWorld`（`bSessionEnded=true`），然后一次垃圾回收——
-  那会在 worker 还在那个调用里的时侯把它（生成器，以及这个组件）释放掉。旁边还有第二个竞态：
+  那会在 worker 还在那个调用里的时候把它（生成器，以及这个组件）释放掉。旁边还有第二个竞态：
   `LoadNoiseTextureData()` 在每个组件实例的每次 `BeginPlay` 里都会替换进程全局的
   `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D`，于是一个 PIE 实例启动或停止时，会换掉另一个实例的
   worker 正在采样的那些数组——而 `TexFbm2D` / `TexFbm3D` 以前是通过静态变量的*引用*去遍历它们的。
-* 修复（两半都要）。（1）`VoxelGenerator.cpp`：`TexFbm2D` 与 `TexFbm3D` 现在取共享层数组的**副本**，不再取静态变量
-  的引用，于是某个采样正在读取的那个数组不可能在它脚下被释放。（2）`VoxelTerrainComponent.h/.cpp`：
+* 修复（两半都要）。（1）`VoxelGenerator.cpp`：采样函数不再碰静态变量。`TexFbm2D` 与 `TexFbm3D` 读的是
+  **每线程一份的快照**（`VoxelNoiseTables::Get()`），而替换这些表的唯一入口是 `VoxelNoiseTables::Publish(New2D,
+  New3D)`：它在锁里一次性交换两半，并给一个版本号加一，快照就是靠比对这个版本号决定要不要刷新。快照负责让某个
+  采样正在遍历的数组活着；每次采样都拷贝一份也能解决问题，但那样每次调用要多两次引用计数操作，而 `TexFbm3D` 在
+  洞穴能到达的地方是每个体素调两次。（2）`VoxelTerrainComponent.h/.cpp`：
   `WorkerTasksInFlight`（一个 `TSharedPtr<std::atomic<int32>>`，在每个 worker 函数体最前面声明的 `FWorkerTaskGuard`
   持有它）统计正在 `GenerateChunk` 或植被烘焙里的任务数，`WaitForWorkerTasks()` 阻塞游戏线程直到它回到 0。它从
   `FWorldDelegates::OnWorldBeginTearDown` 调用——这是最早的拆卸信号，由 `UWorld::BeginTearingDown` 广播，在
   `CleanupWorld` 之前、更在那次垃圾回收之前——并且从 `EndPlay` 再调用一次，在碰撞池被销毁之前。等待有上限
   （默认 15 秒），如果 worker 因别的原因卡住，它会报 `WaitForWorkerTasks: N worker task(s) still running after … s`
   而不是挂死。
-* 怎么看到它生效：一个还在加载时被停止的会话，会在停止请求与 `LogExit: Preparing to exit` 之间打印
-  `StreamDiag teardown: waited 0.43 s for in-flight chunk workers before the world was torn down`
-  （`Saved/Logs/crashfix_quickquit2.log`，常驻 1 307 个区块，而那个窗口要 1 848 个）。
+* 怎么看到它生效：每次拆卸都会打印一行，通常情况是 0 个在飞。一个在 `VoxelTerrain.AutoStreamRadius 8 2 2` 跳变之后
+  一秒退出的会话（也就是队列满载的时候）会在 `BeginTearingDown for /Game/Map/DIM-2` 与 `UWorld::CleanupWorld …
+  bSessionEnded=true` 之间打印 `StreamDiag teardown: 12 chunk worker task(s) were in flight when DIM-2 began tearing
+  down; waited 0.11 s for them (2155 resident chunks left)`，然后正常退出（`Saved/Logs/audit_heavyquit3.log`）。
+  空闲时的拆卸会打印 `0 chunk worker task(s) were in flight … waited 0.00 s`（`Saved/Logs/audit_822.log`）——这正是
+  这行日志在崩溃报告里有用的原因：它不存在才说明屏障没有跑，而不是“没有东西需要等”。
+* worker 在什么都没生成之前就放弃时，会上报而不是留下自己的派发记录：`ForgetRequestedChunk` 在游戏线程上清掉那条
+  `RequestedChunks`（级别 `Verbose`）。没有它的话，一个生成器在半途中消失的区块再也不会被重新请求——只有当相机回到
+  那个地方时才会出现的洞——而且那条记录会一直吃掉 `MaxConcurrentChunkRequests` 的一个名额，于是这个会话剩下的时间里
+  每个窗口都被限流。
 * 改了 `UVoxelTerrainComponent`（新增成员）之后，**DebugGame** 目标必须在编辑器关闭的情况下重新构建：Live Coding
   会拒绝（`Unable to build while Live Coding is active`），而且它本来也没法给一个已经在运行编辑器里实例化好的
   对象加上成员。
@@ -373,6 +383,13 @@ lightmap。请使用 SkyLight + DirectionalLight（动态），Lightmass 只用�
 （例如一轮 600 cm 笔刷的霰弹）仍会造成帧尖峰：同步的部分是重网格化，而碰撞 cook 无论 `CollisionRebuildsPerTick`
 写多少，每帧上限都是 2 ms。请把每帧的编辑量控制得较小，或分摊到多帧。
 
+因此一次编辑和一个正在工作线程上网格化的粗区块会碰到同一个 `FVoxelChunkData`：`ApplyEdit` 就地写体素值，而
+`BuildChunkMeshJob` 会把常驻的细区块作为来源交给 worker。这是一个无害的竞态，不是崩溃，而且它没有被修是因为
+便宜修不存在：`FVoxelChunkData` 一次性分配 `VoxelConfig::PaddedStride`³ 个采样且从不重新大小（`FVoxel` 就是一个
+权重），所以 worker 正在读的那个数组不可能在它脚下移动或被释放——最多是一个 transition 面上的一个边界体素在半写
+状态下被读到，而那次编辑已经改了那个区块的 `ChunkVersions`，于是网格下一拍就会重建。在网格化里加锁或加原子拷贝
+是为了一个常见情况之外的东西给每个区块付钱。
+
 ### 2.7 Blueprint 支持 —— 已暴露，但尚未完成
 
 当前可用的 Blueprint 接口是：示例 `BP_VoxelTerrain` Actor、`BlueprintReadWrite` 的调参属性、
@@ -384,6 +401,19 @@ lightmap。请使用 SkyLight + DirectionalLight（动态），Lightmass 只用�
 map 和 `LocalBounds`、碰撞池 API、以及运行时替换噪声 / 生态贴图。换句话说：核心 API 对 Blueprint
 友好，更深层的控制需要 C++。完整表格见 `Blueprint_Reference_ch.md` §1。
 
+### 2.8 重建的 scene proxy 不会把已经常驻的区块重新上传
+
+`CreateSceneProxy()` 返回一个空的 `FVoxelSceneProxy`：它不会把 `ChunkMeshes` 重放到新 proxy 里。如果渲染 proxy
+真的被重建——在 Details 面板里换了 `TerrainMaterial`、组件先反注册再注册、或者一个 level-streaming 单元被重新
+加载——地形就什么都不画，直到那些区块被重新网格化，而它们的 CPU mesh 与体素缓存白白常驻着。今天插件和示例关卡
+里没有任何东西会触发重建（没有 `MarkRenderStateDirty`、`RecreateSceneProxy` 或可见性开关被调用在这个组件上），
+所以这是一个潜在缺口而不是可复现的 bug；列出它是因为“地形不见了但内存统计仍说 1 850 个常驻区块带几何体”就是它
+的样子。
+
+重新上传属于 `FVoxelSceneProxy::CreateRenderThreadResources` —— 渲染线程上 `GetScene()` 有效的那个点，也是
+`AddChunk_RenderThread` 读 feature level 的地方——而不是 `CreateSceneProxy`，后者在游戏线程上跑、在 proxy 进入场景
+之前，而且需要先把常驻 mesh 拷到 proxy 里。
+
 ---
 
 ## 3. 日志类别
@@ -394,3 +424,9 @@ map 和 `LocalBounds`、碰撞池 API、以及运行时替换噪声 / 生态贴�
 * 区块生成失败是刻意静默的（组件已销毁或版本过期的在途任务会被丢弃）；如果你怀疑有区块缺失，
   打印 `ChunkMeshes.Num()` 和 `RequestedChunks.Num()` —— 注意这两者是 C++ 成员，**只能从 C++**（例如在
   C++ 子类的 `StreamTick` 里）打印，Blueprint 里没有对应节点。
+* 每次世界拆卸都会打印一行 `StreamDiag teardown: N chunk worker task(s) were in flight when <world> began tearing
+  down; waited X s for them (M resident chunks left)`，包括正常的 `0 … 0.00 s` 情况——这行日志证明了什么、以及它
+  缺失意味着什么，见 §1。
+* 有两份报告是 `Verbose` 级别，默认过滤器下看不到：`ForgetRequestedChunk: chunk (x, y, z) LOD n - its generation
+  task gave up before producing a result` 和 `OnChunkGenerated: dropped the result for chunk …, it is no longer
+  requested`。当某个窗口填得慢或者留着一个洞时，提高过滤器（`Log VoxelTerrain Verbose`）。

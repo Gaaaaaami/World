@@ -811,6 +811,15 @@ public:
     /** Block this (game) thread until WorkerTasksInFlight reaches zero, then return. */
     void WaitForWorkerTasks(int32 TimeoutMs = 15000);
 
+    /**
+     * Game thread: forget one dispatch record whose task gave up before producing a result.
+     *
+     * A record that is never cleared is worse than a lost chunk: BuildChunkMeshJob will not dispatch that
+     * chunk again (it looks requested), and it keeps occupying a slot of MaxConcurrentChunkRequests, which
+     * throttles every other window for the rest of the session.
+     */
+    void ForgetRequestedChunk(const FChunkKey& Key);
+
     /** Patch dumps queued by VoxelTerrain.AutoDumpPatch / VoxelTerrain.AutoDumpCells. */
     TArray<FDumpRequest> PendingDumps;
 

@@ -1,12 +1,69 @@
 // Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
 
 #include "VoxelGenerator.h"
+#include "HAL/CriticalSection.h"   // FCriticalSection / FScopeLock
+#include <atomic>                  // std::atomic<uint32> publication counter
 
 // ============================================================
 // Static member definitions: process-wide shared noise layer caches (see UVoxelGenerator)
 // ============================================================
 TSharedPtr<TArray<UVoxelGenerator::FNoiseLayerData>> UVoxelGenerator::GlobalNoiseLayers = nullptr;
 TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> UVoxelGenerator::GlobalNoiseLayers3D = nullptr;
+
+// ============================================================
+// Publication of those caches (see VoxelNoiseTables in VoxelGenerator.h)
+// ============================================================
+namespace VoxelNoiseTables
+{
+    namespace Private
+    {
+        // Bumped once per publication, under Lock. A reader compares it against the version its own
+        // snapshot was taken at: a relaxed load and a predictable branch per sample, no reference counting
+        // in the sampling path (GenerateChunk does 4 096 2D reads and up to two 3D reads per voxel, and the
+        // caves are exactly where that would show up in a frame). Only when a new set has been published -
+        // once per BeginPlay of a terrain component - does the reader take the lock and re-copy.
+        static std::atomic<uint32> Version(0);
+        static FCriticalSection Lock;
+
+        struct FSnapshot
+        {
+            TSharedPtr<TArray<UVoxelGenerator::FNoiseLayerData>> Layers2D;
+            TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> Layers3D;
+            uint32 Version = 0xFFFFFFFFu;   // never equals a published version, so the first read refreshes
+        };
+
+        // Per-thread, so a worker's own reference is what keeps the array it is walking alive: the publisher
+        // can hand the statics over to a new set and the old arrays survive until every thread that was
+        // sampling them has refreshed. Written only by its own thread. Get() must not be re-entered while a
+        // caller still holds the reference it returned - the samplers here do not recurse.
+        thread_local FSnapshot Local;
+    };
+
+    void Publish(
+        TSharedPtr<TArray<UVoxelGenerator::FNoiseLayerData>> Layers2D,
+        TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> Layers3D)
+    {
+        using namespace Private;
+        FScopeLock ScopedLock(&Lock);
+        UVoxelGenerator::GlobalNoiseLayers = MoveTemp(Layers2D);
+        UVoxelGenerator::GlobalNoiseLayers3D = MoveTemp(Layers3D);
+        Version.fetch_add(1, std::memory_order_release);
+    }
+
+    FORCEINLINE const Private::FSnapshot& Get()
+    {
+        using namespace Private;
+        if (Local.Version != Version.load(std::memory_order_acquire))
+        {
+            FScopeLock ScopedLock(&Lock);
+            // Re-read inside the lock: the publisher may have published again between the test and here.
+            Local.Version = Version.load(std::memory_order_acquire);
+            Local.Layers2D = UVoxelGenerator::GlobalNoiseLayers;
+            Local.Layers3D = UVoxelGenerator::GlobalNoiseLayers3D;
+        }
+        return Local;
+    }
+}
 
 namespace
 {
@@ -154,12 +211,9 @@ float UVoxelGenerator::Fbm2D(const FVector2D& P) const
 float UVoxelGenerator::TexFbm2D(const FVector2D& WorldXY) const
 {
 #if VOXEL_USE_NOISE_TEXTURE
-    // A copy, not a reference to the static. UVoxelTerrainComponent::LoadNoiseTextureData() replaces
-    // GlobalNoiseLayers (every BeginPlay of every component instance, so also when a PIE instance starts
-    // or stops while another instance's workers are still running), and a reference would let the array
-    // this loop is iterating be freed under the reader. The copy keeps the layer array - and with it the
-    // per-layer float arrays the samples read - alive for the duration of this call.
-    const TSharedPtr<TArray<FNoiseLayerData>> Layers = GlobalNoiseLayers;
+    // Snapshot, not the static: see VoxelNoiseTables in VoxelGenerator.h. The returned reference is to this
+    // thread's own storage and this function does not re-enter Get().
+    const TSharedPtr<TArray<FNoiseLayerData>>& Layers = VoxelNoiseTables::Get().Layers2D;
     if (Layers.IsValid() && Layers->Num() > 0)
     {
         float TotalNoise = 0.f;
@@ -187,9 +241,8 @@ float UVoxelGenerator::TexFbm2D(const FVector2D& WorldXY) const
 float UVoxelGenerator::TexFbm3D(const FVector& WorldXYZ) const
 {
 #if VOXEL_USE_NOISE_TEXTURE
-    // Copied for the same reason as TexFbm2D: the static can be replaced by another component instance
-    // (BeginPlay of a PIE instance) while a worker thread is in the middle of this loop.
-    const TSharedPtr<TArray<FNoiseLayer3DData>> Layers = GlobalNoiseLayers3D;
+    // Snapshot for the same reason as TexFbm2D, and this one is called twice per voxel a cave can reach.
+    const TSharedPtr<TArray<FNoiseLayer3DData>>& Layers = VoxelNoiseTables::Get().Layers3D;
     if (Layers.IsValid() && Layers->Num() > 0)
     {
         float TotalNoise = 0.f;

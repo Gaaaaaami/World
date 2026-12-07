@@ -75,7 +75,7 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `void PrewarmCollisionPool(int32 PoolSize)` | 游戏 | 预创建 N 个隐藏 `UProceduralMeshComponent`（`BeginPlay` 默认 256）。 |
 | `UProceduralMeshComponent* AcquireCollisionComponent()` | 游戏 | 从池中取一个，启用 `COLLISION_QUERY \| COLLISION_PHYSICS`。池空时返回 `nullptr`。 |
 | `void ReturnCollisionComponent(UProceduralMeshComponent* PMC)` | 游戏 | `ClearAllMeshSections()`、关闭碰撞、归还到池。 |
-| `void LoadNoiseTextureData()` | 游戏 | 把 `NoiseLayers` / `NoiseLayers3D` 读成 float 数组，并发布到 `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D`。 |
+| `void LoadNoiseTextureData()` | 游戏 | 把 `NoiseLayers` / `NoiseLayers3D` 读成 float 数组，并发布到 `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D` —— 两半一起发布，经 `VoxelNoiseTables::Publish()`；直接赋值那两个静态变量会与正在采样它们的工作线程竞态（故障排查 §1）。 |
 | `virtual FPrimitiveSceneProxy* CreateSceneProxy() override` | 渲染 | 总是返回 `new FVoxelSceneProxy(this, TerrainMaterial)` —— 当前发布的代码里没有预览世界或 `bDisableRender` 的特殊分支。 |
 | `virtual FBoxSphereBounds CalcBounds(const FTransform& LocalToWorld) const override` | 渲染/游戏 | 返回 `LocalBounds`；尚未加载任何区块时返回 `FBoxSphereBounds(FBox(FVector(-100000), FVector(100000)))`，避免早期剔除把地形隐藏掉。 |
 | `virtual void GetUsedMaterials(TArray<UMaterialInterface*>&, bool bGetDebugMaterials = false) const override` | 游戏/渲染 | 上报 `TerrainMaterial`；未设置时上报引擎默认表面材质 —— 这是让 Cooker 把材质保留在包里所必需的。 |
@@ -104,6 +104,8 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `void ScheduleQuit(double DueTime)` | 游戏 | 在 `DueTime` 结束这次会话（`StreamTick` 调 `GEngine->Exec("Quit")`，并日志 `AutoQuit: ending the session, N resident chunks`）。`-ExecCmds` 只在启动时执行一次，它排下的检查一分半之后才跑，然后进程就一直 tick —— 没有终点线，headless 回归运行只能靠外部计时干掉，结论也就丢了。控制台：`VoxelTerrain.AutoQuit <delaySec>`。 |
 | `void DumpTransitionPatch(const FChunkKey& Key, int32 Face, int32 Cu0, int32 Cu1, int32 Cv0, int32 Cv1) const` | 游戏 | 打印某个区块面的 transition 层对它 64×64 个 transition 单元里一段窗口所看到的东西：9 个全分辨率平面权重、9 位 case、表类别、表的边列表，以及每个 crossing 插值出的世界坐标。`RunWatertightCheck` 报出的一条裂缝可以用这份输出在 `Tools/tv_lod3.py` 里复现。 |
 | `void DumpChunkCells(const FChunkKey& Key, int32 X0, int32 X1, int32 Y0, int32 Y1, int32 Z0, int32 Z1) const` | 游戏 | 同样针对某区块 regular 单元的一段窗口。 |
+| `void WaitForWorkerTasks(int32 TimeoutMs = 15000)` | 游戏，私有 | 拆卸屏障：阻塞直到 `WorkerTasksInFlight` 回到 0，也就是这个组件派发出的每一个 `GenerateChunk` / 植被烘焙都结束了。从 `FWorldDelegates::OnWorldBeginTearDown` 的 lambda 调用（在 `CleanupWorld` 以及那会释放生成器的 GC 之前），并在 `EndPlay` 再调用一次。超时时它会报 `WaitForWorkerTasks: N worker task(s) still running after … s` 并让拆卸继续，而不是挂死。 |
+| `void ForgetRequestedChunk(const FChunkKey& Key)` | 游戏，私有 | 清掉一条 worker 在什么都没生成之前就放弃的 `RequestedChunks` 记录，由 worker 用 `AsyncTask(ENamedThreads::GameThread, …)` 投回。没有它的话，一个从未生成的区块再也不会被重新请求，而它的记录会一直吃掉 `MaxConcurrentChunkRequests` 的一个名额。日志级别 `Verbose`。 |
 
 ### 公有数据成员（仅游戏线程）
 
@@ -172,8 +174,24 @@ class VOXELTERRAIN_API UVoxelGenerator : public UObject
 | `SampleDensityWithSurface` | `virtual float SampleDensityWithSurface(const FVector& WorldPos, float SurfaceZ) const` | 某世界点的密度；在 C++ 中覆写它来设计你自己的地形（沙丘、洞穴、地层……）。实心侧返回 `> 0`。不是 `BlueprintNativeEvent`（每个体素都会调用）。 |
 | `Fbm` / `Fbm2D` | `float Fbm(const FVector&) const`、`float Fbm2D(const FVector2D&) const` | 分形 Perlin（`FMath::PerlinNoise3D/2D`），按振幅总和归一化。 |
 | `TexFbm2D` / `TexFbm3D` | `float TexFbm2D(const FVector2D&) const`、`float TexFbm3D(const FVector&) const` | 贴图层采样；没有加载任何层时回退到 `Fbm2D`/`Fbm`。 |
-| `GlobalNoiseLayers`、`GlobalNoiseLayers3D` | `static TSharedPtr<TArray<FNoiseLayerData>>`、`static TSharedPtr<TArray<FNoiseLayer3DData>>` | 由 `LoadNoiseTextureData()` 按组件发布一次；所有区块共享。 |
+| `GlobalNoiseLayers`、`GlobalNoiseLayers3D` | `static TSharedPtr<TArray<FNoiseLayerData>>`、`static TSharedPtr<TArray<FNoiseLayer3DData>>` | 进程全局，由 `LoadNoiseTextureData()` 按组件发布一次；所有区块共享。要通过 `VoxelNoiseTables::Get()` 读它们（每线程一份快照，`TexFbm2D` / `TexFbm3D` 就是这么做的），并且只用 `VoxelNoiseTables::Publish()` 替换它们——见下面那节。 |
 | `FNoiseLayerData`、`FNoiseLayer3DData` | 内部展平的 float 数组 + `Size` | 由组件填充。 |
+
+### `VoxelNoiseTables`（在 `VoxelGenerator.h`）—— 那两个静态变量的生命周期规则
+
+```cpp
+namespace VoxelNoiseTables
+{
+    VOXELTERRAIN_API void Publish(
+        TSharedPtr<TArray<UVoxelGenerator::FNoiseLayerData>> Layers2D,
+        TSharedPtr<TArray<UVoxelGenerator::FNoiseLayer3DData>> Layers3D);
+}
+```
+
+| 函数 | 线程 | 说明 |
+|---|---|---|
+| `Publish(Layers2D, Layers3D)` | 游戏 | 替换这些表的唯一受支持入口：在锁里交换两半，并给一个版本号加一。每个 `UVoxelTerrainComponent::BeginPlay` 都会发布新的一组，所以第二个地形组件（或第二个 PIE 实例）会在其他线程还在采样上一组的时候重新发布。 |
+| `Get()` | 任意 | 定义在 `VoxelGenerator.cpp` 里，因此不能从另一个 translation unit 调用——它是插件自己的采样函数在用。对自定义生成器意味着：通过 `TexFbm2D` / `TexFbm3D` 去碰这些层（它们已经在读快照），而不是直接碰静态变量。它返回本线程自己的快照（`Layers2D`、`Layers3D`），只在已发布版本号变了时刷新——每次调用一个 relaxed 的 `std::atomic` 读取，采样路径里没有引用计数——而快照自己的那份引用就是让某个采样正在遍历的数组活着的东西。不可重入：拿着返回引用的调用者在用它之前不能再调 `Get()`（采样函数不会递归）。 |
 
 ### 自定义生成器示例
 
