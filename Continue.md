@@ -101,7 +101,41 @@ LOD1 206 常驻 + 50 covered-by-finer、LOD2 224/224，0 个未填满格、`requ
   `AutoSelfTest` 必须排在最后一个 `AutoMoveView` 之后。
 - CSV 可能被供应商进程锁定，先 copy 到 `Tools/_scratch/`。
 
-### 5. 下一步（顺序）
+### 5. 崩溃修复：PIE 停止时 worker 活得比生成器久（本轮最后一个问题）
+
+用户报告：堆栈停在 `UVoxelGenerator::GenerateChunk` ← `SpawnChunkAsyncTask` 的 lambda ←
+`TAsyncQueuedWork<void>::DoThreadedWork`，异常 `0xC0000005 读取 0xFFFFFFFFFFFFFFFF`，日志里已经出现
+`BeginTearingDown for /Game/Map/UEDPIE_0_DIM-2` 与 `CleanupWorld … bSessionEnded=true`。诊断：不是地形崩溃，
+是区块 worker 活得比它正在生成的那个对象更久。两条竞态都真实存在：
+
+1. `Async(EAsyncExecution::ThreadPool, …)` 没有任务句柄，没人等它；worker 只在**入口**校验
+   `TWeakObjectPtr<UVoxelGenerator>`，然后在 `GenerateChunk` 里待几十毫秒。停止 PIE：`BeginTearingDown` →
+   `CleanupWorld(bSessionEnded=true)` → GC 释放生成器与组件 → worker 正在读它的 `Settings` / 噪声表。
+2. `LoadNoiseTextureData()` 在每个组件实例每次 `BeginPlay` 里替换进程全局 `GlobalNoiseLayers` /
+   `GlobalNoiseLayers3D`，而 `TexFbm2D` / `TexFbm3D` 是通过对静态变量的**引用**遍历它们的 ——
+   PIE 实例起停会把另一实例 worker 脚下的数组换掉（旧数组引用计数归零即释放）。
+
+修：
+- `VoxelGenerator.cpp`：`TexFbm2D` / `TexFbm3D` 改成取共享层数组的**副本**（`const TSharedPtr<…> Layers = Global…`），
+  采样期间数组一定活着。数值行为逐字不变。
+- `VoxelTerrainComponent.h/.cpp`：新增 `WorkerTasksInFlight`（`TSharedPtr<std::atomic<int32>>`，构造里创建）+
+  `FWorkerTaskGuard`（在每个 worker 体最前面声明，早退路径也计数）+ `WaitForWorkerTasks(TimeoutMs=15000)`；
+  调用点两处：`FWorldDelegates::OnWorldBeginTearDown`（最早的拆卸信号，先于 `CleanupWorld` 与 GC，句柄
+  `TearDownBarrierHandle` 在 EndPlay 里移除）与 `EndPlay`（在 `ClearAllCollisions()` 之前）。超时不挂死，
+  报 `WaitForWorkerTasks: N worker task(s) still running after …`。
+- 实测：`Saved/Logs/crashfix_quickquit2.log` —— 还在加载时（常驻 1 307 / 窗口要 1 848）被 `AutoQuit 12` 停止，
+  打印 `StreamDiag teardown: waited 0.43 s for in-flight chunk workers before the world was torn down`，
+  然后干净退出（`LogExit: Exiting.`）。Development 构建成功（`Tools/_scratch/build_crashfix2.txt`）。
+
+坑（留给下一轮）：
+- **DebugGame 还没重建**：用户的 `UnrealEditor-Win64-DebugGame.exe`（PID 13752）开着 →
+  `Unable to build while Live Coding is active`。改了组件成员布局必须关编辑器再建 DebugGame。
+- 那次 `8 2 2` 回归重跑（`Saved/Logs/crashfix_regression.log`）**作废**：机器上有 2.6 GB 的编辑器进程 →
+  physical headroom 掉到 1.9-2.2 GiB → 内存护栏 cut level 2 → `streaming MaxLOD 0` → 未填满窗口格 949/562 →
+  `RESULT BROKEN (STREAMING NOT SETTLED)`。这是护栏+邻居进程的测量结果，不是新 bug；要在空机器上重跑再比对
+  6 544 233 / 11 556 293 / 20 200 921。
+
+### 6. 下一步（顺序）
 
 1. 壳 1 / maxLod 3 的下一个障碍现在是网格化：让粗区块能对“被更更细窗口覆盖的更细邻居”做出正确的面
    （跨两级 transition，或为被覆盖的 LOD1 区块保留体素数据但不建网格）。验证命令：

@@ -11,6 +11,7 @@
 #include "VoxelLODUtil.h"
 #include "Engine/VolumeTexture.h" 
 #include "Containers/CircularQueue.h"
+#include <atomic>                        // std::atomic<int32> for WorkerTasksInFlight
 #include "VoxelTerrainComponent.generated.h"
 
 class UVoxelGenerator;
@@ -787,6 +788,28 @@ public:
 
     /** Transition mask each resident chunk was meshed with; a change forces a re-mesh. */
     TMap<FChunkKey, uint8> ChunkTransitionMasks;
+
+    /**
+     * How many worker tasks are inside UVoxelGenerator::GenerateChunk (see SpawnChunkAsyncTask) or the
+     * vegetation cook (see DispatchVegetationTask) right now. Those calls read the generator UObject, this
+     * component's own containers and the process-wide noise arrays, and none of them survives the end of a
+     * PIE session: UWorld::CleanupWorld with bSessionEnded=true is followed by a garbage collection, which
+     * can free the generator and this component while a worker is still inside the call it started a moment
+     * earlier (Async has no handle the owner can wait on). A shared pointer, so the counter outlives the
+     * component if a worker is the last holder, and EndPlay waits for it to reach zero.
+     */
+    TSharedPtr<std::atomic<int32>> WorkerTasksInFlight;
+
+    /**
+     * Subscription to FWorldDelegates::OnWorldBeginTearDown (UWorld::BeginTearingDown, World.cpp), which is
+     * the earliest teardown signal this component gets - it runs before UWorld::CleanupWorld and long before
+     * the garbage collection that can free the generator. It is what actually drains the workers when a PIE
+     * session is stopped; EndPlay is the second, later barrier.
+     */
+    FDelegateHandle TearDownBarrierHandle;
+
+    /** Block this (game) thread until WorkerTasksInFlight reaches zero, then return. */
+    void WaitForWorkerTasks(int32 TimeoutMs = 15000);
 
     /** Patch dumps queued by VoxelTerrain.AutoDumpPatch / VoxelTerrain.AutoDumpCells. */
     TArray<FDumpRequest> PendingDumps;

@@ -154,7 +154,12 @@ float UVoxelGenerator::Fbm2D(const FVector2D& P) const
 float UVoxelGenerator::TexFbm2D(const FVector2D& WorldXY) const
 {
 #if VOXEL_USE_NOISE_TEXTURE
-    const TSharedPtr<TArray<FNoiseLayerData>>& Layers = GlobalNoiseLayers;
+    // A copy, not a reference to the static. UVoxelTerrainComponent::LoadNoiseTextureData() replaces
+    // GlobalNoiseLayers (every BeginPlay of every component instance, so also when a PIE instance starts
+    // or stops while another instance's workers are still running), and a reference would let the array
+    // this loop is iterating be freed under the reader. The copy keeps the layer array - and with it the
+    // per-layer float arrays the samples read - alive for the duration of this call.
+    const TSharedPtr<TArray<FNoiseLayerData>> Layers = GlobalNoiseLayers;
     if (Layers.IsValid() && Layers->Num() > 0)
     {
         float TotalNoise = 0.f;
@@ -182,7 +187,9 @@ float UVoxelGenerator::TexFbm2D(const FVector2D& WorldXY) const
 float UVoxelGenerator::TexFbm3D(const FVector& WorldXYZ) const
 {
 #if VOXEL_USE_NOISE_TEXTURE
-    const TSharedPtr<TArray<FNoiseLayer3DData>>& Layers = GlobalNoiseLayers3D;
+    // Copied for the same reason as TexFbm2D: the static can be replaced by another component instance
+    // (BeginPlay of a PIE instance) while a worker thread is in the middle of this loop.
+    const TSharedPtr<TArray<FNoiseLayer3DData>> Layers = GlobalNoiseLayers3D;
     if (Layers.IsValid() && Layers->Num() > 0)
     {
         float TotalNoise = 0.f;

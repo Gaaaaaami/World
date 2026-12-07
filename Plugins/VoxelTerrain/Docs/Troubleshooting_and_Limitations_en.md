@@ -186,6 +186,40 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
 
 ---
 
+### "The editor crashes when a session stops, with a worker thread inside `GenerateChunk`"
+
+* Symptom: an access violation reading `0xFFFFFFFFFFFFFFFF` whose stack ends in
+  `UVoxelGenerator::GenerateChunk` ← `UVoxelTerrainComponent::SpawnChunkAsyncTask`'s lambda ←
+  `TAsyncQueuedWork<void>::DoThreadedWork`, while the log already shows `BeginTearingDown for
+  /Game/Map/UEDPIE_0_…`, `UWorld::CleanupWorld … bSessionEnded=true` and the audio threads exiting. The crash is
+  not in the terrain: it is a chunk worker that outlived the object it was generating for.
+* Why: chunk generation is dispatched with `Async(EAsyncExecution::ThreadPool, …)` and no task handle, so nothing
+  ever waits for it. The worker validates its `TWeakObjectPtr<UVoxelGenerator>` when it *starts* and then spends
+  tens of milliseconds inside `GenerateChunk`. Stopping a PIE session runs `UWorld::BeginTearingDown`, then
+  `CleanupWorld` with `bSessionEnded=true`, then a garbage collection - which frees the generator (and this
+  component) while a worker dispatched a moment earlier is still inside that call. A second race sits next to it:
+  `LoadNoiseTextureData()` replaces the process-wide `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D`
+  on every `BeginPlay` of every component instance, so a PIE instance starting or stopping re-places the arrays
+  that another instance's workers are still sampling - and `TexFbm2D` / `TexFbm3D` used to iterate them through a
+  *reference* to the static.
+* Fix, both halves. (1) `VoxelGenerator.cpp`: `TexFbm2D` and `TexFbm3D` now take a **copy** of the shared layer
+  array instead of a reference to the static, so the array a sample is reading cannot be freed under it. (2)
+  `VoxelTerrainComponent.h/.cpp`: `WorkerTasksInFlight` (a `TSharedPtr<std::atomic<int32>>`, held by an
+  `FWorkerTaskGuard` declared first in every worker body) counts the tasks that are inside `GenerateChunk` or the
+  vegetation cook, and `WaitForWorkerTasks()` blocks the game thread until it reaches zero. It runs from
+  `FWorldDelegates::OnWorldBeginTearDown` - the earliest teardown signal, broadcast by `UWorld::BeginTearingDown`,
+  before `CleanupWorld` and long before the garbage collection - and again from `EndPlay`, before the collision
+  pools are destroyed. The wait is bounded (15 s default) and reports `WaitForWorkerTasks: N worker task(s) still
+  running after … s` instead of hanging if a worker is stuck for some other reason.
+* How to see it work: a session stopped while it is still loading prints `StreamDiag teardown: waited 0.43 s for
+  in-flight chunk workers before the world was torn down` between the stop request and `LogExit: Preparing to exit`
+  (`Saved/Logs/crashfix_quickquit2.log`, 1 307 resident chunks of the 1 848 the window wants).
+* After changing `UVoxelTerrainComponent` (a new member), a **DebugGame** target has to be rebuilt from a closed
+  editor: Live Coding refuses (`Unable to build while Live Coding is active`) and cannot add a member to the class
+  layout of an object that is already instantiated in the running editor anyway.
+
+---
+
 ## 2. Known limitations (accurate as of the shipped UE 5.8 build)
 
 ### 2.1 LOD — streaming and transition stitching are implemented

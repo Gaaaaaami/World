@@ -35,6 +35,10 @@ UVoxelTerrainComponent::UVoxelTerrainComponent()
     // Default generator so a freshly added component produces terrain without any setup.
     // Replace it in the Details panel (VoxelGeneratorClass) to use your own generator.
     VoxelGeneratorClass = UVoxelGenerator::StaticClass();
+
+    // Counts the worker tasks that are inside GenerateChunk or the vegetation cook. EndPlay waits for
+    // this to reach zero (see WaitForWorkerTasks and UVoxelTerrainComponent::WorkerTasksInFlight).
+    WorkerTasksInFlight = MakeShared<std::atomic<int32>>(0);
 }
 
 // ============================================================
@@ -76,6 +80,26 @@ void UVoxelTerrainComponent::BeginPlay()
                 return true;
             }), 0.16f);
 
+    // Earliest teardown barrier. UWorld::BeginTearingDown is the first thing a stopping PIE session does
+    // (the log line "BeginTearingDown for /Game/Map/UEDPIE_0_...") and it happens before CleanupWorld and
+    // before the garbage collection that frees the generator this component's workers are calling into.
+    TearDownBarrierHandle = FWorldDelegates::OnWorldBeginTearDown.AddWeakLambda(this,
+        [this](UWorld* TearDownWorld)
+        {
+            if (TearDownWorld == GetWorld())
+            {
+                const double StartWall = FPlatformTime::Seconds();
+                WaitForWorkerTasks();
+                const double Waited = FPlatformTime::Seconds() - StartWall;
+                if (Waited > 0.05)
+                {
+                    UE_LOG(LogVoxelTerrain, Display,
+                        TEXT("StreamDiag teardown: waited %.2f s for in-flight chunk workers before the world was torn down"),
+                        Waited);
+                }
+            }
+        });
+
     // CollisionTick：自然场景的碰撞回收 + 创建
     // 编辑触发的碰撞重 cook 走下面的 DirtyCollisionTick，不在 ApplyEdit 里同步做
     CollisionTickHandle = FTSTicker::GetCoreTicker().AddTicker(
@@ -111,9 +135,49 @@ void UVoxelTerrainComponent::EndPlay(const EEndPlayReason::Type Reason)
         FTSTicker::GetCoreTicker().RemoveTicker(CollisionDirtyTickHandle);
     CollisionDirtyTickHandle.Reset();
 
+    if (TearDownBarrierHandle.IsValid())
+    {
+        FWorldDelegates::OnWorldBeginTearDown.Remove(TearDownBarrierHandle);
+        TearDownBarrierHandle.Reset();
+    }
+
+    // The tickers are gone, so nothing new is dispatched from here on. What is already in the worker pool
+    // still has to finish: it is inside GenerateChunk on the generator UObject, and the end of a PIE session
+    // garbage-collects that generator (and this component) a moment after this function returns.
+    WaitForWorkerTasks();
+
     ClearAllCollisions();
 
     Super::EndPlay(Reason);
+}
+
+// ============================================================
+// Teardown barrier for worker tasks (see WorkerTasksInFlight)
+// ============================================================
+void UVoxelTerrainComponent::WaitForWorkerTasks(int32 TimeoutMs)
+{
+    if (!WorkerTasksInFlight.IsValid()) return;
+
+    const double StartWall = FPlatformTime::Seconds();
+    const double TimeoutSec = (double)FMath::Max(0, TimeoutMs) / 1000.0;
+
+    while (true)
+    {
+        const int32 Remaining = WorkerTasksInFlight->load(std::memory_order_acquire);
+        if (Remaining <= 0) return;
+
+        const double Elapsed = FPlatformTime::Seconds() - StartWall;
+        if (Elapsed > TimeoutSec)
+        {
+            // Never hang the editor: report it loudly instead, so a worker that is stuck for some other
+            // reason shows up here rather than as an unexplained stall on Stop.
+            UE_LOG(LogVoxelTerrain, Error,
+                TEXT("WaitForWorkerTasks: %d worker task(s) still running after %.1f s - teardown continues anyway"),
+                Remaining, Elapsed);
+            return;
+        }
+        FPlatformProcess::Sleep(0.001f);
+    }
 }
 
 // ============================================================
@@ -736,6 +800,33 @@ namespace VoxelChunkTiming
 //    ⭐ 主线程收集 Mods 快照，后台不碰主线程数据
 //    ⭐ 把 ChunkData 一起传回主线程，供 ApplyEdit 缓存
 // ============================================================
+namespace
+{
+    /**
+     * Registers a worker task with UVoxelTerrainComponent::WorkerTasksInFlight for its whole lifetime.
+     * Declared first in the task body so every exit path, including the "the component is already gone"
+     * early return, is counted.
+     */
+    struct FWorkerTaskGuard
+    {
+        TSharedPtr<std::atomic<int32>> Counter;
+
+        explicit FWorkerTaskGuard(const TSharedPtr<std::atomic<int32>>& InCounter)
+            : Counter(InCounter)
+        {
+            if (Counter.IsValid()) Counter->fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        ~FWorkerTaskGuard()
+        {
+            if (Counter.IsValid()) Counter->fetch_add(-1, std::memory_order_acq_rel);
+        }
+
+        FWorkerTaskGuard(const FWorkerTaskGuard&) = delete;
+        FWorkerTaskGuard& operator=(const FWorkerTaskGuard&) = delete;
+    };
+}
+
 void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion,
     const TSharedPtr<FChunkMeshJob>& Job)
 {
@@ -745,6 +836,7 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
     // Timestamp of the dispatch, so the worker can report how long the task sat in the pool queue:
     // a long queue means the machine, not the request budget, is the limit.
     const int64 DispatchNs = VoxelChunkTiming::NowNs();
+    TSharedPtr<std::atomic<int32>> InFlight = WorkerTasksInFlight;
 
     // Remember which transition state we are meshing with, so StreamTick() can notice when a
     // finer neighbour appears or is evicted and rebuild the chunk (rule 2 in VoxelLODUtil.h).
@@ -753,8 +845,10 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
     // The finer chunks the worker needs were snapshotted on the game thread; the worker only
     // reads those shared pointers and never touches streaming containers.
     Async(EAsyncExecution::ThreadPool,
-        [WeakThis, WeakVoxelGenerator, Key, CurrentVersion, Job, DispatchNs]()
+        [WeakThis, WeakVoxelGenerator, Key, CurrentVersion, Job, DispatchNs, InFlight]()
         {
+            const FWorkerTaskGuard Guard(InFlight);
+
             if (!WeakVoxelGenerator.IsValid() || !WeakThis.IsValid())
                 return;
 
@@ -3263,8 +3357,11 @@ void UVoxelTerrainComponent::DispatchVegetationTask(FChunkKey Key, TSharedPtr<FV
     //const TArray<float> LocalData = CachedBiomeData;
     //const TArray<FVoxelVegetationConfig> LocalConfigs = VegetationConfigs; // ⭐ 拷贝配置
     const float WorldSize = 100000.f;
-    Async(EAsyncExecution::ThreadPool, [WeakThis, Key, Mesh, LocalSize, WorldSize]()
+    TSharedPtr<std::atomic<int32>> InFlight = WorkerTasksInFlight;
+    Async(EAsyncExecution::ThreadPool, [WeakThis, Key, Mesh, LocalSize, WorldSize, InFlight]()
         {
+            const FWorkerTaskGuard Guard(InFlight);
+
             const UVoxelTerrainComponent* Self = WeakThis.Get();
             if (!Self) return;
 

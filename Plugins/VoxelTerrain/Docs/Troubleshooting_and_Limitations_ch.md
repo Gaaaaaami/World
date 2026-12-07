@@ -163,6 +163,36 @@ LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同�
 
 ---
 
+### “停止会话时编辑器崩溃，堆栈停在 `GenerateChunk` 里的工作线程”
+
+* 症状：访问冲突，读取地址 `0xFFFFFFFFFFFFFFFF`，堆栈停在 `UVoxelGenerator::GenerateChunk` ←
+  `UVoxelTerrainComponent::SpawnChunkAsyncTask` 的 lambda ← `TAsyncQueuedWork<void>::DoThreadedWork`，而日志里已经
+  有 `BeginTearingDown for /Game/Map/UEDPIE_0_…`、`UWorld::CleanupWorld … bSessionEnded=true` 与音频线程退出行。
+  崩溃不在地形里：是一个区块工作线程活得比它正在为其生成的那个对象更久。
+* 原因：区块生成是用 `Async(EAsyncExecution::ThreadPool, …)` 派发的，没有任务句柄，所以没有任何东西等它结束。
+  worker 在**开始**时校验自己的 `TWeakObjectPtr<UVoxelGenerator>`，然后在 `GenerateChunk` 里待上几十毫秒。停止一个
+  PIE 会话会先走 `UWorld::BeginTearingDown`，然后 `CleanupWorld`（`bSessionEnded=true`），然后一次垃圾回收——
+  那会在 worker 还在那个调用里的时侯把它（生成器，以及这个组件）释放掉。旁边还有第二个竞态：
+  `LoadNoiseTextureData()` 在每个组件实例的每次 `BeginPlay` 里都会替换进程全局的
+  `UVoxelGenerator::GlobalNoiseLayers` / `GlobalNoiseLayers3D`，于是一个 PIE 实例启动或停止时，会换掉另一个实例的
+  worker 正在采样的那些数组——而 `TexFbm2D` / `TexFbm3D` 以前是通过静态变量的*引用*去遍历它们的。
+* 修复（两半都要）。（1）`VoxelGenerator.cpp`：`TexFbm2D` 与 `TexFbm3D` 现在取共享层数组的**副本**，不再取静态变量
+  的引用，于是某个采样正在读取的那个数组不可能在它脚下被释放。（2）`VoxelTerrainComponent.h/.cpp`：
+  `WorkerTasksInFlight`（一个 `TSharedPtr<std::atomic<int32>>`，在每个 worker 函数体最前面声明的 `FWorkerTaskGuard`
+  持有它）统计正在 `GenerateChunk` 或植被烘焙里的任务数，`WaitForWorkerTasks()` 阻塞游戏线程直到它回到 0。它从
+  `FWorldDelegates::OnWorldBeginTearDown` 调用——这是最早的拆卸信号，由 `UWorld::BeginTearingDown` 广播，在
+  `CleanupWorld` 之前、更在那次垃圾回收之前——并且从 `EndPlay` 再调用一次，在碰撞池被销毁之前。等待有上限
+  （默认 15 秒），如果 worker 因别的原因卡住，它会报 `WaitForWorkerTasks: N worker task(s) still running after … s`
+  而不是挂死。
+* 怎么看到它生效：一个还在加载时被停止的会话，会在停止请求与 `LogExit: Preparing to exit` 之间打印
+  `StreamDiag teardown: waited 0.43 s for in-flight chunk workers before the world was torn down`
+  （`Saved/Logs/crashfix_quickquit2.log`，常驻 1 307 个区块，而那个窗口要 1 848 个）。
+* 改了 `UVoxelTerrainComponent`（新增成员）之后，**DebugGame** 目标必须在编辑器关闭的情况下重新构建：Live Coding
+  会拒绝（`Unable to build while Live Coding is active`），而且它本来也没法给一个已经在运行编辑器里实例化好的
+  对象加上成员。
+
+---
+
 ## 2. 已知限制（截至发布的 UE 5.8 构建，描述准确）
 
 ### 2.1 LOD —— 流送与 transition 拼接已经实现
