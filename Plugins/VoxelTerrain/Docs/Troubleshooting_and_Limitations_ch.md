@@ -33,15 +33,24 @@ Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
 
 ### “地形出现得很慢 / 传送之后还有空洞”
 
-每个流送拍的请求预算是固定的（按 pawn 速度为 12、24 或 40），而如果某个更细区块的粗父区块已经常驻，
-它会被优先请求，因为只有这样才能释放那个父区块。长距离传送后，最近的区块会先补上。
-`LOD0RadiusChunksXY/Z` 只调到需要的程度即可 —— LOD0 窗口会向外对齐到 `2^StreamingMaxLOD` 的整数倍，
-因此很小的半径也要为这次对齐付出代价；当玩家停在区块边界附近来回抖动时，用 `UnloadDelay`（2…5 秒）
+每个流送拍的派发受**在飞队列**限制：每一拍给出的是 `MaxConcurrentChunkRequests`（默认 64）还能容纳的量，
+每级窗口另有一个随 pawn 速度变化的下限 12 / 24 / 40；而如果某个更细区块的粗父区块已经常驻，
+它会被优先请求，因为只有这样才能释放那个父区块。一个粗区块会被留到它的接缝所需的更细邻区块常驻之后才派发，
+所以外围那一圈比 pawn 周围的那块体积更晚出现，而不是同时出现。长距离传送后，最近的区块会先补上：出厂窗口下
+3 200 个 LOD0 区块在首个流送拍之后 **15.2 秒** 全部常驻，整个 5 324 块集合在 **20.2 秒** 完成（8 物理核 /
+16 逻辑核机器，290–335 区块/秒）。`StreamDiag` 会告诉你被哪一侧限制：每块的 `queue` 很大说明线程池已满
+（限制在机器而不是插件），`queue` 接近零而区块零星出现则说明限制在半径、pawn 速度或内存护栏。
+注意这一项是墙钟时间的修复，不是帧率的修复：`StreamDiag fps` 在旧固定每拍派发、全部常驻时读
+122.5–123.0 fps，在本构建上读 123.0–125.1 fps。
+`LOD0RadiusChunksXY/Z` 只调到需要的程度即可 —— LOD0 窗口会向外对齐到 `VoxelLOD::WindowAlign` 的整数倍（两个
+区块；`VoxelTerrain.AlignPolicy 1` 对齐到 `2^StreamingMaxLOD`），因此很小的半径也要为这次对齐付出代价；当玩家停在区块边界附近来回抖动时，用 `UnloadDelay`（2…5 秒）
 来抑制反复加载/卸载。`StreamDiag` 会显示窗口填到了什么程度，`SelfTest` 在没填满时会给出
-`STREAMING NOT SETTLED`。以 8 m/s 行进时实测（`VoxelTerrain.AutoMoveView 2400 1200 0 20 32 3`），一个
-3 200 格的 LOD0 窗口始终差 264 格，每项检查都带 `RESULT BROKEN (STREAMING NOT SETTLED)` 且
-`overlaps=0`；同一个世界在视角停下之后会报 `Volume overlap: none → RESULT CLEAN`，并在 LOD0、LOD≤1、
-LOD≤2 都是 `RESULT WATERTIGHT`。
+`STREAMING NOT SETTLED`。以约 8 m/s 行进时实测（`VoxelTerrain.AutoMoveView 2400 1200 0 20 32 3`，每 3 秒
+跳一步），窗口现在在首个流送拍之后 **15.2 秒**（LOD0）与 **20.3 秒**（LOD1/LOD2）就全部常驻——也就是
+行进刚开始时就已填满——行进途中发出的检查会报 `Volume overlap: none → RESULT CLEAN`，并在 LOD0、LOD≤1、
+LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同一个运行会让 3 200 格的 LOD0 窗口始终差
+264 格，每项检查都带 `RESULT BROKEN (STREAMING NOT SETTLED)` 且 `overlaps=0`：那时是流送跑不过相机，
+不是接缝缺陷。
 
 ### “我会从刚挖开的地形里掉下去 / 完全没有碰撞”
 
@@ -52,6 +61,54 @@ LOD≤2 都是 `RESULT WATERTIGHT`。
   （C++），或者减小 `CollisionRadius`。
 * 碰撞按 **complex** 方式 cook（`bUseComplexAsSimpleCollision = true`），因此它精确贴合挖出的表面，
   但比凸体原语更贵。
+* 编辑之后碰撞体是由每帧一次的碰撞 ticker 重建的，而不是在点击那一帧里，所以它可能比你看到的表面慢
+  `碰到的区块数 / CollisionRebuildsPerTick` 帧（默认 3、300 cm 笔刷下是 2-3 帧）。如果你挖完马上站到那个
+  地表面上，就调大 `CollisionRebuildsPerTick`（`VoxelTerrain.CollisionRebuildsPerTick 16`）；
+  `VoxelTerrain.EditStats` 会报编辑调用里有多少是碰撞、ticker 接走了多少。一个区块如果在重建之前流送出去
+  或离开了 `CollisionRadius` 盒子，会在它回来时重建。
+
+### “相机往下走（或走到地下）时帧数下降，但左右走不会”
+
+这是绘制量，不是流送，而且它在日志里可测（数字表见架构篇 §7）：
+
+* 看每条 `StreamDiag fps` 的结尾：`resident N chunks, M with geometry, X.XX M triangles`。地下同样的窗口会
+  携带更多几何（出厂地图上实测：地表 1 522 个有网格的区块、14.1 M 三角形，-470 m 处 1 994-2 051 个、
+  17.3-18.0 M），帧数跟着它走（地表静置 124-126 fps，地下静置 104-110 fps，下降中恰好装着很少几何的窗口
+  164-170 fps）。
+* 确认它在 GPU：CSV profiler 里 `GPUTime` 与 `Exclusive/RenderThread/EventWait` 上升而 `GameThreadTime` 不升，
+  同时 `RHI/PrimitivesDrawn` / `RHI/DrawCalls` 一起上升。
+* 有效的：减少相机附近 LOD0 的常驻三角形，这也是发布的默认值现在是 `LOD0RadiusChunksXY 4` 、
+  `LOD0RadiusChunksZ 1` 的原因。用 `VoxelTerrain.AutoStreamRadius` 在同一个会话里测（两个窗口配置、
+  同一个进程、同一个相机、在地表行走）：`4 1 2` = 常驻 2 004 区块、808 有几何、7.34 M 三角形、145-147 fps；
+  `8 2 2` = 常驻 5 324 区块、1 752 有几何、15.84 M 三角形、120-121 fps。常驻区块一半、三角形一半，
+  换来 +21% 帧率。两次独立 `-game` 运行的绝对帧数不可比（架构篇 §8 有焦点说明），只有这种同一会话内的
+  对比可比。那两个数字是在窗口对齐规则改变之前记录的；在 `VoxelTerrain.AlignPolicy 1` 下它们仍然成立，
+  在出厂规则下同样的窗口更小（架构篇 §7 两套都有，也包括地下那一半：-1 600 m 处 `8 2 2` 在旧规则下是
+  常驻 5 324 区块 / 14.81 M 三角形 / 123.5-124.0 fps，在新规则下是 4 225 常驻 / 13.48 M 三角形 /
+  124.6-125.8 fps；那里 `4 1 2` 是 1 850 常驻 / 10.73 M 三角形 / 124.6-125.8 fps）。
+* 实测无效的：`r.HZBOcclusion 1`（124.5-124.7 fps，且 `DrawCall/BeginOcclusionTests` 始终是 0.00）、
+  `r.AmbientOcclusion.Compute 0`（125.1-125.2 fps），以及靠抬高 `LODShellChunks` 保住视距（`4 1 4` 实测
+  33.46 M 常驻三角形、101 fps，比默认更差）。拆掉深度预通道也没有用：用 `-cvarsini=` 传一个
+  `ConsoleVariables.ini`、在 `[Startup]` 段里写 `r.EarlyZPass 0`（渲染器 cvar 不能用 `-ExecCmds` 设置），
+  静止时量到 124.9-125.0 fps，`DrawCall/Prepass` 仍然每帧 424 次提交；再叠加 `r.Nanite 0
+  r.VirtualTextures 0` 量到 124.3 fps——`ShouldForceFullDepthPass` 只要 Nanite 开着就强制完整深度通道。
+  地形被画了两遍的那个深度预通道是由工程的渲染器设置强制的
+  （这里 Lumen 与 Nanite 都开着），不是地形造成的。架构篇 §7 有数字。
+
+### “窗口里什么都没渲染”，但它每帧在画几百万个 basic
+
+区块网格只是实心/空气的边界。把相机放进地下，它周围的每一个面都背对它，于是全被背面剔除：窗口看起来就是
+“没有地形”，而渲染器仍在提交周围的区块（实测那种状态下每帧 8.5 M primitives、900 次 draw call）。在这张
+发布的地图上，一个把视角目标往下传送 25 × 20 m 的 `-game` 运行停在 Z = -470 m，而 Z = 0 以下的每一步都是
+`SOLID rock … weight -127`——以前这里所有“往下走并度量”的运行都在这个状态里，那它们打开的窗口看起来是空的
+就不奇怪了。注意上面引用的那些地下帧数是“埋在实心里的相机”的绘制量数字，不是玩家会有的视角。
+
+* `VoxelTerrain.ProbeAt [x y z]` 一行就回答：实心还是空气、体素权重、以及这一列的地表离这个位置多远。
+  `VoxelTerrain.AutoMoveView` 现在每次移动后都打印同一句话。
+* `VoxelTerrain.AutoMoveView` 现在会在把视角目标埋进去之前停下来（`keepInAir`，默认 1）并打印为什么停。
+  故意要往下穿地就在最后两个参数传 `… <sweep> 0`。
+* 玩家挖下去得到的是一个空洞。要度量玩家真的会有的那个地下视角，先挖一个坑（`VoxelTerrain.BenchEdit`），
+  再把相机移进去。
 
 ### “点击地形没有任何反应”
 
@@ -110,15 +167,19 @@ LOD≤2 都是 `RESULT WATERTIGHT`。
 * `FChunkKey` 里含 `LOD`。`UVoxelGenerator::GenerateChunk` 把采样步长和区块世界偏移都按 `2^LOD` 缩放，
   而一个区块始终是 `VoxelConfig::ChunkSize`（64）个粗单元宽 —— 因此一个 LOD2 区块每轴覆盖 LOD0 区块的 4 倍体积。
 * `StreamTick` 请求 LOD `0 … StreamingMaxLOD`（默认 2），每个 LOD 一个窗口。每个窗口由
-  `VoxelLOD::AlignWindowForCoverage` 向外扩大到 `2^(StreamingMaxLOD - LOD)` 的整数倍；已经被更细窗口
-  完全覆盖的区块会跳过（`StreamDiag` 日志里的 `covered-by-finer`）。
+  `VoxelLOD::AlignWindowForCoverage` 向外扩大到 `VoxelLOD::CoverageAlignment(LOD, …)` 的整数倍——最外一级
+  以外每级两个区块，用的是有效 MaxLOD，也就是内存门控削减之后的值——`VoxelLOD::AlignWindowForCoverage`；
+  已经被更细窗口完全覆盖的区块会跳过（`StreamDiag` 日志里的 `covered-by-finer`）。
+  `VoxelTerrain.AlignPolicy [0|1] [delaySec]` 在这套规则与旧的 `2^(MaxLOD-LOD)` 舍入之间切换。
 * transition 单元**确实会生成**：对于有更细常驻邻居的 `LOD > 0` 区块，`FTransvoxelMesher::GenerateTransitionFace`
   会在它的每个面上执行（`TransitionMaskFor`），并且该区块的边界单元会从细区块取得角权重（`FineFaces`）。
   在负责设置掩码的细邻居常驻之前，粗区块根本不会被网格化（`BuildChunkMeshJob` 返回 false，下一拍重试）。
 * `VoxelTerrain.SelfTest [maxLod] [detail] [quantum]` 逐边检查结果（公共边两侧的三角形数一致、区块边界上的顶点位置在
-  `SelfTestQuantumPerVoxel` 内一致、绕序一致）。一次已稳定的发布构建实测常驻 646 / 347 / 529 个非空区块
-  （LOD0 / LOD1 / LOD2），LOD≤2 共 22 199 875 条内部边，结果 `RESULT WATERTIGHT`，并且
-  `Volume overlap: none → RESULT CLEAN`。
+  `SelfTestQuantumPerVoxel` 内一致、绕序一致）。在 -1 600 m 静止的 `8 2 2` 回归量到 LOD0 / LOD1 / LOD2 常驻
+  439 / 404 / 529 个非空区块，LOD≤2 共 20 200 921 条内部边、`RESULT WATERTIGHT`，并且
+  `Volume overlap: none → RESULT CLEAN`（`World_next64_newalign.log`）。在 `VoxelTerrain.AlignPolicy 1` 下同一个预设是
+  646 / 347 / 529 个区块、9 201 020 / 13 555 247 / 22 199 875 条边（`World_next64_oldalign.log`），
+  也就是这个项目早先会话引用的那套数字。
 * crossing 算在哪里，本身就是水密契约的一部分。`VoxelLOD::LatticeCrossPoint` 一步完成密度穿越的求解与缩放
   （它取代了原来的 `VoxelLOD::CrossingT` + `VoxelLOD::LatticeLerp`），两条网格化路径送给它的端点都已经抬进
   共享的 LOD0 格点空间（`VoxelLOD::L0OriginVector` + `L0Global`，见 `C++_API_Reference_ch.md` §8）：区块原点是在插值*之前*进去的，结果只向 float 舍入一次，
@@ -168,9 +229,15 @@ LOD≤2 都是 `RESULT WATERTIGHT`。
   靠卸载松弛活着的区块，加一个正在更新中的常驻集。修复前同一段行走的归档运行形状完全相同
   （108 / 5 230 / 9 078），所以那个结论说的是流送状态，不是接缝缺陷。把 `AutoSelfTest` 排在最后一个
   `AutoMoveView` 步之后、再留一点稳定时间。
-* 对齐的代价：最细一级的窗口每轴最多增长 `2^StreamingMaxLOD - 1` 个区块；一次出厂构建里 LOD0 窗口从
-  1 944 个 cell 变成 3 200 个，因此要按多出将近一倍的 LOD0 区块数做预算。`VoxelTerrain.StreamRadius
-  <xy> [z] [shell]` 可以在运行时改变半径，奇数组偶校验就是用它验证的。
+* 对齐的代价：最细一级的窗口每轴最多增长 `VoxelLOD::WindowAlign - 1` = 1 个区块；旧规则（`AlignPolicy 1`）在同一个
+  `8 2 2` 运行里把 LOD0 窗口从 1 944 个 cell 变成 3 200 个，这就是它要多花将近一倍 LOD0 区块数的地方。`VoxelTerrain.StreamRadius
+  <xy> [z] [shell] [maxLod]` 可以在运行时改变半径，奇数组偶校验就是用它验证的。
+* `LODShellChunks 1`（以及 `StreamingMaxLOD 3`）在视角位于地下时会留下未填满的窗口格：-1 600 m 处 `4 1 1 2` 要求的
+  224 个 LOD2 格里缺 9 个（mode 0）或 141 个里缺 15 个（mode 1），`requested=0`，常驻数在移动停止 50 秒后仍然冻结，
+  `AutoSelfTest` 于是读成 `RESULT BROKEN (STREAMING NOT SETTLED)`，裂缝 2 310 / 811 条。在地表同一个 `4 1 1 2` 窗口
+  完全静止且水密，所以这是一个深视角下的粗区块请求停滞，而不是一条永远不管用的壳规则；两套对齐规则都失败，
+  因此它早于覆盖对齐这项改动。架构篇 §7 写明了候选（`BuildChunkMeshJob` 对更细邻居那个对覆盖盲的等待）。
+  在它被修好之前，`LODShellChunks` 保持 2 或更大。
 * 只靠“一格卸载松弛”留下的区块过去会被永久保留，而两个移动相机的故障都源于此。视角移动后，留在松弛里的那一行 LOD0 区块会继续网格化它已常驻的 LOD1 父区块覆盖的地面（`fully redundant=0,
   partially overlapped=68`）；而在最外一层流送 LOD 上，一个没有粗父区块交接体积的松弛环每一拍都活下来，
   把常驻集的外壳推到所有窗口之外，于是流送区域边缘的开边被计为 `cracks=1 311`。两者都已消除：松弛不能比
@@ -264,8 +331,10 @@ lightmap。请使用 SkyLight + DirectionalLight（动态），Lightmass 只用�
 
 ### 2.6 编辑路径是单线程的
 
-`ApplyEdit` 在游戏线程上重新网格化受影响的区块（这正是碰撞能即时更新的原因）。大量同时发生的大编辑
-（例如一轮 600 cm 笔刷的霰弹）会造成帧尖峰；请把每帧的编辑量控制得较小，或分摊到多帧。
+`ApplyEdit` 在游戏线程上写体素、重新网格化受影响的区块并更新渲染代理；这些区块的碰撞分段随后由每帧一拍的
+碰撞 ticker 重建，每帧 `CollisionRebuildsPerTick` 个（两种做法的实测代价见架构篇 §5）。大量同时发生的大编辑
+（例如一轮 600 cm 笔刷的霰弹）仍会造成帧尖峰：同步的部分是重网格化，而碰撞 cook 无论 `CollisionRebuildsPerTick`
+写多少，每帧上限都是 2 ms。请把每帧的编辑量控制得较小，或分摊到多帧。
 
 ### 2.7 Blueprint 支持 —— 已暴露，但尚未完成
 

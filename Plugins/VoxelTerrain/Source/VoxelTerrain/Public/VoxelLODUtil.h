@@ -312,10 +312,20 @@ namespace VoxelLOD
      * it keeps meshing its own surface) while its finer children inside the window are meshed too,
      * and both meshes then cover the same volume. That is exactly what `VoxelTerrain.OverlapCheck`
      * counts as an overlap, and it is what a watertight check then reports as cracks.
+     *
+     * Two per level is enough, and it is what the nesting of the windows already asks for:
+     * BuildLODWindows derives each window from the one below it by halving and adding `Shell`, so
+     * every LOD-L' window sits inside the volume its coarser window covers, and a bound that is a
+     * multiple of 2 cannot cut a coarser chunk's child group {2k, 2k+1}. Rounding the fine windows
+     * to 2^(MaxLod-LOD) instead keeps the same property but pays for it in resident chunks - at
+     * MaxLOD 3 a 4 x 4 x 1 radius becomes a 16 x 16 x 8 LOD0 window instead of 10 x 10 x 4, which is
+     * the reason a fourth LOD level used to look far more expensive than it is. Mode 1 keeps that
+     * older rule for A/B measurement (`VoxelTerrain.AlignPolicy 1`).
      */
-    FORCEINLINE int32 CoverageAlignment(int32 LOD, int32 MaxLod)
+    FORCEINLINE int32 CoverageAlignment(int32 LOD, int32 MaxLod, int32 AlignMode = 0)
     {
-        return FMath::Max(1, 1 << (MaxLod - LOD));
+        if (AlignMode != 0) return FMath::Max(1, 1 << (MaxLod - LOD));
+        return (LOD < MaxLod) ? WindowAlign : 1;
     }
 
     /**
@@ -324,9 +334,9 @@ namespace VoxelLOD
      * grows by at most Alignment - 1 per axis (aligning the low bound down and taking an aligned
      * size, rather than aligning both bounds, is what keeps that growth in half).
      */
-    inline void AlignWindowForCoverage(FLODWindow& Window, int32 MaxLod)
+    inline void AlignWindowForCoverage(FLODWindow& Window, int32 MaxLod, int32 AlignMode = 0)
     {
-        const int32 Align = CoverageAlignment(Window.LOD, MaxLod);
+        const int32 Align = CoverageAlignment(Window.LOD, MaxLod, AlignMode);
         for (int32 a = 0; a < 3; ++a)
         {
             const int32 Lo = AlignDown(Window.Lo[a], Align);

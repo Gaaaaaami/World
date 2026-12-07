@@ -33,17 +33,30 @@ This file states exactly what the shipped build **does** and **does not** do —
 
 ### "Terrain appears slowly / holes remain after teleporting"
 
-The request budget per streaming tick is fixed (12, 24 or 40 depending on the pawn's speed), and a finer
-chunk whose coarser parent is already resident is requested ahead of nearer ones, because it is what lets
-that parent be released. After a long teleport the closest chunks fill in first. Keep
+The streaming dispatch is bounded by the **in-flight queue**: every tick offers whatever
+`MaxConcurrentChunkRequests` (64 by default) can still hold, with a per-window floor of 12 / 24 / 40
+depending on the pawn's speed, and a finer chunk whose coarser parent is already resident is requested
+ahead of nearer ones, because it is what lets that parent be released. A coarse chunk is held back until
+the finer neighbours its seam must match are resident, which is why the outer rings appear *after* the
+volume around the pawn instead of together with it. After a long teleport the closest chunks fill in first:
+at the shipped windows, 3 200 LOD0 chunks are fully resident **15.2 s** after the first streaming tick and
+the whole 5 324-chunk set at **20.3 s** on an 8-core / 16-thread machine (290-335 chunks/s). `StreamDiag`
+tells you which side you are limited by: a large per-chunk `queue` means the thread pool is full (the
+machine, not the plugin, is the limit), while a `queue` near zero with chunks trickling means the radii,
+the pawn speed or the memory guard are. Note that this is a wall-clock fix, not a frame-rate one:
+`StreamDiag fps` measures 122.5-123.0 fps with the whole set resident under the old fixed-per-tick dispatch
+and 123.0-125.1 fps under this one. Keep
 `LOD0RadiusChunksXY/Z` only as large as you need - the LOD0 window is snapped outward to a multiple of
-`2^StreamingMaxLOD`, so a small radius pays for that rounding too - and use `UnloadDelay` (2…5 s) to stop
+`VoxelLOD::WindowAlign` (two chunks; `VoxelTerrain.AlignPolicy 1` snaps it to `2^StreamingMaxLOD`), so even a
+small radius pays for that rounding - and use `UnloadDelay` (2…5 s) to stop
 load/unload thrash when a player hovers near a chunk boundary. `StreamDiag` shows how far from filled the
 windows are, and `SelfTest` says `STREAMING NOT SETTLED` when they are not. Measured while travelling
-at 8 m/s (`VoxelTerrain.AutoMoveView 2400 1200 0 20 32 3`), a 3 200-cell LOD0 window stayed 264 cells
-short and every check carried `RESULT BROKEN (STREAMING NOT SETTLED)` with `overlaps=0`; the same world
-once the view stopped reported `Volume overlap: none → RESULT CLEAN` and `RESULT WATERTIGHT` at LOD0,
-LOD≤1 and LOD≤2.
+at ~8 m/s (`VoxelTerrain.AutoMoveView 2400 1200 0 20 32 3`, one hop every 3 s), the windows are now fully
+resident **15.2 s** (LOD0) and **20.3 s** (LOD1/LOD2) after the first streaming tick - as the travel
+begins - and the checks issued mid-travel report `Volume overlap: none → RESULT CLEAN` and
+`RESULT WATERTIGHT` at LOD0, LOD≤1 and LOD≤2. Before the queue-based dispatch the same run left the
+3 200-cell LOD0 window 264 cells short and every check carried `RESULT BROKEN (STREAMING NOT SETTLED)`
+with `overlaps=0`: the streaming could not outrun the camera, it was not a seam defect.
 
 ### "I fall through the terrain I just dug / there is no collision at all"
 
@@ -54,6 +67,62 @@ LOD≤1 and LOD≤2.
   `PrewarmCollisionPool(N)` yourself (C++) or reduce `CollisionRadius`.
 * Collision is cooked as **complex** (`bUseComplexAsSimpleCollision = true`), so it matches the dug
   surface exactly but costs more than convex primitives.
+* After an edit the collider is rebuilt by the per-frame collision ticker, not inside the click, so it can
+  be `chunks_touched / CollisionRebuildsPerTick` frames behind the surface you see (2-3 frames with the
+  default 3 and a 300 cm brush). If you dig and immediately stand on what you dug, raise
+  `CollisionRebuildsPerTick` (`VoxelTerrain.CollisionRebuildsPerTick 16`); `VoxelTerrain.EditStats` reports
+  how much of the edit call was collision and how much the ticker took. A chunk that streamed out or left
+  the `CollisionRadius` box before its rebuild ran is rebuilt when it comes back.
+
+### "The frame rate falls when the camera goes down (or underground), but not when I walk sideways"
+
+This is draw volume, not streaming, and it is measurable in the log (§7 of Architecture has the table):
+
+* Watch the tail of every `StreamDiag fps` line: `resident N chunks, M with geometry, X.XX M triangles`.
+  Underground the same windows carry more geometry (measured on the shipped map: 1 522 chunks with geometry
+  and 14.1 M triangles at the surface, 1 994-2 051 and 17.3-18.0 M at -470 m), and the frame rate follows it
+  (124-126 fps settled at the surface, 104-110 fps settled deep, 164-170 fps in the descent windows that
+  happened to hold little geometry).
+* Confirm it is the GPU: in the CSV profiler, `GPUTime` and `Exclusive/RenderThread/EventWait` rise while
+  `GameThreadTime` does not, and `RHI/PrimitivesDrawn` / `RHI/DrawCalls` rise with it.
+* What helps: fewer resident triangles at LOD0 near the camera, which is why the shipped defaults are
+  `LOD0RadiusChunksXY 4` and `LOD0RadiusChunksZ 1`. Measured inside one session with
+  `VoxelTerrain.AutoStreamRadius` - two window configurations, same process, same camera, walking at the
+  surface: `4 1 2` = 2 004 resident chunks, 808 with geometry, 7.34 M triangles, 145-147 fps; `8 2 2` =
+  5 324 resident chunks, 1 752 with geometry, 15.84 M triangles, 120-121 fps. Half the resident chunks and
+  half the triangles for +21 % frame rate. Absolute frame rates from two separate `-game` runs are not
+  comparable (Architecture §8 has the focus note); only in-session comparisons like this one are. Those two
+  numbers were recorded before the window-alignment change; under `VoxelTerrain.AlignPolicy 1` they still hold,
+  under the shipped rule the same windows are smaller (Architecture §7 has both, including the deep-view half:
+  `8 2 2` at -1 600 m is 5 324 resident / 14.81 M triangles / 123.5-124.0 fps under mode 1 and 4 225 resident /
+  13.48 M triangles / 124.6-125.8 fps under mode 0, and `4 1 2` there is 1 850 / 10.73 M / 124.6-125.8).
+* What does not help, measured on this map: `r.HZBOcclusion 1` (124.5-124.7 fps, and
+  `DrawCall/BeginOcclusionTests` stays 0.00), `r.AmbientOcclusion.Compute 0` (125.1-125.2 fps), and trying to
+  keep the view distance by raising `LODShellChunks` (`4 1 4` measured 33.46 M resident triangles and 101 fps,
+  worse than the default). Dropping the depth prepass does not help either: `r.EarlyZPass 0` in a `[Startup]`
+  block of a `ConsoleVariables.ini` passed with `-cvarsini=` (renderer cvars cannot be set from `-ExecCmds`)
+  measures 124.9-125.0 fps settled with `DrawCall/Prepass` still at 424 submissions a frame, and `r.Nanite 0
+  r.VirtualTextures 0` on top of it measures 124.3 fps - `ShouldForceFullDepthPass` forces the full depth pass
+  whenever Nanite is on. The depth prepass the terrain is drawn in twice is forced by the project's
+  renderer settings (Lumen and Nanite are on here), not by the terrain.
+
+### "Nothing is rendered" in a window that is drawing millions of primitives
+
+A chunk mesh is only the solid/air boundary. Put the camera inside ground and every surface around it faces
+away from it, so all of it is back-face culled: the window reads as "no terrain" while the renderer keeps
+submitting the chunks around you (measured in that state: 8.5 M primitives and 900 draw calls a frame). On the
+shipped map a `-game` run that teleports the view target down 25 × 20 m ends at Z = -470 m, and every step
+below Z = 0 reports `SOLID rock … weight -127` - which is the state every "go down and measure" run here used
+to be in, and why the windows those runs opened looked empty. Note that the underground frame rates quoted
+above are draw-volume numbers for a buried camera, not a view a player ever has.
+
+* `VoxelTerrain.ProbeAt [x y z]` answers it in one line: solid or air, the voxel weight, and how far that
+  column's terrain surface is from the position. `VoxelTerrain.AutoMoveView` prints the same sentence after
+  every move.
+* `VoxelTerrain.AutoMoveView` now stops before burying the view target (`keepInAir`, default 1) and logs that
+  it stopped. Pass `… <sweep> 0` as the last two arguments to dig through the ground on purpose.
+* A player who digs gets an air pocket. To measure the frame rate of the view a player actually has
+  underground, carve a cavity first (`VoxelTerrain.BenchEdit`) and move the camera into that.
 
 ### "Clicking the terrain does nothing"
 
@@ -122,8 +191,10 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   world offset by `2^LOD`, while a chunk stays `VoxelConfig::ChunkSize` (64) coarse cells wide — an
   LOD2 chunk covers 4× the volume per axis of an LOD0 chunk.
 * `StreamTick` requests LOD `0 … StreamingMaxLOD` (default 2), one window per LOD. Each window is grown
-  to a multiple of `2^(StreamingMaxLOD - LOD)` by `VoxelLOD::AlignWindowForCoverage`, and a chunk
-  already fully covered by a finer window is skipped (`covered-by-finer` in the `StreamDiag` lines).
+  to a multiple of `VoxelLOD::CoverageAlignment(LOD, …)` - two chunks per level below the outermost,
+  computed with the effective MaxLOD, i.e. after a memory-guard cut - by `VoxelLOD::AlignWindowForCoverage`,
+  and a chunk already fully covered by a finer window is skipped (`covered-by-finer` in the `StreamDiag`
+  lines). `VoxelTerrain.AlignPolicy [0|1] [delaySec]` switches that rule with the older `2^(MaxLOD-LOD)` rounding.
 * Transition cells **are** generated: `FTransvoxelMesher::GenerateTransitionFace` runs for every face
   of an `LOD > 0` chunk that has a finer resident neighbour (`TransitionMaskFor`), and the boundary
   cells of that chunk take their corner weights from the fine chunk (`FineFaces`). A coarse chunk is
@@ -131,9 +202,11 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   returns false and the request is retried on the next tick).
 * `VoxelTerrain.SelfTest [maxLod] [detail] [quantum]` checks the result edge by edge (a shared edge carries the same
   number of triangles, chunk borders agree on vertex positions within `SelfTestQuantumPerVoxel`,
-  winding is consistent). A settled shipped-build measurement with 646 / 347 / 529 non-empty chunks
-  resident at LOD0 / LOD1 / LOD2 reported 22 199 875 internal edges and `RESULT WATERTIGHT` at LOD≤2,
-  with `Volume overlap: none → RESULT CLEAN`.
+  winding is consistent). The settled `8 2 2` regression at -1 600 m measures 439 / 404 / 529 non-empty chunks
+  resident at LOD0 / LOD1 / LOD2, 20 200 921 internal edges at LOD≤2 and `RESULT WATERTIGHT`, with
+  `Volume overlap: none → RESULT CLEAN` (`World_next64_newalign.log`). Under `VoxelTerrain.AlignPolicy 1` the same
+  preset is 646 / 347 / 529 chunks and 9 201 020 / 13 555 247 / 22 199 875 edges (`World_next64_oldalign.log`),
+  which is the set of numbers earlier sessions of this project quoted.
 * Where a crossing is computed is part of the watertight contract. `VoxelLOD::LatticeCrossPoint` solves the
   density crossing and scales it in one step (it replaces the earlier `VoxelLOD::CrossingT` +
   `VoxelLOD::LatticeLerp` pair), and both mesher paths feed it endpoints already lifted into the shared LOD0
@@ -199,10 +272,17 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   archived pre-fix run of the same walk showed the same shape (108 / 5 230 / 9 078), so the verdict is
   the streaming state, not a seam defect. Schedule `AutoSelfTest` after the last `AutoMoveView` step plus
   a settle margin.
-* Cost of the alignment: the finest window grows by at most `2^StreamingMaxLOD - 1` chunks per axis; in a
-  shipped run the LOD0 window went from 1 944 to 3 200 cells, so plan for roughly half again as many
-  LOD0 chunks. `VoxelTerrain.StreamRadius <xy> [z] [shell]` changes the radii at runtime, which is how
-  the odd-parity cases were verified.
+* Cost of the alignment: the finest window grows by at most `VoxelLOD::WindowAlign - 1` = 1 chunk per axis; the
+  older rule (`AlignPolicy 1`) grew the LOD0 window from 1 944 to 3 200 cells in the same `8 2 2` run, which is why
+  it pays for about half again as many LOD0 chunks. `VoxelTerrain.StreamRadius <xy> [z] [shell] [maxLod]` changes
+  the radii at runtime, which is how the odd-parity cases were verified.
+* `LODShellChunks 1` (and `StreamingMaxLOD 3`) leave window cells unfilled when the view is underground: 9 of the
+  224 LOD2 cells a `4 1 1 2` window demands at -1 600 m (mode 0) or 15 of 141 (mode 1), `requested=0`, the resident
+  count frozen 50 s after the movement stops, and `AutoSelfTest` then reads `RESULT BROKEN (STREAMING NOT SETTLED)`
+  with 2 310 / 811 cracks. At the surface the same `4 1 1 2` window is fully settled and watertight, so this is a
+  deep-view stall in the coarse request path rather than a shell rule that never works; both alignment rules fail
+  it, so it predates the coverage-alignment change. Architecture §7 names the candidate (`BuildChunkMeshJob`'s
+  coverage-blind wait for a finer neighbour). Until it is fixed, keep `LODShellChunks 2` or larger.
 * A chunk kept only by the one chunk of unload slack used to be kept forever, and that was the source of
   both moving-camera failures. After the view moved, a row of LOD0 chunks left in the slack kept meshing
   ground its resident LOD1 parent already covered (`fully redundant=0, partially overlapped=68`), and at
@@ -315,9 +395,12 @@ unsupported port you would have to verify yourself.
 
 ### 2.6 The editing path is single-threaded
 
-`ApplyEdit` re-meshes the affected chunks on the game thread (which is why collision updates
-immediately). Many large simultaneous edits (e.g. a shotgun burst of 600 cm brushes) cause frame
-spikes; keep the per-frame edit amount small or spread it over several frames.
+`ApplyEdit` writes voxels, re-meshes the affected chunks and updates the render proxy on the game
+thread; the collision section of those chunks is rebuilt afterwards by the per-frame collision ticker,
+`CollisionRebuildsPerTick` chunks at a time (Architecture §5 has the measured cost of both). Many large
+simultaneous edits (e.g. a shotgun burst of 600 cm brushes) still cause frame spikes: the re-mesh is the
+part that is synchronous, and the collision cook is capped at 2 ms per frame whatever
+`CollisionRebuildsPerTick` says. Keep the per-frame edit amount small or spread it over several frames.
 
 ### 2.7 Blueprint support — exposed, but not finished
 

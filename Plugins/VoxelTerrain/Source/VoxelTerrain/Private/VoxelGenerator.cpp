@@ -17,24 +17,51 @@ namespace
     }
 
 #if VOXEL_USE_NOISE_TEXTURE
+    // Lattice wrap, two forms, one result.
+    //
+    // This wrap is the hottest arithmetic in a texture read: the original expression costs a float
+    // division (V / S) and the +1 cell costs an integer modulo, and on the cores this plugin is developed
+    // on a 32-bit integer divide is ~20-25 cycles - six of them per 3D read, ~150 cycles per read.
+    // When the tile size is a power of two (every seamless noise texture this build ships with) dividing
+    // by S and multiplying by 1/S are the *same* IEEE-754 operation: both operands are exact powers of
+    // two, so the scaling is exact with no rounding, floor() of it is exact, and multiplying the floored
+    // value back by S is exact for any tile size that fits an array index. x % S is x & (S-1) for a
+    // non-negative x, which is what x0 + 1 always is here (x0 comes from a wrapped value in [0, S)).
+    // A non-power-of-two tile size keeps the original expression verbatim, so no configured terrain
+    // changes by even one bit - the samples are bitwise identical, which is what the watertight contract
+    // between a coarse chunk and its finer neighbours depends on.
+    FORCEINLINE float WrapLattice(float V, float S, float InvS, bool bPow2)
+    {
+        const float f = bPow2
+            ? V - FMath::FloorToFloat(V * InvS) * S
+            : V - FMath::FloorToFloat(V / S) * S;
+        return f < 0.f ? f + S : f;
+    }
+
+    FORCEINLINE bool IsPow2Tile(int32 Size) { return (Size & (Size - 1)) == 0; }
+
+    FORCEINLINE int32 NextTileIndex(int32 IndexPlusOne, int32 Size, bool bPow2)
+    {
+        return bPow2 ? (IndexPlusOne & (Size - 1)) : (IndexPlusOne % Size);
+    }
+
     FORCEINLINE float SampleTex(const TSharedPtr<TArray<float>>& D, int32 Size, const FVector2D& UV)
     {
         if (Size <= 0 || !D.IsValid()) return 0.5f;
         const float S = (float)Size;
+        const bool bPow2 = IsPow2Tile(Size);
+        const float InvS = 1.f / S;
 
-        auto FastWrap = [S](float V) {
-            float f = V - FMath::FloorToFloat(V / S) * S;
-            return f < 0.f ? f + S : f;
-            };
-
-        float fx = FastWrap(UV.X);
-        float fy = FastWrap(UV.Y);
+        float fx = WrapLattice(UV.X, S, InvS, bPow2);
+        float fy = WrapLattice(UV.Y, S, InvS, bPow2);
 
         const int32 x0 = (int32)fx; const int32 y0 = (int32)fy;
-        const int32 x1 = (x0 + 1) % Size; const int32 y1 = (y0 + 1) % Size;
+        const int32 x1 = NextTileIndex(x0 + 1, Size, bPow2); const int32 y1 = NextTileIndex(y0 + 1, Size, bPow2);
         const float tx = fx - x0; const float ty = fy - y0;
 
-        const TArray<float>& A = *D;
+        // Raw data pointer instead of TArray::operator[]: the indexed form carries an index range check
+        // outside Shipping, and this is four accesses per read, one per column of every chunk.
+        const float* RESTRICT A = D->GetData();
         return FMath::Lerp(
             FMath::Lerp(A[y0 * Size + x0], A[y0 * Size + x1], tx),
             FMath::Lerp(A[y1 * Size + x0], A[y1 * Size + x1], tx),
@@ -46,31 +73,34 @@ namespace
     {
         if (Size <= 0 || !D.IsValid()) return 0.5f;
         const float S = (float)Size;
+        const bool bPow2 = IsPow2Tile(Size);
+        const float InvS = 1.f / S;
 
-        auto FastWrap = [S](float V) {
-            float f = V - FMath::FloorToFloat(V / S) * S;
-            return f < 0.f ? f + S : f;
-            };
-
-        const float fx = FastWrap(UVW.X);
-        const float fy = FastWrap(UVW.Y);
-        const float fz = FastWrap(UVW.Z);
+        const float fx = WrapLattice(UVW.X, S, InvS, bPow2);
+        const float fy = WrapLattice(UVW.Y, S, InvS, bPow2);
+        const float fz = WrapLattice(UVW.Z, S, InvS, bPow2);
 
         const int32 x0 = (int32)fx; const int32 y0 = (int32)fy; const int32 z0 = (int32)fz;
-        const int32 x1 = (x0 + 1) % Size; const int32 y1 = (y0 + 1) % Size; const int32 z1 = (z0 + 1) % Size;
+        const int32 x1 = NextTileIndex(x0 + 1, Size, bPow2);
+        const int32 y1 = NextTileIndex(y0 + 1, Size, bPow2);
+        const int32 z1 = NextTileIndex(z0 + 1, Size, bPow2);
 
         const float tx = fx - x0; const float ty = fy - y0; const float tz = fz - z0;
 
-        const TArray<float>& A = *D;
+        // Same eight addresses as before, reached with four row bases instead of eight
+        // `z * ZStride + y * Size + x` expressions: sixteen fewer integer multiplies per read, on a
+        // function that is called twice for every voxel that a cave can reach.
+        const float* RESTRICT A = D->GetData();
         const int32 ZStride = Size * Size;
-        auto GetVal = [&](int32 x, int32 y, int32 z) -> float {
-            return A[z * ZStride + y * Size + x];
-            };
+        const int32 b00 = z0 * ZStride + y0 * Size;
+        const int32 b10 = z0 * ZStride + y1 * Size;
+        const int32 b01 = z1 * ZStride + y0 * Size;
+        const int32 b11 = z1 * ZStride + y1 * Size;
 
-        const float v00 = FMath::Lerp(GetVal(x0, y0, z0), GetVal(x1, y0, z0), tx);
-        const float v10 = FMath::Lerp(GetVal(x0, y1, z0), GetVal(x1, y1, z0), tx);
-        const float v01 = FMath::Lerp(GetVal(x0, y0, z1), GetVal(x1, y0, z1), tx);
-        const float v11 = FMath::Lerp(GetVal(x0, y1, z1), GetVal(x1, y1, z1), tx);
+        const float v00 = FMath::Lerp(A[b00 + x0], A[b00 + x1], tx);
+        const float v10 = FMath::Lerp(A[b10 + x0], A[b10 + x1], tx);
+        const float v01 = FMath::Lerp(A[b01 + x0], A[b01 + x1], tx);
+        const float v11 = FMath::Lerp(A[b11 + x0], A[b11 + x1], tx);
 
         const float v0 = FMath::Lerp(v00, v10, ty);
         const float v1 = FMath::Lerp(v01, v11, ty);

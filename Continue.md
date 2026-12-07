@@ -1,10 +1,335 @@
 # Continue — VoxelTerrain multi-LOD Transvoxel
 
-Last updated: 2026-12-06 (latest session) — crossing 改为与方向无关的 `LatticeCrossPoint`，探针细到
-32 位键的极限（`quantum -1`，1/419430 体素）并全绿，边表改成“按预算预留 + 事后实测”，`NormalCheck` 对
-`NormalSource 1` 也有效，文档（en + ch）同步。
+Last updated: 2026-12-07 (latest session) — 窗口覆盖对齐改为出厂 mode 0（最外一级以外每级两个区块）+ 
+`VoxelTerrain.AlignPolicy [0|1] [delaySec]`；同会话窗口 A/B（`4 1 2` maxLod 2 → `4 1 1` maxLod 3：127 → 144 fps）；
+深度 prepass 被实测否定；`LODShellChunks 1` 在地表可用、在地下停滞（未填满的窗口格）。文档（en + ch）同步。
+本轮的实测数据、验证命令、遗留问题与下一步见下一节。
 
-## 最新一轮 / Latest session digest (2026-12-06 — 方向无关 crossing、边表预算、最严探针、NormalCheck 普查)
+## 最新一轮 / Latest session digest (2026-12-07 晚段 — 覆盖对齐 mode 0、AlignPolicy、窗口策略 A/B、prepass 否定、shell 1 停滞)
+
+**状态**：`Result: Succeeded`（UE5.8 Win64 Development，`Tools/_scratch/build_alignpolicy.txt`，无新 warning）。
+当前构建重现出厂回归：`VoxelTerrain.StreamRadius 8 2 2 2` + `AutoSelfTest 95 2 2 10 64` + `AutoNormalCheck 2 8`
+（`World_next64_final.log`）= LOD0 439 / LOD1 404 / LOD2 529 个有几何区块、常驻 4 225、内部边 6 544 233 /
+11 556 293 / 20 200 921、`RESULT CLEAN`、LOD0 / LOD≤1 / LOD≤2 三处 `RESULT WATERTIGHT`、0 个未填满窗口格、
+0 个窗口外常驻、NormalCheck 100.00 % GEOMETRY-TRUE（台阶 4.45 %）、内存 4.73 GiB 物理 / 6.20 GiB commit
+（峰值 7.21 GiB）、guard cut level 0。
+
+### 1. 覆盖对齐：出厂 mode 0（每级两个区块）
+
+`VoxelLOD::CoverageAlignment(LOD, MaxLod, AlignMode)`（`VoxelLODUtil.h`）：mode 0 = 最外一级以外 `WindowAlign`(2)，
+最外一级 1；mode 1 = 旧的 `1 << (MaxLod - LOD)`。理由写在头文件注释里：窗口是逐级减半加壳导出的，因此
+一个 2 的倍数边界不会切进更粗区块的子块组 `{2k, 2k+1}`。舍入用**有效** MaxLOD（内存门控削减之后的值）。
+窗口构造抽到 `BuildCoverageWindows`（`VoxelTerrainComponent.cpp`），StreamTick 与 AlignPolicy 诊断共用，不会漂移。
+
+新控制台命令 `VoxelTerrain.AlignPolicy [0|1] [delaySec]`：不写参数就打印当前模式与两套规则各自的窗口
+（`AlignPolicy mode N (...): NNNN window slot(s) | LOD0 [...] align=2 cells`）；窗口或对齐变化会重置
+“windows settled” 记账，所以切换之后的静止时间是从切换起算的。
+
+同会话 A/B（`AutoMoveView 0 0 -1600 6 100 0.5 0 0`，静止窗口，`ab_newalign.csv` / `ab_oldalign.csv`，
+`Tools/_scratch/csvwin.py` 统计）：`4 1 2` maxLod 2 下 mode 0 = 1 850 常驻 / 10.73 M 三角形 / **124.6-125.8 fps**
+（FrameTime 7.97 ms、GPUTime 7.66、DrawCalls 966）；mode 1 = 2 004 常驻 / 11.09 M / 123.5-124.0 fps
+（8.08 / 7.58 ms / 853）。回归预设（`8 2 2`）：mode 1 = 5 324 常驻 / 17.3 M 三角形 / 646 + 347 + 529；
+mode 0 = 4 225 常驻 / 13.48 M / 439 + 404 + 529（LOD2 完全相同：mode 0 只放弃细窗口的舍入，粗壳留在原位）。
+帧率变化只有 1-2 %，真正买到的是同样的视野少 20.6 % 常驻区块、少 9 % 三角形。
+
+### 2. 窗口策略：帧数在 shell 1 / maxLod 3 那里，但它现在不能出厂
+
+同会话 `ab_winpolicy`（前 56 秒 `4 1 2` maxLod 2，56 秒时 `VoxelTerrain.AutoStreamRadius 4 1 1 56 3`）：
+
+| 窗口 | 常驻 | 有几何 | 常驻三角形 | fps | FrameTime / GPUTime / DrawCalls / Basepass+Prepass |
+|---|---|---|---|---|---|
+| `4 1 2` maxLod 2 | 1 850 | 1 063 | 9.60 M | 126.4-127.0 | 7.88 / 7.63 ms / 967 / 424 + 424 |
+| `4 1 1` maxLod 3 | 1 050 | 565 | 7.13 M（LOD3 219 块 4.17 M） | **143.2-146.1** | 6.91 / 6.68 ms / 485 / 193 + 193 |
+
+静止窗口里流送代价不变（transition-mask 0.25 ms/tick、`UpdateStreamingWindowFootprint` 0.16-0.19 ms/call、
+卸载扫描 0.08-0.09 ms/tick、churn 0），`GameThreadTime` 两半都是 2.87 ms：帧时间一对一地跟着 GPUTime 与提交数走。
+内存（`ab_shell1` / maxlod3）：commit 4.23 GiB、峰值 4.69 GiB、headroom 2.9 GiB——不是内存问题。
+
+**但 watertight 自测在地下失败**：`4 1 1 2` 在 -1 600 m 留下 9 个 LOD2 未填满窗口格（mode 0，`ab_shell1.log`）
+或 15 个（mode 1，`ab_shell1_oldalign.log`，141 格里常驻 126），`requested=0`，LOD2 常驻在移动停止 50 秒后仍冻结
+在 224 格里的 215 → `AutoSelfTest` 读成 `RESULT BROKEN (STREAMING NOT SETTLED)`，裂缝 2 310 / 811 条，第一条问题边
+在 (29 431, -19 150, -153 600) cm（LOD0 区块 (4,-3,-25) 顶面）。`maxLod 3` 同样失败（`World_next64_maxlod3.log`：
+LOD2 缺 6 格、LOD3 缺 4 格，LOD0 与 LOD≤1 仍 WATERTIGHT），旧记录（`World_lod3_small.log`）也一样。
+**地表不失败**：视角在 Z ≈ 0 的 `4 1 1 2` 完全静止且水密（0 未填满、0 窗口外、`RESULT CLEAN`、三处 WATERTIGHT、
+830 常驻 / 3.21 M 三角形、157.9-158.3 fps，`World_shell1_surface.log`）。所以这是深视角下粗区块请求的停滞，
+两套对齐规则都失败 ⇒ 早于本次对齐改动。
+
+候选根因（已读源码确认形态，尚未做实验）：`BuildChunkMeshJob`（`VoxelTerrainComponent.cpp:871`）的等待条件
+`!ChunkVoxelData.Contains(Fine[i]) && !ChunkMeshes.Contains(Fine[i]) && IsInStreamingWindow(Fine[i])` 对覆盖是盲的：
+一个被更细窗口覆盖、因此永远不会被请求的更细邻居，会让每个碰到它的粗区块每个 tick 都返回 false，于是那个窗口格
+既不常驻、也未请求、也未被覆盖。修法（待验证）：加上 `&& !VoxelLOD::IsCoveredByFiner(Fine[i], CachedWindows)`。
+
+### 3. 没有用的杆（实测）
+
+- 深度 prepass：`-cvarsini=` 传 `ConsoleVariables.ini`（`[Startup] r.EarlyZPass 0`，日志确认 `LastSetBy: ConsoleVariablesIni`）
+  → 124.9-125.0 fps、FrameTime 8.01 ms、Prepass 提交仍 424；再加 `r.Nanite 0 r.VirtualTextures 0` → 124.3 fps、
+  GPUTime 7.80 ms。`ShouldForceFullDepthPass`（`RenderCore/Private/RenderUtils.cpp`）在 Nanite 开启时返回 true，
+  `bFullEarlyZPass` 在 `SceneVisibility.cpp` 被强制设下。渲染器 cvar 不能用 `-ExecCmds`（`r.EarlyZPass` 回答
+  `Cannot be changed at runtime.`）。
+- `LODShellChunks` 买视距（`4 1 4` → 33.46 M 常驻三角形、101 fps）仍然最差，结论不变。
+
+### 4. 工具与坑
+
+- `Tools/_scratch/csvwin.py`：按累计 FrameTime 切窗（`label=startSec:endSec`），输出 FrameTime / GameThread /
+  RenderThread / GPUTime / DrawCalls / PrimitivesDrawn / Basepass / Prepass / EventWait 的 median/p90/p99/max 与直方图。
+  取代不存在的 `csv_corr.py`。已知坑：`csvsum.py` 的直方图仍报 `ValueError: Precision not allowed in integer
+  format specifier`，用 csvwin 或 grep 顶替。
+- `Tools/_scratch/uerun_x.sh` / `uerun_xcsv.sh`：`EXTRA="..."` 原文追加（cvar ini 用 `-cvarsini=`，绝不用 `-ExecCmds`）。
+- 测量必须带 `-t.IdleWhenNotForeground=0` 与 `-ini:EditorSettings:...bThrottleCPUWhenNotForeground=False`；
+  `AutoSelfTest` 必须排在最后一个 `AutoMoveView` 之后。
+- CSV 可能被供应商进程锁定，先 copy 到 `Tools/_scratch/`。
+
+### 5. 下一步（顺序）
+
+1. 试 `BuildChunkMeshJob` 的覆盖感知等待（一行），重建，跑 shell-1 地下（`AutoStreamRadius 4 1 1` +
+   `AutoSelfTest`）看未填满格是否归零；然后必须重跑 `8 2 2` 回归，边数与 `RESULT CLEAN` 不许变。
+2. 若修好：决定出厂默认（`4 1 1` maxLod 3 或 `4 1 1` maxLod 2）；修不好就出厂 mode 0 + shell 2，并把
+   shell 1 / MaxLOD 3 在文档里标成不支持（已写）。
+3. 剩下的帧数杠杆是提交数（Basepass 424 → 193 当窗口变小时）：`FVoxelSceneProxy::GetDynamicMeshElements` /
+   批量合并区块网格。
+4. 出厂 `StreamingMaxLOD 3` 之前重测内存（更大半径）。
+
+## 上一轮 / 2026-12-07 中段 session digest (碰撞 cook 延后、绘制量诊断、EditDiag/AutoMoveView 诊断)
+
+**状态**：`Result: Succeeded`（UE5.8 Win64 Development，`Tools/_scratch/build42.txt`，无新 warning）。
+出厂窗口（`8/2`，shell 2，`StreamingMaxLOD 2` → 5324 块）仍水密：编辑过的世界与未编辑的世界都
+`RESULT WATERTIGHT` ×6、`Volume overlap: none -> RESULT CLEAN`（`World_reg03_edited` / `World_reg01_clean`）。
+
+### 1. 编辑：碰撞 cook 不再在点击帧里
+
+原来 `ApplyEdit` 对每个碰到的、已有碰撞代理的区块调 `UProceduralMeshComponent::UpdateMeshSection_LinearColor`
+（`bUseComplexAsSimpleCollision = true`）——那是**重建刚体状态**，不是原地更新。四个区块就够把一帧打成
+75 ms。现在 `ApplyEdit` 只调 `MarkCollisionDirty(Key)`，`ProcessDirtyCollisionRebuilds()`（新的 core ticker，
+每帧一拍，`CollisionDirtyTickHandle`，`EndPlay` 移除）每帧重 cook `CollisionRebuildsPerTick`（默认 3，1-64）
+个、从离观察 pawn 最近的开始，并且无论这个数写多少，每帧 cook 上限 2 ms。两条路径（自然加载的
+`ProcessCollisionQueue` 与编辑的延后重建）共用 `CookCollisionSection(PMC, Mesh)`：`CreateMeshSection_LinearColor`
+写 0 号分段，顶点和索引拷进两个复用的成员数组（`CollisionScratchVerts` / `CollisionScratchTris`），空网格走
+`ClearMeshSection(0)`。脏集合是 `TSet<FChunkKey>`：同一区块被编辑两次只 cook 一次（用最终网格）；区块在
+cook 之前流送出去或离开 `CollisionRadius`，脏键被丢掉（`RemoveCollisionForChunk` 与队列的释放路径都清），
+回来时由 `ProcessCollisionQueue` 用当前网格重建。
+
+实测（`VoxelTerrain.BenchEdit 300 8 40`，16 次编辑 = 8 刻挖 + 8 回填，同一位置、同一常驻集）：
+
+| | 碰撞在 `ApplyEdit` 内 cook（build38） | 碰撞由每帧 ticker cook（build42） |
+|---|---|---|
+| 整组编辑（wall clock） | 53.4 ms（3.3 ms/次） | **20.6 ms（1.3 ms/次）** |
+| 其中网格部分 | 18.7 ms | 14.8 ms |
+| CSV profiler 该组最差帧 | 75.1 ms 帧 / 70.1 ms 游戏线程 | 35.1 ms 帧 / 35.7 ms 游戏线程 |
+| 碰撞实测 | 每组约 31 ms（4 个区块） | 每组 2.7-3.5 ms，分摊 2 帧（每区块 0.7-0.9 ms） |
+
+按按住鼠标的频率编辑（`VoxelTerrain.BenchEdit 300 30 45 1`，每 0.16 s 一拍一对）：60 次 `ApplyEdit`、
+86 次区块重网格化、1 073 µs/次，而 42 个碰撞段的 26.6 ms 全在编辑调用之外（ticker 接走）。同一基准把
+`CollisionRebuildsPerTick` 调到 64 时分布几乎不变（帧均值 7.33 vs 7.63 ms），因为一帧 8 ms 的 GPU 约束
+能吸收 2 ms 的 cook——真正被消掉的是那个 70 ms 的尖峰。
+
+**代价**：碰撞体现在落后体素数据最多 `碰到的区块数 / CollisionRebuildsPerTick` 帧（(1,1,1) 碰撞半径 +
+300 cm 笔刷下 2-3 帧）。挖完立刻站到刚挖的表面上时调大它（`VoxelTerrain.CollisionRebuildsPerTick 16`）。
+
+### 2. 垂直移动掉帧：是绘制量，不是流送
+
+同一地图、出厂窗口、`VoxelTerrain.AutoMoveView 0 0 -2000 3 25 0.6 0`（`sweep 0` = 传送，地形拦不住）：
+
+| 观察 | 常驻区块 | 有网格 | 常驻三角形 | `RHI/PrimitivesDrawn` | `RHI/DrawCalls` | Basepass=Prepass | GPUTime | 帧 | fps |
+|---|---|---|---|---|---|---|---|---|---|
+| 地表静置 | 5 324 | 1 522 | 14.12 M | 10.9 M | 1 146 | 469 | 7.70 ms | 7.99 ms | 124-126 |
+| 下降中网格稀疏的窗口 | 807-1 889 | 173-465 | 1.3-3.4 M | — | — | — | — | — | 164-170 |
+| 下到 -470 m 静置 | 5 324 | 1 994-2 051 | 17.3-18.0 M | 14.0-16.3 M | 1 637-1 830 | 696-775 | 8.0-8.7 ms | 9.0-9.4 ms | **104-110** |
+| 同深度再左右 60 m | 5 324 | 2 051 | 18.03 M | 8.19 M | 832 | 309-314 | 7.33 ms | 7.61 ms | 131 |
+
+- fps 跟着常驻三角形走；往下去时同一个窗口里的几何更多（洞穴顶/壁/底 + 头顶地表）：1 522 → 1 994-2 051 个
+  有网格的区块，14.12 → 18.03 M。这就是用户报的 20-30 fps 落差。
+- 开销在 GPU：`GameThreadTime` 仍是 2.7-3.0 ms，`GPUTime` 8.0-8.7 ms，`Exclusive/RenderThread/EventWait`
+  从 1.6-1.8 ms 升到 4.0-4.7 ms。同深度左右移动只用 8.19 M 屏幕三角形 → 131 fps。
+- 地形每帧被画两遍：`DrawCall/Prepass` == `DrawCall/Basepass`。`ShouldForceFullDepthPass()`
+  （`Engine/Private/SceneRendering.cpp`）列出的强制项里本工程命中 Lumen（`r.Lumen.DiffuseIndirect.Allow:1`、
+  `r.LumenScene.SurfaceCache.*`）。实测 `r.HZBOcclusion 1`（124.5-124.7 fps，`DrawCall/BeginOcclusionTests`
+  始终 0.00）与 `r.AmbientOcclusion.Compute 0`（125.1-125.2 fps）都无效。
+- 有效的杆（同一下降到 -470 m）：`8 2 2` 默认 104-110 fps；`8 1 2` → 3 924 块 / 15.09 M / **127.7**；
+  `6 1 2` → 3 056 块 / 12.82 M / **127.5-127.9**（静置）；`5 1 2` → 2 664 块 / 9.49 M / 144（地表）；
+  `12 4 2` → 13 027 块 / 23.79 M / 101。
+- **不要用 `LODShellChunks` 把视距买回来**：`4 1 4` 把细窗口削到 4 块，但每一层粗外壳都变大，常驻变成
+  6 658 块 / 3 490 块有网格 / 33.46 M 三角形 → 101-102 fps，比默认更差。
+
+### 3. 本轮新增的诊断旋钮
+
+- `Terrain draw volume: N of M resident chunk(s) have geometry, X.XX M triangles (…)`，以及每条
+  `StreamDiag fps` 结尾的 `resident … with geometry, … M triangles`。
+- `EditDiag`（整数微秒，不再打印 0.0 ms）：`VoxelTerrain.EditStats` / `.Reset`；拆分为体素 / 重网格化 /
+  包围盒 / 渲染拷贝+推送 / 碰撞 / 粗 LOD 作废 / 过渡掩码，另加每次重切区块的均摊。
+- `VoxelTerrain.CollisionRebuildsPerTick [n]`（设值 + 报等待 cook 的区块数）。
+- `VoxelTerrain.BenchEdit <r> <n> <delay> [spread]`：`spread 1` 每拍一对编辑，并报告延后 cook 用了多少帧。
+- `VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delay] [repeat] [step] [sweep]`：`sweep 1` 用
+  `AddActorWorldOffset`（会被地形拦停，日志会打 `[BLOCKED: …]`），`sweep 0` 用
+  `SetActorLocation(…, ETeleportType::TeleportPhysics)`。
+
+### 4. 回归
+
+`World_reg01_clean`（未编辑）与 `World_reg03_edited`（先 16 次编辑，再 `AutoSelfTest 100 2 2 10 64` +
+`AutoNormalCheck 2 8`）：两者都是 `RESULT WATERTIGHT` ×6、`Volume overlap: none -> RESULT CLEAN`、
+`NormalCheck` 计数与本轮基线一致（LOD0 shared edges 9 115 284、mean 2.89 deg 等），常驻 5 324 块、
+峰值 commit ~6.9 GiB、静置 124.7 fps。没有新的内存增长：scratch 数组是两块常驻（约 0.24 + 0.12 MB）。
+
+### 5. 度量陷阱：窗口焦点（本轮发现，已修）
+
+引擎自己会节流未获得焦点的窗口：`EditorEngine.cpp:1807` 的 `bShouldDisableRendering = !FApp::HasFocus() &&
+PerformanceSettings->bThrottleCPUWhenNotForeground`（`UEditorPerformanceSettings` 是 `config=EditorSettings`，
+那个开关默认 `true`，`EditorPerformanceSettings.cpp:21`），游戏路径则是 `t.IdleWhenNotForeground`（默认 0，
+`ConsoleManager.cpp:4324`，在 `FEngineLoop::ShouldUseIdleMode()` 里用）。所以手动跑的时候不小心碰了一下鼠标
+就会把帧数读数打到很低，而且看不出原因。
+
+处理：`Tools/_scratch/uerun.sh` 与 `uerun_csv.sh` 现在传 `-t.IdleWhenNotForeground=0` 与
+`-ini:EditorSettings:[/Script/UnrealEd.EditorPerformanceSettings]:bThrottleCPUWhenNotForeground=False`
+（`-ini:IniName:[Section]:Key=Value` 的语法在 `ConfigCacheIni.cpp:1716/2322`）；`StreamTick` 每拍采样
+`FApp::HasFocus()`（`VoxelChunkTiming::Counters.FocusTicks / FocusUnfocusedTicks`），`StreamDiag fps` 行在有
+未聚焦的拍时追加 `N of M streaming tick(s) in this window had no window focus …`。
+
+重测（build45，`Result: Succeeded`）：`World_focus_check` 静置 125.8-127.1 fps、无焦点标记；
+`World_edit07_burst_nofocus` 16 次编辑整组 **19.9 ms（1.2 ms/次）**、延后碰撞 3.0 ms / 2 拍（与之前的
+20.6 ms / 2.7-3.5 ms 一致）；`World_zdeep2` 地下静置 108.5-109.1 fps @ 17.30 M 三角形（与之前的 104-110 一致）。
+`World_zdeep2` 里被标记的 7 个窗口都是地图加载期间的那几个（那时候还没有窗口），它们的帧率本来就正常
+（162.8 / 161.2 / 150.5 / 141.4 / 112.7 fps）——所以这个标记要和帧时间一起读，日志行里也这么写了。
+
+### 6. 遗留 / 下一步
+
+1. **编辑组里仍有 30-35 ms 的游戏线程帧**（build42 的 CSV：35.1 ms 帧 / 35.7 ms GT、32.1 / 26.3）。那一帧的
+   所有 `Exclusive/*` 统计都只有 1-2 ms，`RenderThreadTime` 很小，`RHI/DrawCalls` 与静置时相同（1 196 /
+   11.37 M）——即不是碰撞、不是重网格化（14.8 ms 摊在 30 次）、不是粗 LOD 作废（1.4 ms，作废 0 块）。
+   下一步：对 `BenchEdit` 前后 2 s 打开 Unreal Insights（`-trace=...`）看游戏线程的调用栈。
+2. `World_reg02_edited`（`BenchEdit … 1`  spread + `AutoSelfTest 60`）那次会话在 74 s 干净退出，SelfTest 没有
+   跑到（`RESULT WATERTIGHT` 计数 0），原因未查明：`AutoQuit` 明明排在 150 s。用 burst 版本重跑（reg03）通过。
+   **spread 编辑与排期检查的组合需要复查**（可能是 StreamTick 的“等到窗口全常驻才跑排期测试”门道）。
+3. 碰撞延后 2-3 帧的实机手感（挖完立刻站立、快速下落进刚挖的洞）尚未在编辑器里人工确认。
+4. `run_gpu2.sh` 里 `VoxelTerrain.StreamRadius` 两组（`World_sr_small` / `World_sr_big`）的 CSV 还没解析完；
+   `-ExecCmds` 里放 cvar 时有被吸进 map URL 的迹象（`r.AmbientOcclusion.Compute=0/Game/Map/DIM-2?Name=Player`），
+   以后测 cvar 用 `-ini:Engine:[/Script/Engine.RendererSettings]:…` 或改配置副本，不要塞进 ExecCmds。
+
+**验证命令（本轮用的）**
+
+```
+bash Tools/_scratch/uerun_csv.sh "VoxelTerrain.BenchEdit 300 8 40, VoxelTerrain.AutoQuit 70" World_edit04_burst 100
+bash Tools/_scratch/uerun_csv.sh "VoxelTerrain.BenchEdit 300 30 45 1, VoxelTerrain.AutoQuit 100" World_edit05_spread 120
+bash Tools/_scratch/uerun_csv.sh "VoxelTerrain.AutoMoveView 0 0 -2000 3 25 0.6 0, VoxelTerrain.AutoQuit 90, VoxelTerrain.MemoryStats" World_zdeep 130
+bash Tools/_scratch/uerun_csv.sh "VoxelTerrain.StreamRadius 6 1 2, VoxelTerrain.AutoMoveView 0 0 -2000 3 25 0.6 0, VoxelTerrain.AutoQuit 90" World_rad_r6 120
+bash Tools/_scratch/uerun.sh  "VoxelTerrain.BenchEdit 300 8 30, VoxelTerrain.AutoSelfTest 100 2 2 10 64, VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 170" World_reg03_edited 220
+```
+
+## 上一轮 / Previous session digest (2026-12-06 晚段 — 队列驱动派发、粗区块延后、采样热点)
+
+**状态**：`Result: Succeeded`（UE5.8 Win64 Development，无新 warning）。出厂窗口（`8/2`，shell 2，
+`StreamingMaxLOD 2` → 3200 LOD0 + 1168 LOD1 + 956 LOD2 = 5324 块）冷加载：LOD0 全部常驻 **15.2 s**（严格 A/B
+重测的旧策略：**45.5 s**），整组 **20.3 s**（旧策略 LOD2：**60.7 s**）。常驻集合、内部边普查、`NormalCheck` 计数与本轮基线
+**逐位一致**，峰值 commit 也不变（6.92 GiB）。常驻后的帧率不变（122.5–123.0 → 123.0–125.1 fps）。
+
+**1. 先量清楚瓶颈在哪（本轮新增的 `StreamDiag cost` 行）**
+
+每块 worker 成本：voxels 20-22 ms、regular mesh 3.8 ms、transition/fine faces ≈ 0（LOD0）、uv/bounds ≈ 0。
+游戏线程：`streaming scan+dispatch 1.0-1.1 ms/tick`（一拍 0.16 s），`chunk accept ≈ 0.01 ms`，`collision queue ≈ 0.01 ms`。
+
+- 优化前（以及本轮做的一次严格 A/B：`build33_ab` 只把派发退回固定每拍预算、关掉延后，其余相同，同一地图与相机）：
+  每 5 s 完成 400-670 块（**78–132 块/秒**），`queue ≈ 0.1 ms`，每个报表都读 `in flight 0` 而 LOD0 还缺一千多块 ——
+  线程池在两拍之间被排空。**限制是每拍的固定预算，不是 CPU。** 常驻时间实测 **45.5 s**（LOD0）/ **50.6 s**（LOD1）。
+- 优化后：同样 5 s 完成 1492 / 1710 / 806 块（**293 / 335 / 158 块/秒**），`queue 27-114 ms`（真队列积压），
+  约 7 个物理核在跑；常驻时间 **15.2 s**（LOD0）/ **20.3 s**（LOD1、LOD2）。两次重复到 1 fps / 1 块以内。
+- `queue` 是判据：`queue` 大 = 机器满；`queue` 接近零而块数低 = 派发端是瓶颈。
+
+**帧率：不变，而且这是新加的 `StreamDiag fps` 行测出来的（`GFrameCounter` / 报表窗口，5 s 一组）**
+
+| | 旧派发（固定每拍） | 新派发（队列驱动） |
+|---|---|---|
+| 5324 块全常驻时 | 122.5–123.0 fps | 123.0–125.1 fps |
+| 填满时间 | 45.5 / 50.6 / 60.7 s | 15.2 / 20.3 / 20.3 s |
+| 加载期（同一个 5 s 窗口） | 170 → 134 fps | 163 → 124 fps |
+| 同等常驻块数时 | 3200 块：~153 fps（155.3@3 019 / 150.7@3 552 插值） | 3200 块：147.9 fps |
+| 游戏线程成本 | 1.03 ms / 0.16 s 一拍 | 同上（未变） |
+
+结论：常驻后帧率相同（渲染内容相同）；加载期新策略在同等内容下略低 1–7 fps（~1–4%），因为它把池填满而不是
+留空；省下的是处于这种状态的 25 秒墙钟时间。想要帧率得看半径 / 碰撞半径 / Octaves，不是派发。
+
+**2. 派发改为队列驱动（`VoxelTerrainComponent.cpp` / `StreamTick_Implementation`）**
+
+旧：每级 `Budget = MaxRequestsPerTick`（粗壳 `FMath::Max(8, MaxRequestsPerTick)`），再用 `InFlightBudget` 截断。
+新：每级拿到 `MaxConcurrentChunkRequests`（默认 64）还能容纳的量，减去为更粗窗口保留的下限；
+每级下限仍按 pawn 速度 12 / 24 / 40，粗壳下限不低于 8。
+
+- 下限是**保证不是上限**：冷加载把整个队列问满；池饱和时 `InFlightBudget` 自己回到 0，节流与旧行为等价。
+- 护栏必须是绝对的：`MaxRequestsPerTick <= 0` 时 `Budget` 写成 `0`，不是 `max(...)`。
+  旧写法 `FMath::Max(8, MaxRequestsPerTick)` 在护栏生效时算出 8，本来就在绕过 `bStopRequesting`；
+  现在队列项也不能把它绕过去（这是本轮顺手修掉的一个真实缺陷）。
+- 内存代价：峰值 commit 两种策略都是 6.92 GiB —— 更快的预热不额外吃内存。
+
+**3. 粗区块在所需的更细邻区块常驻之前不派发**
+
+`BuildChunkMeshJob(Key, Job)` 失败时 `continue`：这一拍不请求它，下一拍重试。判据扩展到
+“细邻区块已被窗口要求但尚未常驻”，不只是“已在飞”。动机是实测：旧行为先出粗网格，细邻区块到了之后
+`ChunkTransitionMasks` 变化 → `RebuildChunksWithChangedTransitionMask()` 重网格，本轮前那轮跑出了
+6464 个生成任务对 5324 个常驻块，即 1140 次重网格被浪费。不延后的另一半后果是接缝顺序：粗面必须对着
+它将要拼接的几何网格化，这才是 watertight 的时序。驻留检查保留：细邻区块已常驻时**不**延后，否则粗壳会被永久饿死。
+
+**4. `VoxelGenerator.cpp` 噪声采样热点（逐位相同的削减）**
+
+- `WrapLattice` / `NextTileIndex`：tile 尺寸为 2 的幂（本构建所有无缝噪声贴图都是）时用 `V * (1/S)` 与
+  `(x0+1) & (Size-1)`。除以 2 的幂和乘其倒数是同一个 IEEE-754 运算（两端都是精确 2 的幂，缩放无舍入），
+  `x % S` 对非负 `x` 就是 `x & (S-1)`。非 2 的幂保留原表达式逐字不变。
+  一次 3D 读取原本有 3 个 float 除法 + 6 个整数取模（x64 上 `idiv` ~20-25 周期）。
+- `SampleTex3D`：4 个 row base 取代 8 个 `z*ZStride + y*Size + x`（同一批地址，少 16 个整数乘法）；
+  `const float* RESTRICT A = D->GetData()` 取代 `TArray::operator[]`（Development 下索引检查，每块 240 万次访问）。
+- 结果：voxels 24.3 ms → 21.8 ms（约 −10 %），worker total 34.5 → 31.5 ms。
+- 等价性证据：改动前后两次运行的内部边普查完全相同（`internal edges=9 924 224 / 14 999 526 / 23 286 230`，
+  `skipped boundary edges=10 958 / 13 842 / 22 634`，quantum 1024，行走相机）——网格逐位相同。
+
+**已验证的用例与命令**（`bash Tools/_scratch/uerun.sh "<ExecCmds>" <log> <maxSeconds>`，日志在 `Saved/Logs/`）
+
+| 用例 | ExecCmds | 结果 |
+|---|---|---|
+| 出厂静态 | `VoxelTerrain.AutoSelfTest 55 2 2 10 64, VoxelTerrain.AutoNormalCheck 2 8, VoxelTerrain.AutoQuit 120` | `RESULT CLEAN`；LOD0/≤1/≤2 `RESULT WATERTIGHT`；`RESULT NORMALS ARE GEOMETRY-TRUE`（`625 160 / 15 563 653`，`lattice-aligned 20 102`）；5324 常驻。`World_final_ship_static.log` |
+| 行走 + 长距离传送 | `VoxelTerrain.AutoMoveView 2400 1200 0 12 22 3, VoxelTerrain.AutoMoveView 90000 45000 0 1 40 2, VoxelTerrain.AutoSelfTest 95 2 2 10 1024, VoxelTerrain.AutoNormalCheck 3 2, VoxelTerrain.AutoQuit 190` | `RESULT CLEAN`、6 次 `RESULT WATERTIGHT`、`NORMALS ARE GEOMETRY-TRUE`（`615 202 / 16 710 070`）；传送后补满于 80.6 s。`World_final_ship_walk.log` |
+| 连续行进 ~8 m/s | `VoxelTerrain.AutoMoveView 2400 1200 0 20 32 3, VoxelTerrain.AutoSelfTest 30 2 2 10 1024, VoxelTerrain.AutoQuit 70` | 窗口在行进开始时就已填满（15.2 / 20.3 s），途中检查 `RESULT CLEAN` + `RESULT WATERTIGHT`。**本轮前同一用例是 `RESULT BROKEN (STREAMING NOT SETTLED)`、差 264 格**。`World_final_travel.log` |
+| 大半径 | `VoxelTerrain.StreamRadius 16 8 2 2, VoxelTerrain.AutoSelfTest 70 2 2 10 1024, VoxelTerrain.AutoQuit 160` | `RESULT CLEAN` ×2，但内存护栏从 cut level 1 一路升到 7：常驻峰值 19 382，commit 15.57 GiB（16 GiB 机器），watertight 探针没有产出判定（见遗留问题）。`World_final_bigradius.log` |
+
+| 帧率 A/B（同构建族、同地图、同相机） | 旧派发：`VoxelTerrain.AutoQuit 95` ×2（`World_fps_ab_static1/2`）；新派发：同命令（`World_fps_opt_static1/2`、`World_fps_opt_travel`） | 旧：常驻后 122.5–123.0 fps、45.5 / 50.6 s 填满；新：常驻后 123.0–125.1 fps、15.2 / 20.3 s 填满。旧策略构建是用临时退回（`bABDisableDeferral` + `Budget = BaseBudget`，`Tools/_scratch/build33_ab.txt`）测的，测完已恢复（`build34.txt`，`grep bABDisableDeferral` = 0） |
+
+**文档已同步（en + ch）**：`Architecture_and_Performance_*` §2 第 4 条与“冷加载受线程池限制”段（包括 A/B 数字与帧率结论）、
+§8 的“加载耗时/时间去向”行（补充 `StreamDiag fps`、报表节奏更正为 **5 秒**）与新增行“更快的预热会把帧率提高吗”；
+`Configuration_Reference_*` 新增 `MaxConcurrentChunkRequests` 行并改掉“每拍预算是固定的（8 / 16 / 24）”；
+`Troubleshooting_and_Limitations_*` “地形出现得很慢”一节改为队列驱动的判据与新实测。`VoxelTerrainComponent.h` 的
+`MaxConcurrentChunkRequests` 与 `StreamTick` 注释同步。
+
+**遗留问题**
+
+1. 大半径（`StreamRadius 16 8`）下护栏连升 7 级、常驻从 19 382 塌到 4 608；此时 `AutoSelfTest` 只打印了
+   overlap 的 `RESULT CLEAN`，没有打印任何 watertight 判定 —— 检查在常驻集被抽空时静默跳过探针。
+   应该让它在这种情况下明确打印 `STREAMING NOT SETTLED` / 探针跳过原因，而不是沉默。
+2. 15.2 / 20.3 s 是“这台 8 物理核 / 16 逻辑核、16 GB”机器的数字。`MaxConcurrentChunkRequests = 64` 现在同时是内存帽与
+   速率阀：更多核心的机器可以再提高（这台机器上池已饱和，看不到收益），更小内存的机器要降低。
+3. 体素采样仍是每块 20-22 ms 的主导项，其中洞穴路径的两次 `TexFbm3D` 是主要成本；本轮只做了逐位相同的
+   常数削减（−10 %）。更大的削减要么改采样结构（跨 iz 复用已 wrap 的 X/Y 格坐标），要么调质量（LOD0 对角 marching、
+   减少 Octaves）——两者都会改变输出，必须先证明 watertight 仍然成立。
+4. `MaxRequestsPerTick` 不再是 UPROPERTY，也不再是上限；它现在是下限。任何“调小它以省 CPU”的直觉都不再成立——
+   要限 CPU 应该看 `MaxConcurrentChunkRequests` 或半径。
+
+**下一步（按优先级）**
+
+1. 让 watertight 探针在窗口未填满/常驻被抽空时明确报告（遗留 1），这是回归网络里目前唯一的静默洞。
+2. 把 `StreamDiag` 做成可开关（`VoxelTerrain.StreamDiag 0/1`）：墙钟行（`window fully resident`）与
+   `StreamDiag fps` 已经写了，目前剩下的只有“每 5 s 固定一组、无法关掉”这一点。
+3. 在另一台机器（更多核心 / 更多内存）上重测 `MaxConcurrentChunkRequests` 64 vs 128，确认它是速率阀而不是噪声。
+4. 采样结构优化（遗留 3）：先写一个离线对照（同一 chunk 新旧两条路径打印 300 763 个权重做逐位比较），再上引擎。
+5. `VoxelTerrain.BenchEdit` 一侧尚未在本轮重跑（编辑→失效→重网格路径未受本轮改动影响，但值得回归）。
+
+**陷阱（已修复的历史 bug，别重新引入）**
+
+- 固定每拍预算：会在冷加载时让池在两拍之间排空（这就是 A/B 重测的 45.5 / 50.6 s 的来源）。
+- `FMath::Max(8, MaxRequestsPerTick)` 之类写法：护栏置 0 时它会算出 8，绕过 `bStopRequesting`。
+- 粗区块无条件派发：省下的是这一拍的等待，付出的是 1140 次重网格与错序的接缝。
+- 噪声 wrap / 索引 / lerp 顺序的任何“等价”改写必须逐位等价（2 的幂除外不可假设一般情况成立）：粗块与细邻块
+  必须采样出同一个权重，否则 crossing 点两端不一致，watertight 直接破。
+- 内部边普查数字（`9 924 224 / 14 999 526 / 23 286 230`，quantum 1024，行走相机）是免费的网格哈希：
+  任何“不应改变几何”的改动都应当复现这三个数字。
+- 用日志前缀里的帧号推算 fps 不可靠：那个字段是 mod 1000 显示的，而日志行间隔常常正好是 5 s（≈600–800 帧），
+  就在能正确回绕的边界上，算出来会出 0 fps / 106 fps 这种假数字。要帧率就读 `StreamDiag fps`
+  （它用 `GFrameCounter`，uint64 不回绕）。本轮先踩了这个坑，才有那行诊断。
+
+## 更早一轮 / Earlier session digest (2026-12-06 中段 — 方向无关 crossing、边表预算、最严探针、NormalCheck 普查)
 
 **状态**：`Result: Succeeded`（UE5.8，无新 warning）。出厂 `1/64`、严格 `1/1024`、以及新的“最严探针”
 `quantum -1` 在 `NormalSource 0` 与 `NormalSource 1` 下都是 LOD0 / LOD≤1 / LOD≤2 `RESULT WATERTIGHT`。
@@ -80,7 +405,7 @@ SelfTest watertight edge table: reserved 27764932 entries, 22199935 used, arrays
 `DispatchVegetationTask(Key, Mesh)` 仍是注释状态（植被管线未接线，`slope census` 只是预测它将来会剔除多少）；
 transition 宽度仍未暴露成属性（`VoxelLOD::TransitionWidthL0(LOD)` 是单一来源）。
 
-## 上一轮 / Previous session digest (2026-12-06 早段 — 统一 crossing、严格探针转绿、AutoQuit)
+## 之前一轮 / Earlier session digest (2026-12-06 早段 — 统一 crossing、严格探针转绿、AutoQuit)
 
 **状态**：插件在 UE5.8 下编译通过（`Result: Succeeded`，无新 warning）；出厂 `1/64` 回归与严格 `1/1024`
 探针**都全绿**；文档（en + ch 成对）已同步；本轮改动分两个 commit 入库（代码一个、文档一个）。
@@ -165,7 +490,7 @@ crossing 参数是从两端权重解出来的：同一条边从另一端算的�
 一个 ulp 的 `t`（~1e-6 cm，比 1/1024 的 0.0488 cm 小四个数量级）。要再把探针收紧一档，就得把 crossing 写成
 与方向无关的加权平均 `(WB·PA − WA·PB) / (WB − WA)`（IEEE 的减法与除法对符号反对称，所以那样写两端必然逐位相同）。
 
-## 更早一轮 / Earlier session digest (2026-12-05, streaming + normals + LOD3 + docs)
+## 之前 / Earlier session digest (2026-12-05, streaming + normals + LOD3 + docs)
 
 **状态**：静止与移动两种场景都跑绿；法线源、编辑代价、LOD3 三件事有实测结论；中英文档已按新基线更新；
 `Saved/Logs` 里的迭代快照已归档到 `Saved/Logs/_archive/`。**改动尚未 commit。**
@@ -823,3 +1148,31 @@ they read as flat strips pinned to the interface plane.
   zero is legal but hurts shading). Ours is fixed at half a coarse cell — LOD1 is already at the
   smallest non-zero value (one fine voxel). Smaller width = shallower pinch, thinner band;
   larger width = the LOD change is spread over more cells.
+
+## 2026-12-07 (later) — why the launched window showed no terrain, and the LOD0 shrink
+
+- Reported symptom: "no terrain is rendered" in a window an automated `-game` run opened. Cause found with a new
+  probe, not guessed: a `sweep 0` descent buries the view target. `VoxelTerrain.ProbeAt 0 0 -47000` (and every
+  `AutoMoveView` step below Z = 0 on this map) reports `SOLID rock … weight -127`. A chunk mesh only exists at the
+  solid/air boundary, so a buried camera sees only back faces: empty window while the CSV profiler still reports
+  `RHI/PrimitivesDrawn` 8.5 M, `RHI/DrawCalls` 900, `DrawCall/Basepass` ~350 per frame.
+- Rendering itself is fine: a surface-only session captures sky + ground colours (`Tools/_scratch/capture_window.ps1`,
+  PrintWindow) and its CSV reads `RHI/PrimitivesDrawn` 5.77 M, `DrawCall/Basepass` 266, FrameTime 6.7 ms.
+- New diagnostics (build50, succeeded): `VoxelTerrain.ProbeAt [x y z]` (`DescribeVoxelAt` / `IsPositionInsideSolid`),
+  `VoxelTerrain.AutoStreamRadius <xy> [z] [shell] [delaySec]` (A/B of the window inside one session), and
+  `AutoMoveView … [sweep] [keepInAir]` with `keepInAir` default 1 — the sequence stops before burying the view
+  target and logs why. `AutoStreamRadius` exists because two separate `-game` runs are not comparable: the same
+  `4 1 2` configuration measured 131 fps in one session and 157 fps in another, and cross-session fps differences
+  of ±20 % were seen with identical resident sets.
+- Same-session A/B while walking at the surface (`World_ab_walk.log`): `4 1 2` = 2 004 resident / 808 with geometry
+  / 7.34 M triangles / 145-147 fps; `8 2 2` (old default) = 5 324 / 1 752 / 15.84 M / 120-121 fps.
+- Shipped defaults are now `LOD0RadiusChunksXY 4`, `LOD0RadiusChunksZ 1`, `LODShellChunks 2`. Verified with the new
+  defaults: `AutoSelfTest` 6× `RESULT WATERTIGHT`, `Volume overlap: none -> RESULT CLEAN`,
+  `AutoNormalCheck … mean=0.000 deg`, resident 2 004 / 6.19 M triangles at the surface.
+- Open decision: keep `4 1 2` (biggest frame rate, outer reach −1 024…+1 536 m X/Y, ±1 024 m Z) or move to `4 1 3`
+  (outer reach ≈ ±1 536 m like the old default, 3 240 resident, 12.05 M at the surface / 14.89 M at −470 m).
+  Nothing in the editor viewport or in a real play session has been eyeballed for the new window yet — the visual
+  check of close-up detail and of the transition bands is still owed.
+- Still open from before: the ~30-35 ms game-thread spike in a 16-edit burst after collision was deferred
+  (`Profile(20261207_111549).csv`) is unattributed; a `BenchEdit` + `AutoSelfTest` combination still needs a run
+  that actually finishes both (`World_reg02_edited` exited before the scheduled self-test ran).

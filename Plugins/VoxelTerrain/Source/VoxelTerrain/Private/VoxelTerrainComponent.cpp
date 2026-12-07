@@ -18,6 +18,7 @@
 
 #include "GameFramework/Pawn.h"
 #include "HAL/PlatformTime.h"
+#include "Misc/App.h"                      // FApp::HasFocus(), see the focus accounting in StreamTick
 #include "Engine/Engine.h"                 // GEngine->Exec(TEXT("Quit")) for VoxelTerrain.AutoQuit
 #include "Engine/Texture2D.h"
 #include "ImageUtils.h"
@@ -76,13 +77,23 @@ void UVoxelTerrainComponent::BeginPlay()
             }), 0.16f);
 
     // CollisionTick：自然场景的碰撞回收 + 创建
-    // 编辑触发的碰撞更新已在 RebuildTouchedChunks 里同步处理，不走这里
+    // 编辑触发的碰撞重 cook 走下面的 DirtyCollisionTick，不在 ApplyEdit 里同步做
     CollisionTickHandle = FTSTicker::GetCoreTicker().AddTicker(
         FTickerDelegate::CreateWeakLambda(this, [this](float)
             {
                 ProcessCollisionQueue();
                 return true;
             }), 0.33f);
+
+    // DirtyCollisionTick：每帧一拍，把上一次编辑标脏的 chunk 碰撞重 cook 几块
+    // （CollisionRebuildsPerTick）。没有脏块时它直接返回，不花任何钱。
+    DirtyCollisionChunks.Reserve(64);
+    CollisionDirtyTickHandle = FTSTicker::GetCoreTicker().AddTicker(
+        FTickerDelegate::CreateWeakLambda(this, [this](float)
+            {
+                ProcessDirtyCollisionRebuilds();
+                return true;
+            }), 0.0f);
 
 }
 
@@ -95,6 +106,10 @@ void UVoxelTerrainComponent::EndPlay(const EEndPlayReason::Type Reason)
     if (CollisionTickHandle.IsValid())
         FTSTicker::GetCoreTicker().RemoveTicker(CollisionTickHandle);
     CollisionTickHandle.Reset();
+
+    if (CollisionDirtyTickHandle.IsValid())
+        FTSTicker::GetCoreTicker().RemoveTicker(CollisionDirtyTickHandle);
+    CollisionDirtyTickHandle.Reset();
 
     ClearAllCollisions();
 
@@ -410,6 +425,313 @@ FIntVector UVoxelTerrainComponent::WorldToBaseChunk(const FVector& WorldPos) con
 }
 
 // ============================================================
+// 加载耗时计时（诊断用，不参与任何生成决定）
+// ============================================================
+// Why this exists: "LOD0 loads slowly" is three different claims - the game thread asking for too
+// few chunks per tick, the thread pool not having room for the chunks it asked for, or the worker
+// work itself being expensive. They are fixed differently, so the streaming pass now reports which
+// one it is. Every stage is timed with FPlatformTime::Seconds() (a few tens of nanoseconds against
+// a chunk that costs tens of milliseconds), summed per LOD with FPlatformAtomics::InterlockedAdd, and
+// printed by the existing 5 s StreamDiag block. Nothing here feeds back into what gets loaded.
+namespace VoxelChunkTiming
+{
+    static constexpr int32 NumLODs = VoxelLOD::MaxLOD + 1;
+
+    struct FCounters
+    {
+        // Nanoseconds accumulated since the last report, read as running totals (a racy read of one
+        // in-flight chunk is noise in a diagnostic, and a lock here would be measured too).
+        volatile int64 Chunks[NumLODs]      = {0};
+        volatile int64 QueueNs[NumLODs]     = {0};  // request -> worker start: pool saturation
+        volatile int64 VoxelNs[NumLODs]     = {0};  // UVoxelGenerator::GenerateChunk
+        volatile int64 FaceNs[NumLODs]      = {0};  // BuildFineFace over the transitioned faces
+        volatile int64 RegMeshNs[NumLODs]   = {0};  // regular cells
+        volatile int64 TransMeshNs[NumLODs] = {0};  // transition slabs
+        volatile int64 PostNs[NumLODs]      = {0};  // UVs + bounds
+        volatile int64 Tris[NumLODs]        = {0};
+
+        // Game thread costs that compete with the streaming pass in the same ticker.
+        volatile int64 StreamLoopNs   = 0;   // candidate scan + request dispatch
+        volatile int64 StreamTicks    = 0;
+        volatile int64 CollisionNs    = 0;   // ProcessCollisionQueue body
+        volatile int64 CollisionCalls = 0;
+        volatile int64 AcceptNs       = 0;   // OnChunkGenerated: store + render enqueue
+        volatile int64 AcceptCalls    = 0;
+
+        // Churn counters. Resident chunk counts say what the windows hold; these say how much of the
+        // streaming work is being thrown away, which is the part a movement hitch is made of.
+        volatile int64 UnloadChunks   = 0;   // chunks freed by the unload rules
+        volatile int64 UnloadNs       = 0;   // the unload scan itself (game thread)
+        volatile int64 WastedChunks   = 0;   // a chunk finished generating and was then dropped: streaming
+                                               // had already changed its mind about it
+        volatile int64 MaskRequeues   = 0;   // coarse chunks re-meshed because a transition mask changed
+        volatile int64 MaskScanNs     = 0;   // the mask scan that decides that (game thread, every tick)
+        volatile int64 FootprintNs    = 0;   // EstimateStreamingFootprint (game thread, every tick)
+        volatile int64 FootprintCalls = 0;
+
+        // Focus accounting. An unfocused window is throttled by the engine itself - UEditorEngine::Tick
+        // disables all viewport rendering when `!FApp::HasFocus()` and the project's "Use Less CPU when in
+        // Background" (`EditorSettings`, `bThrottleCPUWhenNotForeground`, on by default) is set, and the game
+        // path has `t.IdleWhenNotForeground`. Either one makes a measured frame rate a number about the window
+        // manager instead of about the terrain, so the streaming tick samples focus and the fps line says when
+        // a report window was unfocused. Sampled per streaming tick (0.16 s).
+        volatile int64 FocusTicks         = 0;
+        volatile int64 FocusUnfocusedTicks = 0;
+    };
+
+    static FCounters Counters;
+
+    // The same idea for the editing path, which is a different bottleneck: one mouse click is one
+    // ApplyEdit call that writes voxels, re-meshes every chunk the brush touched, recomputes that
+    // chunk's bounds, copies its whole mesh to the render thread and rebuilds its physics section.
+    // Without a split like this "editing is slow" cannot be argued with.
+    struct FEditCounters
+    {
+        volatile int64 Calls         = 0;   // ApplyEdit calls that found something to change
+        volatile int64 ChunksRemeshed = 0;  // GenerateRegularPartial calls from the edit path
+        volatile int64 VoxelWrites   = 0;   // voxels written, halo copies included
+        volatile int64 TotalNs       = 0;   // the whole ApplyEdit call
+        volatile int64 VoxelNs       = 0;   // brush -> chunk voxel writes
+        volatile int64 MeshNs        = 0;   // GenerateRegularPartial per touched chunk
+        volatile int64 BoundsNs      = 0;   // bounds over the rebuilt chunk's vertices
+        volatile int64 PushNs        = 0;   // deep copy + render command for the chunk
+        volatile int64 CollisionNs   = 0;   // PMC section cook, whenever it happens (see CollisionChunks)
+        volatile int64 CollisionChunks = 0; // collision sections actually re-cooked for edited chunks
+        volatile int64 CoarseNs      = 0;   // invalidating the coarse shells that touch the edit
+        volatile int64 CoarseChunks  = 0;   // coarse chunks InvalidateCoarseChunksInBox threw away
+        volatile int64 MaskNs        = 0;   // RebuildChunksWithChangedTransitionMask in StreamTick
+        volatile int64 MaskChunks    = 0;   // coarse chunks it re-queued
+    };
+
+    static FEditCounters EditCounters;
+
+    void ResetEditCounters()
+    {
+        FPlatformAtomics::InterlockedAdd(&EditCounters.Calls, -EditCounters.Calls);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.ChunksRemeshed, -EditCounters.ChunksRemeshed);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.VoxelWrites, -EditCounters.VoxelWrites);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.TotalNs, -EditCounters.TotalNs);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.VoxelNs, -EditCounters.VoxelNs);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.MeshNs, -EditCounters.MeshNs);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.BoundsNs, -EditCounters.BoundsNs);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.PushNs, -EditCounters.PushNs);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.CollisionNs, -EditCounters.CollisionNs);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.CollisionChunks, -EditCounters.CollisionChunks);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.CoarseNs, -EditCounters.CoarseNs);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.CoarseChunks, -EditCounters.CoarseChunks);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.MaskNs, -EditCounters.MaskNs);
+        FPlatformAtomics::InterlockedAdd(&EditCounters.MaskChunks, -EditCounters.MaskChunks);
+    }
+
+    void ReportEdits()
+    {
+        // Every counter is copied out of the volatile fields into plain locals first. Printed straight
+        // out of the volatile members, UE_LOG's format checking quietly turned all of the millisecond
+        // conversions into 0.0 while the raw nanosecond conversions next to them came out correct.
+        const int64 Calls         = EditCounters.Calls;
+        const int64 Chunks        = EditCounters.ChunksRemeshed;
+        const int64 Writes        = EditCounters.VoxelWrites;
+        const int64 TotalNs       = EditCounters.TotalNs;
+        const int64 VoxelNs       = EditCounters.VoxelNs;
+        const int64 MeshNs        = EditCounters.MeshNs;
+        const int64 BoundsNs      = EditCounters.BoundsNs;
+        const int64 PushNs        = EditCounters.PushNs;
+        const int64 CollisionNs   = EditCounters.CollisionNs;
+        const int64 CoarseNs      = EditCounters.CoarseNs;
+        const int64 CoarseChunks  = EditCounters.CoarseChunks;
+        const int64 CollChunks    = EditCounters.CollisionChunks;
+        const int64 MaskNs        = EditCounters.MaskNs;
+        const int64 MaskChunks    = EditCounters.MaskChunks;
+
+        // Whole numbers of microseconds, printed as integers: no floating point conversion in the log
+        // line at all, so nothing can be quietly reformatted away.
+        const int64 PerCallUs  = Calls   > 0 ? TotalNs   / (Calls   * 1000) : 0;
+        const int64 MeshPerUs  = Chunks  > 0 ? MeshNs    / (Chunks  * 1000) : 0;
+        const int64 BoundsPerUs= Chunks  > 0 ? BoundsNs  / (Chunks  * 1000) : 0;
+        const int64 PushPerUs  = Chunks  > 0 ? PushNs    / (Chunks  * 1000) : 0;
+        const int64 CollPerUs  = Chunks  > 0 ? CollisionNs / (Chunks * 1000) : 0;
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("EditDiag: %d ApplyEdit call(s), %d chunk re-mesh(es), %lld voxel write(s) | %lld us per call"),
+            (int32)Calls, (int32)Chunks, (long long)Writes, (long long)PerCallUs);
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("EditDiag split (us total): voxels %lld | remesh %lld | bounds %lld | render copy+push %lld | collision %lld (%d section(s) re-cooked, deferred to the collision ticker) | coarse invalidate %lld (%d chunk(s) thrown away) | transition mask %lld (%d chunk(s) re-queued)"),
+            (long long)(VoxelNs / 1000), (long long)(MeshNs / 1000), (long long)(BoundsNs / 1000),
+            (long long)(PushNs / 1000), (long long)(CollisionNs / 1000), (int32)CollChunks, (long long)(CoarseNs / 1000),
+            (int32)CoarseChunks, (long long)(MaskNs / 1000), (int32)MaskChunks);
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("EditDiag per re-meshed chunk (us): remesh %lld | bounds %lld | render copy+push %lld | collision %lld"),
+            (long long)MeshPerUs, (long long)BoundsPerUs, (long long)PushPerUs, (long long)CollPerUs);
+
+        // What the deferral bought: the click frame no longer contains any physics cook.
+        const int64 CollCallUs = Calls > 0 ? CollisionNs / (Calls * 1000) : 0;
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("EditDiag click frame: %lld us total per call, of which %lld us is collision cook."),
+            (long long)PerCallUs, (long long)CollCallUs);
+    }
+
+    FORCEINLINE int64 NowNs() { return (int64)(FPlatformTime::Seconds() * 1e9); }
+
+    struct FScopedAccumulate
+    {
+        volatile int64& Counter;
+        const int64 StartNs;
+        explicit FScopedAccumulate(volatile int64& InCounter)
+            : Counter(InCounter), StartNs(NowNs()) {}
+        ~FScopedAccumulate()
+        {
+            FPlatformAtomics::InterlockedAdd(&Counter, NowNs() - StartNs);
+        }
+    };
+
+    FORCEINLINE void Add(volatile int64& Counter, int64 Amount) { FPlatformAtomics::InterlockedAdd(&Counter, Amount); }
+
+    // One line per LOD that produced chunks since the last report, plus the game-thread side.
+    // Milliseconds per chunk, so the numbers read as "a LOD0 chunk costs X ms of voxel sampling".
+    void Report(int32 ResidentChunks = 0, int32 ChunksWithGeometry = 0, int64 ResidentTriangles = 0)
+    {
+        // [LOD][field]: field 0 = chunks, 1 = queue, 2 = voxels, 3 = fine faces,
+        // 4 = regular mesh, 5 = transition mesh, 6 = uv/bounds, 7 = triangles.
+        static int64 Last[NumLODs][8] = {{0}};
+        static int64 LastStreamNs = 0, LastStreamTicks = 0;
+        static int64 LastCollisionNs = 0, LastCollisionCalls = 0;
+        static int64 LastAcceptNs = 0, LastAcceptCalls = 0;
+        static int64 LastUnload = 0, LastUnloadNs = 0, LastWaste = 0;
+        static int64 LastMaskChunks = 0, LastMaskNs = 0;
+        static int64 LastFootprintNs = 0, LastFootprintCalls = 0;
+
+        constexpr double Ms = 1.0 / 1e6;
+
+        // Chunks completed in this report window across every LOD - the throughput half of the fps line,
+        // so a frame-rate dip can be read against the load it is happening during.
+        int64 WindowChunks = 0;
+
+        for (int32 L = 0; L < NumLODs; ++L)
+        {
+            const int64 DChunks = Counters.Chunks[L] - Last[L][0];
+            if (DChunks <= 0) continue;
+            WindowChunks += DChunks;
+
+            const int64 DQueue = Counters.QueueNs[L] - Last[L][1];
+            const int64 DVoxel = Counters.VoxelNs[L] - Last[L][2];
+            const int64 DFace = Counters.FaceNs[L] - Last[L][3];
+            const int64 DReg = Counters.RegMeshNs[L] - Last[L][4];
+            const int64 DTrans = Counters.TransMeshNs[L] - Last[L][5];
+            const int64 DPost = Counters.PostNs[L] - Last[L][6];
+            const int64 DTris = Counters.Tris[L] - Last[L][7];
+
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("StreamDiag cost LOD%d: %d chunk(s) | queue %.1f ms | voxels %.1f ms | fine faces %.1f ms | regular mesh %.1f ms | transition mesh %.1f ms | uv/bounds %.1f ms | worker total %.1f ms | %.0f tri/chunk"),
+                L, (int32)DChunks,
+                (double)DQueue / DChunks * Ms, (double)DVoxel / DChunks * Ms, (double)DFace / DChunks * Ms,
+                (double)DReg / DChunks * Ms, (double)DTrans / DChunks * Ms, (double)DPost / DChunks * Ms,
+                (double)(DQueue + DVoxel + DFace + DReg + DTrans + DPost) / DChunks * Ms,
+                (double)DTris / DChunks);
+        }
+
+        const int64 DTicks = Counters.StreamTicks - LastStreamTicks;
+        const int64 FocusTicks = Counters.FocusTicks;
+        const int64 FocusUnfocused = Counters.FocusUnfocusedTicks;
+        Counters.FocusTicks = 0;
+        Counters.FocusUnfocusedTicks = 0;
+        if (DTicks > 0)
+        {
+            const double StreamMs = (double)(Counters.StreamLoopNs - LastStreamNs) / DTicks * Ms;
+            const double CollisionMs = LastCollisionCalls > 0
+                ? (double)(Counters.CollisionNs - LastCollisionNs) / LastCollisionCalls * Ms : 0.0;
+            const double AcceptMs = LastAcceptCalls > 0
+                ? (double)(Counters.AcceptNs - LastAcceptNs) / LastAcceptCalls * Ms : 0.0;
+
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("StreamDiag cost game thread: streaming scan+dispatch %.2f ms/tick (%d ticks) | collision queue %.2f ms/call (%d calls) | chunk accept %.2f ms/chunk (%d chunks)"),
+                StreamMs, (int32)DTicks, CollisionMs, (int32)LastCollisionCalls, AcceptMs, (int32)LastAcceptCalls);
+
+            // The two game-thread walks that run in the same ticker and are not part of the scan above: the
+            // transition-mask scan (every resident coarse chunk, every tick) and the footprint estimate
+            // (every resident chunk's arrays, every tick). Both are O(resident set), so both show up as the
+            // window grows.
+            const int64 DMaskNs = Counters.MaskScanNs - LastMaskNs;
+            const int64 DFootNs = Counters.FootprintNs - LastFootprintNs;
+            const int64 DFootCalls = Counters.FootprintCalls - LastFootprintCalls;
+            const int64 DUnloadNs = Counters.UnloadNs - LastUnloadNs;
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("StreamDiag cost game thread 2: transition mask %.2f ms/tick | footprint estimate %.2f ms/call (%d calls) | unload scan %.2f ms/tick"),
+                (double)DMaskNs / DTicks * Ms,
+                DFootCalls > 0 ? (double)DFootNs / DFootCalls * Ms : 0.0, (int32)DFootCalls,
+                (double)DUnloadNs / DTicks * Ms);
+
+            // Frames per second over the same report window, from the engine's own game-thread frame
+            // counter (GFrameCounter, CoreGlobals.h). The point of the three numbers above is whether
+            // streaming is visible in a frame at all, and a cold load now deliberately keeps the worker
+            // pool busy - so the frame rate is the readable consequence, and it belongs next to the costs.
+            static uint64 LastFrameCounter = 0;
+            static double LastReportWall = 0.0;
+            const uint64 FrameNow = GFrameCounter;
+            const double WallNow = FPlatformTime::Seconds();
+            const double Window = LastReportWall > 0.0 ? WallNow - LastReportWall : 0.0;
+            if (Window > 0.5)
+            {
+                // fps alone cannot tell a streaming cost from a draw cost. The resident triangle count is
+                // printed next to it so a slow window can be read as "more geometry on screen" instead of
+                // "streaming got expensive".
+                UE_LOG(LogVoxelTerrain, Display,
+                    TEXT("StreamDiag fps: %.1f fps over %.1f s (%d chunk(s) became resident in that window) | resident %d chunks, %d with geometry, %.2f M triangles%s"),
+                    (double)(FrameNow - LastFrameCounter) / Window, Window, (int32)WindowChunks,
+                    ResidentChunks, ChunksWithGeometry,
+                    (double)ResidentTriangles / (1024.0 * 1024.0),
+                    FocusUnfocused > 0
+                        ? *FString::Printf(TEXT(" | %lld of %lld streaming tick(s) in this window had no window focus -"
+                                                " an unfocused window is throttled unless t.IdleWhenNotForeground=0 and"
+                                                " EditorSettings bThrottleCPUWhenNotForeground=False are set, and during"
+                                                " a map load there is no window at all, so read this together with the"
+                                                " frame times"),
+                                           (long long)FocusUnfocused, (long long)FocusTicks)
+                        : TEXT(""));
+            }
+            LastFrameCounter = FrameNow;
+            LastReportWall = WallNow;
+        }
+
+        // What the windows did to the chunks they already had: freed, re-meshed, or generated for nothing.
+        // A movement hitch is this line read next to the fps line - a window that streams a thousand chunks
+        // while the frame rate falls is streaming, a window that streams nothing and still falls is draw volume.
+        const int64 DUnload = Counters.UnloadChunks - LastUnload;
+        const int64 DWaste = Counters.WastedChunks - LastWaste;
+        const int64 DMaskChunks = Counters.MaskRequeues - LastMaskChunks;
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("StreamDiag churn: %d chunk(s) unloaded, %d coarse chunk(s) re-meshed by a mask change, %d chunk(s) generated and then dropped (%d unloaded in total)"),
+            (int32)DUnload, (int32)DMaskChunks, (int32)DWaste, (int32)Counters.UnloadChunks);
+
+        for (int32 L = 0; L < NumLODs; ++L)
+        {
+            Last[L][0] = Counters.Chunks[L];
+            Last[L][1] = Counters.QueueNs[L];
+            Last[L][2] = Counters.VoxelNs[L];
+            Last[L][3] = Counters.FaceNs[L];
+            Last[L][4] = Counters.RegMeshNs[L];
+            Last[L][5] = Counters.TransMeshNs[L];
+            Last[L][6] = Counters.PostNs[L];
+            Last[L][7] = Counters.Tris[L];
+        }
+        LastStreamNs = Counters.StreamLoopNs;
+        LastStreamTicks = Counters.StreamTicks;
+        LastCollisionNs = Counters.CollisionNs;
+        LastCollisionCalls = Counters.CollisionCalls;
+        LastAcceptNs = Counters.AcceptNs;
+        LastAcceptCalls = Counters.AcceptCalls;
+        LastUnload = Counters.UnloadChunks;
+        LastUnloadNs = Counters.UnloadNs;
+        LastWaste = Counters.WastedChunks;
+        LastMaskChunks = Counters.MaskRequeues;
+        LastMaskNs = Counters.MaskScanNs;
+        LastFootprintNs = Counters.FootprintNs;
+        LastFootprintCalls = Counters.FootprintCalls;
+    }
+}
+
+// ============================================================
 // Chunk 异步生成（自然加载用）
 //    ⭐ 主线程收集 Mods 快照，后台不碰主线程数据
 //    ⭐ 把 ChunkData 一起传回主线程，供 ApplyEdit 缓存
@@ -420,6 +742,10 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
     TWeakObjectPtr<UVoxelTerrainComponent> WeakThis(this);
     TWeakObjectPtr<UVoxelGenerator> WeakVoxelGenerator(this->VoxelGenerator);
 
+    // Timestamp of the dispatch, so the worker can report how long the task sat in the pool queue:
+    // a long queue means the machine, not the request budget, is the limit.
+    const int64 DispatchNs = VoxelChunkTiming::NowNs();
+
     // Remember which transition state we are meshing with, so StreamTick() can notice when a
     // finer neighbour appears or is evicted and rebuild the chunk (rule 2 in VoxelLODUtil.h).
     ChunkTransitionMasks.Add(Key, Job.IsValid() ? Job->TransitionMask : 0);
@@ -427,13 +753,19 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
     // The finer chunks the worker needs were snapshotted on the game thread; the worker only
     // reads those shared pointers and never touches streaming containers.
     Async(EAsyncExecution::ThreadPool,
-        [WeakThis, WeakVoxelGenerator, Key, CurrentVersion, Job]()
+        [WeakThis, WeakVoxelGenerator, Key, CurrentVersion, Job, DispatchNs]()
         {
             if (!WeakVoxelGenerator.IsValid() || !WeakThis.IsValid())
                 return;
 
+            const int32 Lod = FMath::Clamp(Key.LOD, 0, VoxelLOD::MaxLOD);
+            const int64 T0 = VoxelChunkTiming::NowNs();
+            VoxelChunkTiming::Add(VoxelChunkTiming::Counters.QueueNs[Lod], T0 - DispatchNs);
+
             FVoxelChunkData ChunkData;
             WeakVoxelGenerator->GenerateChunk(Key.X, Key.Y, Key.Z, Key.LOD, ChunkData);
+            const int64 T1 = VoxelChunkTiming::NowNs();
+            VoxelChunkTiming::Add(VoxelChunkTiming::Counters.VoxelNs[Lod], T1 - T0);
 
             // ---- high-resolution samples of every transitioned face ----
             VoxelLOD::FTransitionFaceData Faces;
@@ -463,6 +795,9 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
                 }
             }
 
+            const int64 T2 = VoxelChunkTiming::NowNs();
+            VoxelChunkTiming::Add(VoxelChunkTiming::Counters.FaceNs[Lod], T2 - T1);
+
             auto MeshData = MakeShared<FVoxelMeshData, ESPMode::ThreadSafe>();
             // This chunk's corner in the shared LOD0 lattice. The mesher folds it into every crossing
             // instead of the old "mesh chunk-local, then add a float offset" step: a vertex on an LOD
@@ -474,6 +809,9 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
             FTransvoxelMesher::GenerateRegular(
                 ChunkData, VoxelConfig::VoxelSize, Key.LOD, Mask, &Faces, OriginL0, *MeshData);
 
+            const int64 T3 = VoxelChunkTiming::NowNs();
+            VoxelChunkTiming::Add(VoxelChunkTiming::Counters.RegMeshNs[Lod], T3 - T2);
+
             for (int32 Face = 0; Face < VoxelLOD::FaceCount; ++Face)
             {
                 if (!(Mask & (1u << Face))) continue;
@@ -481,6 +819,9 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
                 FTransvoxelMesher::GenerateTransitionFace(
                     ChunkData, Faces, Face, Mask, VoxelConfig::VoxelSize, Key.LOD, OriginL0, *MeshData);
             }
+
+            const int64 T4 = VoxelChunkTiming::NowNs();
+            VoxelChunkTiming::Add(VoxelChunkTiming::Counters.TransMeshNs[Lod], T4 - T3);
 
             constexpr float UVScale = 400.f;
             const int32 NumVerts = MeshData->Positions.Num();
@@ -497,6 +838,11 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
                 Bounds += FVector(P);
             }
             MeshData->Bounds = Bounds;
+
+            const int64 T5 = VoxelChunkTiming::NowNs();
+            VoxelChunkTiming::Add(VoxelChunkTiming::Counters.PostNs[Lod], T5 - T4);
+            VoxelChunkTiming::Add(VoxelChunkTiming::Counters.Chunks[Lod], 1);
+            VoxelChunkTiming::Add(VoxelChunkTiming::Counters.Tris[Lod], MeshData->Indices.Num());
 
             // ⭐ 把 ChunkData 一起传回主线程（供 ApplyEdit 读原始密度）
             auto VoxelDataShared = MakeShared<FVoxelChunkData>(MoveTemp(ChunkData));
@@ -545,6 +891,23 @@ bool UVoxelTerrainComponent::BuildChunkMeshJob(const FChunkKey& Key, FChunkMeshJ
         for (int32 i = 0; i < 4; ++i)
         {
             if (RequestedChunks.Contains(Fine[i])) return false;
+
+            // A finer neighbour the windows demand but that has not been asked for yet is a mask this
+            // chunk is about to change: meshing now would pay for a full voxel sampling plus a mesh that
+            // RebuildChunksWithChangedTransitionMask throws away a few ticks later. A cold load used to
+            // spend a fifth of its worker time on exactly those throwaway coarse chunks. Waiting is free
+            // for the watertight contract (the coarse side is only built once its fine side exists) and
+            // it is what makes LOD0 - the level nearest the player - finish first.
+            //
+            // A chunk that is already resident is not a reason to wait: its geometry exists, which is what
+            // the seam rule needs, and refusing it here would starve this coarse chunk forever, because a
+            // resident chunk is never requested again.
+            if (!ChunkVoxelData.Contains(Fine[i])
+                && !ChunkMeshes.Contains(Fine[i])
+                && IsInStreamingWindow(Fine[i]))
+            {
+                return false;
+            }
         }
     }
 
@@ -656,11 +1019,13 @@ void UVoxelTerrainComponent::ScheduleSelfTest(float DelaySeconds, int32 Runs, in
         AutoSelfTestRuns, AutoSelfTestDelay);
 }
 
-void UVoxelTerrainComponent::AddPendingViewMove(double DueTime, const FVector& Offset)
+void UVoxelTerrainComponent::AddPendingViewMove(double DueTime, const FVector& Offset, bool bSweep, bool bKeepInAir)
 {
     FPendingViewMove Move;
     Move.DueTime = DueTime;
     Move.Offset = Offset;
+    Move.bSweep = bSweep;
+    Move.bKeepInAir = bKeepInAir;
     PendingViewMoves.Add(Move);
 }
 
@@ -674,12 +1039,198 @@ void UVoxelTerrainComponent::ScheduleBenchEdit(double DueTime, float RadiusWorld
         BenchEditIterations, BenchEditRadius, BenchEditDueTime - FPlatformTime::Seconds());
 }
 
+void UVoxelTerrainComponent::ScheduleBenchEditSpread(double DueTime, float RadiusWorldUnits, int32 Pairs, const FVector& Centre)
+{
+    BenchSpreadDueTime = DueTime;
+    BenchSpreadStartSeconds = 0.0;
+    BenchSpreadRadius = FMath::Clamp(RadiusWorldUnits, 50.0f, 2000.0f);
+    BenchSpreadLeft = FMath::Clamp(Pairs, 1, 512);
+    BenchSpreadIndex = 0;
+    BenchSpreadCentre = Centre;
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("BenchEdit spread: %d edit pair(s) of radius %.0f cm around (%.0f, %.0f, %.0f) queued, one pair per streaming tick in %.1f s."),
+        BenchSpreadLeft, BenchSpreadRadius, Centre.X, Centre.Y, Centre.Z, DueTime - FPlatformTime::Seconds());
+}
+
 void UVoxelTerrainComponent::ScheduleQuit(double DueTime)
 {
     QuitDueTime = DueTime;
 
     UE_LOG(LogVoxelTerrain, Display, TEXT("AutoQuit: session ends in %.1f s"),
         QuitDueTime - FPlatformTime::Seconds());
+}
+
+void UVoxelTerrainComponent::ScheduleStreamRadius(double DueTime, int32 XY, int32 Z, int32 Shell, int32 MaxLod)
+{
+    StreamRadiusDueTime = DueTime;
+    PendingRadiusXY = FMath::Max(1, XY);
+    PendingRadiusZ = FMath::Max(1, Z);
+    PendingShell = FMath::Max(1, Shell);
+    PendingMaxLod = (MaxLod >= 0) ? FMath::Clamp(MaxLod, 0, VoxelLOD::MaxLOD) : -1;
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("AutoStreamRadius: switching to LOD0 %d x %d chunks, shell %d, max LOD %d in %.1f s (now %d x %d, shell %d, max LOD %d, %d resident chunks)"),
+        PendingRadiusXY, PendingRadiusZ, PendingShell,
+        PendingMaxLod >= 0 ? PendingMaxLod : StreamingMaxLOD,
+        DueTime - FPlatformTime::Seconds(),
+        LOD0RadiusChunksXY, LOD0RadiusChunksZ, LODShellChunks, StreamingMaxLOD, ChunkMeshes.Num());
+}
+
+void UVoxelTerrainComponent::ScheduleCoverageAlign(double DueTime, int32 Mode)
+{
+    PendingAlignMode = (Mode != 0) ? 1 : 0;
+    AlignPolicyDueTime = DueTime;
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("AlignPolicy: coverage alignment becomes mode %d (%s) in %.1f s (now mode %d, %d resident chunks). "
+             "Read the next StreamDiag LOD lines for the window bounds and align= each level actually got."),
+        PendingAlignMode,
+        PendingAlignMode == 0 ? TEXT("two chunks per level") : TEXT("2^(MaxLOD-LOD)"),
+        DueTime - FPlatformTime::Seconds(),
+        CoverageAlignMode, ChunkMeshes.Num());
+}
+
+TArray<VoxelLOD::FLODWindow> UVoxelTerrainComponent::BuildCoverageWindows(
+    int32 RadiusXY, int32 RadiusZ, int32 Shell, int32 MaxLod,
+    const FVector& ViewWorldPos, int32 AlignMode) const
+{
+    const int32 EffMaxLod = FMath::Clamp(MaxLod, 0, VoxelLOD::MaxLOD);
+
+    TArray<VoxelLOD::FLODWindow> Windows;
+    VoxelLOD::BuildLODWindows(
+        FIntVector(FMath::Max(1, RadiusXY), FMath::Max(1, RadiusXY), FMath::Max(1, RadiusZ)),
+        FMath::Max(1, Shell), EffMaxLod, Windows);
+
+    const FIntVector Base = WorldToBaseChunk(ViewWorldPos);
+    for (VoxelLOD::FLODWindow& W : Windows)
+    {
+        const int32 S = VoxelLOD::CoveredBaseChunks(W.LOD);
+        for (int32 a = 0; a < 3; ++a)
+        {
+            const int32 CameraAtThisLOD = VoxelLOD::FloorDiv(Base[a], S);
+            W.Lo[a] += CameraAtThisLOD;
+            W.Hi[a] += CameraAtThisLOD;
+        }
+
+        // Aligned in absolute chunk indices, which is where the coverage rule is decided, and with the LOD
+        // the windows were actually built for, so a memory guard cut cannot leave a window rounded for a
+        // level that is no longer streamed.
+        VoxelLOD::AlignWindowForCoverage(W, EffMaxLod, AlignMode);
+    }
+
+    return Windows;
+}
+
+void UVoxelTerrainComponent::LogCoverageAlignment() const
+{
+    UWorld* World = GetWorld();
+    APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+    APawn* Pawn = PC ? PC->GetPawnOrSpectator() : nullptr;
+    AActor* Owner = GetOwner();
+    const FVector ViewPos = Pawn ? Pawn->GetActorLocation()
+        : (Owner ? Owner->GetActorLocation() : FVector::ZeroVector);
+
+    // The same effective configuration the streaming tick would use, recomputed rather than read from the
+    // last tick so the command also answers before the world has streamed anything.
+    const int32 MaxLod = FMath::Clamp(StreamingMaxLOD, 0, VoxelLOD::MaxLOD);
+    const int32 Cut = FMath::Max(0, GuardCutLevel);
+    const int32 EffMaxLod = FMath::Max(0, MaxLod - FMath::Min(Cut, MaxLod));
+    const int32 EffRadiusXY = FMath::Max(1, LOD0RadiusChunksXY - FMath::Max(0, Cut - MaxLod));
+    const int32 EffRadiusZ = FMath::Max(1, LOD0RadiusChunksZ - FMath::Max(0, Cut - MaxLod));
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("AlignPolicy: mode %d (%s) active; streaming LOD0 radius %d x %d x %d chunks, shell %d, max LOD %d%s."),
+        CoverageAlignMode,
+        CoverageAlignMode == 0 ? TEXT("two chunks per level") : TEXT("2^(MaxLOD-LOD)"),
+        EffRadiusXY, EffRadiusXY, EffRadiusZ, FMath::Max(1, LODShellChunks), EffMaxLod,
+        Cut > 0 ? TEXT(" (memory guard cut level applied)") : TEXT(""));
+
+    for (int32 Mode = 0; Mode <= 1; ++Mode)
+    {
+        const TArray<VoxelLOD::FLODWindow> Windows =
+            BuildCoverageWindows(EffRadiusXY, EffRadiusZ, LODShellChunks, EffMaxLod, ViewPos, Mode);
+
+        int64 TotalSlots = 0;
+        FString Parts;
+        for (const VoxelLOD::FLODWindow& W : Windows)
+        {
+            const int64 Slots = (int64)(W.Hi[0] - W.Lo[0]) * (int64)(W.Hi[1] - W.Lo[1]) * (int64)(W.Hi[2] - W.Lo[2]);
+            TotalSlots += Slots;
+            Parts += FString::Printf(TEXT(" | LOD%d [%d..%d)x[%d..%d)x[%d..%d) align=%d %lld slots"),
+                W.LOD, W.Lo[0], W.Hi[0], W.Lo[1], W.Hi[1], W.Lo[2], W.Hi[2],
+                VoxelLOD::CoverageAlignment(W.LOD, EffMaxLod, Mode), Slots);
+        }
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("AlignPolicy mode %d (%s): %lld window slot(s)%s"),
+            Mode,
+            Mode == 0 ? TEXT("two chunks per level") : TEXT("2^(MaxLOD-LOD)"),
+            TotalSlots, *Parts);
+    }
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("AlignPolicy: slots are window cells, not resident chunks - covered-by-finer cells are dropped "
+             "and the real resident set is reported by the next StreamDiag LOD lines."));
+}
+
+FString UVoxelTerrainComponent::DescribeVoxelAt(const FVector& WorldPos) const
+{
+    const FIntVector Base = WorldToBaseChunk(WorldPos);
+
+    // Chunk-local LOD0 sample coordinate, in the [-1, ChunkSize+1] range the padded array covers.
+    auto LocalCoord = [](double WorldCoord, int32 ChunkIndex)
+    {
+        const int32 VoxelWorldIndex = FMath::FloorToInt32((float)(WorldCoord / VoxelConfig::VoxelSize));
+        return FMath::Clamp(VoxelWorldIndex - ChunkIndex * VoxelConfig::ChunkSize, -1, VoxelConfig::ChunkSize + 1);
+    };
+
+    const int32 LX = LocalCoord(WorldPos.X, Base.X);
+    const int32 LY = LocalCoord(WorldPos.Y, Base.Y);
+    const int32 LZ = LocalCoord(WorldPos.Z, Base.Z);
+
+    const FChunkKey Key(Base.X, Base.Y, Base.Z, 0);
+    const TSharedPtr<FVoxelChunkData>* DataPtr = ChunkVoxelData.Find(Key);
+    if (!DataPtr || !DataPtr->IsValid())
+    {
+        return FString::Printf(TEXT("nothing: chunk (%d, %d, %d) at LOD0 is not resident"), Base.X, Base.Y, Base.Z);
+    }
+
+    const FVoxelChunkData& Data = **DataPtr;
+    const FVoxel& V = Data.At(LX, LY, LZ);
+    // SurfaceAt holds the column's terrain surface Z minus one voxel (VoxelGenerator writes it that way).
+    const float SurfaceZ = Data.SurfaceAt(LX + VoxelConfig::PaddedOffset, LY + VoxelConfig::PaddedOffset)
+        + VoxelConfig::VoxelSize;
+
+    return FString::Printf(
+        TEXT("%s at chunk (%d, %d, %d) local (%d, %d, %d), weight %d; the terrain surface of that column is at Z %.0f cm, "
+             "i.e. this position is %.1f m %s the surface"),
+        V.IsSolid() ? TEXT("SOLID rock") : TEXT("open air"),
+        Base.X, Base.Y, Base.Z, LX, LY, LZ, (int32)V.Weight,
+        SurfaceZ, FMath::Abs(WorldPos.Z - SurfaceZ) / 100.0,
+        WorldPos.Z < SurfaceZ ? TEXT("below") : TEXT("above"));
+}
+
+void UVoxelTerrainComponent::ProbeVoxelAt(const FVector& WorldPos)
+{
+    UE_LOG(LogVoxelTerrain, Display, TEXT("ProbeAt (%.0f, %.0f, %.0f): %s"),
+        WorldPos.X, WorldPos.Y, WorldPos.Z, *DescribeVoxelAt(WorldPos));
+}
+
+bool UVoxelTerrainComponent::IsPositionInsideSolid(const FVector& WorldPos) const
+{
+    const FIntVector Base = WorldToBaseChunk(WorldPos);
+    auto LocalCoord = [](double WorldCoord, int32 ChunkIndex)
+    {
+        const int32 VoxelWorldIndex = FMath::FloorToInt32((float)(WorldCoord / VoxelConfig::VoxelSize));
+        return FMath::Clamp(VoxelWorldIndex - ChunkIndex * VoxelConfig::ChunkSize, -1, VoxelConfig::ChunkSize + 1);
+    };
+
+    const FChunkKey Key(Base.X, Base.Y, Base.Z, 0);
+    const TSharedPtr<FVoxelChunkData>* DataPtr = ChunkVoxelData.Find(Key);
+    if (!DataPtr || !DataPtr->IsValid()) return false;
+
+    return (*DataPtr)->At(LocalCoord(WorldPos.X, Base.X), LocalCoord(WorldPos.Y, Base.Y), LocalCoord(WorldPos.Z, Base.Z)).IsSolid();
 }
 
 // What one edit costs: ApplyEdit touches the chunks a brush overlaps and re-meshes only the cells the
@@ -708,6 +1259,7 @@ void UVoxelTerrainComponent::RunBenchEdit(float RadiusWorldUnits, int32 Iteratio
     At.Z -= 150.0f;
 
     FTransvoxelMesher::ResetPartialTimings();
+    VoxelChunkTiming::ResetEditCounters();
     const double T0 = FPlatformTime::Seconds();
 
     int32 Edits = 0;
@@ -720,6 +1272,18 @@ void UVoxelTerrainComponent::RunBenchEdit(float RadiusWorldUnits, int32 Iteratio
         ApplyEdit(Spot, Radius, true);
         Edits += 2;
     }
+
+    const double DrainT0 = FPlatformTime::Seconds();
+    const int32 StaleChunks = DirtyCollisionChunks.Num();
+    int32 DrainSlices = 0;
+    while (DirtyCollisionChunks.Num() > 0 && DrainSlices < 256)
+    {
+        // Drained the way the collision ticker would drain it - one budget slice per frame - so the
+        // number of slices is also the number of frames the ground would have spent catching up.
+        ProcessDirtyCollisionRebuilds();
+        ++DrainSlices;
+    }
+    const double DrainMs = (FPlatformTime::Seconds() - DrainT0) * 1000.0;
 
     const double Elapsed = (FPlatformTime::Seconds() - T0) * 1000.0;
     const FTransvoxelMesher::FPartialTimings P = FTransvoxelMesher::GetPartialTimings();
@@ -735,10 +1299,23 @@ void UVoxelTerrainComponent::RunBenchEdit(float RadiusWorldUnits, int32 Iteratio
         TEXT("  filter + re-mesh %.1f ms  shading %.1f ms (%.1f%% of the re-mesh)  re-mesh total %.1f ms  all edits %.1f ms  (%.1f ms per edit)"),
         P.SweepMs, P.ShadingMs, Rebuilt > 0.0 ? 100.0 * P.ShadingMs / Rebuilt : 0.0,
         Rebuilt, Elapsed, Edits ? Elapsed / (double)Edits : 0.0);
+
+    // Where the difference between "all edits" and "re-mesh total" actually went.
+    VoxelChunkTiming::ReportEdits();
+
+    UE_LOG(LogVoxelTerrain, Display,
+        TEXT("BenchEdit deferred collision: %d chunk(s) left stale by the burst, drained in %d tick slice(s) (budget %d per tick), %.1f ms total (%.1f ms per slice) - that work is no longer in the click frame."),
+        StaleChunks, DrainSlices,
+        FMath::Clamp(CollisionRebuildsPerTick, 1, 64),
+        DrainMs, DrainSlices > 0 ? DrainMs / (double)DrainSlices : 0.0);
 }
 
 UVoxelTerrainComponent::FStreamingFootprint UVoxelTerrainComponent::EstimateStreamingFootprint() const
 {
+    // Timed: this walks every resident chunk's arrays and it runs every streaming tick.
+    const int64 FootprintT0 = VoxelChunkTiming::NowNs();
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.FootprintCalls, 1);
+
     FStreamingFootprint F;
     F.ResidentChunks = ChunkMeshes.Num();
     F.InFlightChunks = RequestedChunks.Num();
@@ -752,10 +1329,24 @@ UVoxelTerrainComponent::FStreamingFootprint UVoxelTerrainComponent::EstimateStre
     }
     for (const TPair<FChunkKey, TSharedPtr<FVoxelMeshData>>& Pair : ChunkMeshes)
     {
-        if (Pair.Value.IsValid()) F.MeshBytes += Pair.Value->GetAllocatedBytes();
+        if (!Pair.Value.IsValid()) continue;
+        F.MeshBytes += Pair.Value->GetAllocatedBytes();
+
+        const int32 Tris = Pair.Value->Indices.Num() / 3;
+        if (Tris > 0)
+        {
+            ++F.ChunksWithGeometry;
+            F.ResidentTriangles += Tris;
+            const int32 Lod = FMath::Clamp(Pair.Key.LOD, 0, VoxelLOD::MaxLOD);
+            ++F.ChunksWithGeometryByLOD[Lod];
+            F.ResidentTrianglesByLOD[Lod] += Tris;
+        }
     }
 
     F.TotalBytes = F.VoxelBytes + F.MeshBytes;
+
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.FootprintNs,
+        VoxelChunkTiming::NowNs() - FootprintT0);
     return F;
 }
 
@@ -916,6 +1507,27 @@ void UVoxelTerrainComponent::ReportStreamingMemory() const
         GiB(F.MeshBytes), GiB(F.TotalBytes));
 
     UE_LOG(LogVoxelTerrain, Display,
+        TEXT("Terrain draw volume: %d of %d resident chunk(s) have geometry, %.2f M triangles (%.0f triangles per chunk with geometry)."),
+        F.ChunksWithGeometry, F.ResidentChunks,
+        (double)F.ResidentTriangles / (1024.0 * 1024.0),
+        F.ChunksWithGeometry > 0 ? (double)F.ResidentTriangles / F.ChunksWithGeometry : 0.0);
+
+    // Where that draw volume lives. This is the number that decides an LOD0 radius change:
+    // `4 1 3` and `8 2 2` can carry the same view distance while putting different areas into different
+    // LODs, and only the per-LOD split says whether the triangles went down or up.
+    {
+        FString Parts;
+        for (int32 L = 0; L <= VoxelLOD::MaxLOD; ++L)
+        {
+            if (F.ChunksWithGeometryByLOD[L] == 0) continue;
+            Parts += FString::Printf(TEXT("LOD%d: %d chunk(s) with geometry, %.2f M tri; "),
+                L, F.ChunksWithGeometryByLOD[L],
+                (double)F.ResidentTrianglesByLOD[L] / (1024.0 * 1024.0));
+        }
+        UE_LOG(LogVoxelTerrain, Display, TEXT("Terrain draw volume by LOD: %s"), *Parts);
+    }
+
+    UE_LOG(LogVoxelTerrain, Display,
         TEXT("Terrain memory: process physical %.2f GiB, process commit %.2f GiB (peak commit %.2f GiB) | system headroom commit %.2f GiB, physical %.2f GiB | guard %s, cut level %d, streaming MaxLOD %d, radius cut %d, reserve %d MB"),
         GiB((int64)Stats.UsedPhysical),
         GiB((int64)Stats.UsedVirtual),
@@ -947,9 +1559,9 @@ bool UVoxelTerrainComponent::IsInStreamingWindow(const FChunkKey& Key) const
     return CachedWindows[L].Contains(Key);
 }
 
-void UVoxelTerrainComponent::RebuildChunksWithChangedTransitionMask()
+int32 UVoxelTerrainComponent::RebuildChunksWithChangedTransitionMask()
 {
-    if (StreamingMaxLOD <= 0) return;
+    if (StreamingMaxLOD <= 0) return 0;
 
     TArray<FChunkKey> Rebuild;
     for (const auto& Pair : ChunkMeshes)
@@ -975,6 +1587,8 @@ void UVoxelTerrainComponent::RebuildChunksWithChangedTransitionMask()
     {
         RequeueChunk(Key);
     }
+
+    return Rebuild.Num();
 }
 
 void UVoxelTerrainComponent::InvalidateCoarseChunksInBox(const FIntVector& MinGrid, const FIntVector& MaxGrid)
@@ -1002,6 +1616,8 @@ void UVoxelTerrainComponent::InvalidateCoarseChunksInBox(const FIntVector& MinGr
         if (bOverlap) Rebuild.Add(Key);
     }
 
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.CoarseChunks, Rebuild.Num());
+
     for (const FChunkKey& Key : Rebuild)
     {
         RequeueChunk(Key);
@@ -1013,11 +1629,24 @@ void UVoxelTerrainComponent::InvalidateCoarseChunksInBox(const FIntVector& MinGr
 // ============================================================
 void UVoxelTerrainComponent::StreamTick_Implementation()
 {
+    // Focus accounting: see VoxelChunkTiming's FocusTicks comment. A run whose numbers are meant to be
+    // compared must not be interrupted by clicking into another window.
+    ++VoxelChunkTiming::Counters.FocusTicks;
+    if (!FApp::HasFocus())
+    {
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.FocusUnfocusedTicks, 1);
+    }
+
     // One-shot trace: proves the streaming ticker is alive (useful when validating from a command line).
+    // FirstTickTime is what the "window fully resident" line is measured against, so the load time of a
+    // window - the thing a player actually notices - is in the log without a profiler.
     static bool bLoggedFirstTick = false;
+    static double FirstTickTime = 0.0;
+    static bool bSettledLogged[VoxelLOD::MaxLOD + 1] = { false };
     if (!bLoggedFirstTick)
     {
         bLoggedFirstTick = true;
+        FirstTickTime = FPlatformTime::Seconds();
         UE_LOG(LogVoxelTerrain, Display, TEXT("StreamTick: first tick (LOD0 radius %d x %d chunks, MaxLOD=%d, shell=%d, resident chunks=%d)"),
             LOD0RadiusChunksXY, LOD0RadiusChunksZ, StreamingMaxLOD, LODShellChunks, ChunkMeshes.Num());
     }
@@ -1044,20 +1673,48 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
             if (PendingViewMoves[iMove].DueTime > MoveNow) continue;
 
             const FVector Offset = PendingViewMoves[iMove].Offset;
+            const bool bSweep = PendingViewMoves[iMove].bSweep;
+            const bool bKeepInAir = PendingViewMoves[iMove].bKeepInAir;
             PendingViewMoves.RemoveAt(iMove);
 
-            Pawn->AddActorWorldOffset(Offset, true);
+            const FVector Before = Pawn->GetActorLocation();
+
+            if (bKeepInAir && IsPositionInsideSolid(Before + Offset))
+            {
+                const int32 Dropped = PendingViewMoves.Num();
+                PendingViewMoves.Reset();
+                UE_LOG(LogVoxelTerrain, Display,
+                    TEXT("VoxelTerrain.AutoMoveView: the next move of (%.0f, %.0f, %.0f) cm would bury the view target: %s. "
+                         "Stopping the sequence (%d queued move(s) dropped) so the run measures a camera that can see terrain; pass keepInAir 0 to dig through the ground anyway."),
+                    Offset.X, Offset.Y, Offset.Z,
+                    *DescribeVoxelAt(Before + Offset), Dropped);
+                break;
+            }
+            if (bSweep)
+            {
+                Pawn->AddActorWorldOffset(Offset, true);
+            }
+            else
+            {
+                Pawn->SetActorLocation(Before + Offset, false, nullptr, ETeleportType::TeleportPhysics);
+            }
+
+            const FVector After = Pawn->GetActorLocation();
+            const double Moved = (After - Before).Size();
             UE_LOG(LogVoxelTerrain, Display,
-                TEXT("VoxelTerrain.AutoMoveView: view target moved by (%.0f, %.0f, %.0f) cm to (%.0f, %.0f, %.0f)."),
-                Offset.X, Offset.Y, Offset.Z,
-                Pawn->GetActorLocation().X, Pawn->GetActorLocation().Y, Pawn->GetActorLocation().Z);
+                TEXT("VoxelTerrain.AutoMoveView: view target moved by (%.0f, %.0f, %.0f) cm to (%.0f, %.0f, %.0f). The camera is %s.%s"),
+                After.X - Before.X, After.Y - Before.Y, After.Z - Before.Z,
+                After.X, After.Y, After.Z,
+                *DescribeVoxelAt(After),
+                (Moved < 0.5 * Offset.Size())
+                    ? TEXT("  [BLOCKED: the move was stopped part way, the run is not measuring a travelling camera]")
+                    : TEXT(""));
         }
     }
 
     const FVector CamLoc = Pawn->GetActorLocation();
     const double Now = FPlatformTime::Seconds();
 
-    const FIntVector Base = WorldToBaseChunk(CamLoc);
     const int32 MaxLod = FMath::Clamp(StreamingMaxLOD, 0, VoxelLOD::MaxLOD);
 
     // ============ Memory governor: what this tick is allowed to ask for ============
@@ -1090,44 +1747,33 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
     const bool bStopRequesting = Decision.bBlockRequests;
 
     // ============ LOD windows (aligned so coverage cannot cut a coarser chunk in half) ============
-    // Windows[L] is expressed in LOD-L chunk indices, relative to the camera's LOD-L chunk.
-    // Built from the effective radius and the effective top LOD, not directly from the properties: a
-    // shrink that goes through BuildLODWindows / AlignWindowForCoverage is a window configuration the
-    // coverage rules already understand, while trimming an aligned window afterwards is not (it can cut
-    // a bound in the middle of a coarser chunk, which is the overlap the self-tests report).
-    TArray<VoxelLOD::FLODWindow> Windows;
-    VoxelLOD::BuildLODWindows(
-        FIntVector(EffRadiusXY, EffRadiusXY, EffRadiusZ),
-        FMath::Max(1, LODShellChunks), EffMaxLod, Windows);
-
-    const int32 CameraChunk[3] =
-    {
-        VoxelLOD::FloorDiv(Base.X, 1),
-        VoxelLOD::FloorDiv(Base.Y, 1),
-        VoxelLOD::FloorDiv(Base.Z, 1)
-    };
-
-    for (VoxelLOD::FLODWindow& W : Windows)
-    {
-        const int32 S = VoxelLOD::CoveredBaseChunks(W.LOD);
-        for (int32 a = 0; a < 3; ++a)
-        {
-            const int32 CameraAtThisLOD = VoxelLOD::FloorDiv(CameraChunk[a], S);
-            W.Lo[a] += CameraAtThisLOD;
-            W.Hi[a] += CameraAtThisLOD;
-        }
-
-        // Coverage is decided in absolute chunk indices, which is why this alignment cannot live in
-        // BuildLODWindows: a LOD-L window is grown to a multiple of 2^(MaxLod-L). Without it a window
-        // bound can fall in the middle of a coarser chunk, which then stays resident (it is not
-        // covered) while its finer children get meshed on top of it - the overlap the checks report.
-        VoxelLOD::AlignWindowForCoverage(W, MaxLod);
-    }
+    // Windows[L] is expressed in LOD-L chunk indices, in absolute chunk indices, built by
+    // BuildCoverageWindows: BuildLODWindows from the effective radius and the effective top LOD, re-anchored
+    // on the camera, then AlignWindowForCoverage. Building it from the effective values rather than from the
+    // properties is what keeps a shrink a configuration the coverage rules understand (trimming an aligned
+    // window afterwards can cut a bound in the middle of a coarser chunk, which is the overlap the self-tests
+    // report). The AlignPolicy diagnostic calls the same helper, so its numbers are the streaming pass's.
+    TArray<VoxelLOD::FLODWindow> Windows =
+        BuildCoverageWindows(EffRadiusXY, EffRadiusZ, LODShellChunks, EffMaxLod, CamLoc, CoverageAlignMode);
 
     // Only the absolute windows belong here: RunVolumeOverlapCheck compares them against chunk keys.
     // They are the effective windows, so every diagnostic answers questions about the region the
     // streaming pass is really building, guard included.
     CachedWindows = Windows;
+
+    // A window switch (AutoStreamRadius, AlignPolicy, a memory guard cut) starts a new load, so the settled
+    // trace has to start measuring again: without this reset the "window fully resident" line only ever
+    // reports the first window this process served, which is the wrong settle point for everything queued
+    // behind a switch (a self-test would measure a world that is still loading).
+    static FString SettledWindowSignature;
+    const FString WindowSignature = FString::Printf(TEXT("%d x %d shell %d maxlod %d align %d"),
+        EffRadiusXY, EffRadiusZ, FMath::Max(1, LODShellChunks), EffMaxLod, CoverageAlignMode);
+    if (WindowSignature != SettledWindowSignature)
+    {
+        SettledWindowSignature = WindowSignature;
+        FirstTickTime = Now;
+        for (int32 L = 0; L <= VoxelLOD::MaxLOD; ++L) bSettledLogged[L] = false;
+    }
 
     // Periodic streaming diagnostic: what the windows demand versus what is actually resident.
     static double DiagDueTime = 0.0;
@@ -1158,8 +1804,18 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
             UE_LOG(LogVoxelTerrain, Display,
                 TEXT("StreamDiag LOD%d: window [%d..%d)x[%d..%d)x[%d..%d) align=%d cells=%lld covered-by-finer=%lld need=%lld resident=%lld"),
                 W.LOD, W.Lo[0], W.Hi[0], W.Lo[1], W.Hi[1], W.Lo[2], W.Hi[2],
-                VoxelLOD::CoverageAlignment(W.LOD, EffMaxLod),
+                VoxelLOD::CoverageAlignment(W.LOD, EffMaxLod, CoverageAlignMode),
                 Cells, Covered, Cells - Covered, Resident);
+
+            // The headline load metric: how long the windows took to be served. Logged once per LOD, so a
+            // run that is only there to measure loading does not need a profiler attached.
+            if (W.LOD >= 0 && W.LOD <= VoxelLOD::MaxLOD && !bSettledLogged[W.LOD] && Resident >= Cells - Covered)
+            {
+                bSettledLogged[W.LOD] = true;
+                UE_LOG(LogVoxelTerrain, Display,
+                    TEXT("StreamDiag LOD%d: window fully resident (%lld chunks) %.1f s after the first streaming tick"),
+                    W.LOD, Resident, Now - FirstTickTime);
+            }
         }
 
         if (EffMaxLod < MaxLod || GuardRadiusCut > 0)
@@ -1171,11 +1827,19 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         }
 
         ReportStreamingMemory();
+
+        // The cost side of the same question: which stage of a chunk, and how much of the game thread
+        // the streaming pass and the collision queue take away from each other. The draw volume travels
+        // with it so a fps dip reads against the geometry that was on screen at the time.
+        const FStreamingFootprint Snap = EstimateStreamingFootprint();
+        VoxelChunkTiming::Report(Snap.ResidentChunks, Snap.ChunksWithGeometry, Snap.ResidentTriangles);
     }
 
     const float SpeedSq = Pawn->GetVelocity().SizeSquared();
-    // One tick is 0.16 s. Filling the coarse shells matters as much as filling LOD0: a half
-    // filled window leaves holes that the watertight check counts as cracks.
+    // One tick is 0.16 s. This is the per-window FLOOR of the dispatch, not its ceiling - what actually
+    // gets asked for is whatever MaxConcurrentChunkRequests can still hold (see below), scaled with how
+    // fast the pawn is moving. Filling the coarse shells matters as much as filling LOD0: a half filled
+    // window leaves volumes no resident mesh covers, which is what the overlap check reports as a hole.
     int32 MaxRequestsPerTick = 12;
     if (SpeedSq > 4000000.f)   MaxRequestsPerTick = 24;
     if (SpeedSq > 10000000.f)  MaxRequestsPerTick = 40;
@@ -1203,10 +1867,28 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
     }
 
     // Every task in flight holds a 300 763-sample voxel grid, the mesh being built on it and shared
-    // references to the finer chunks it matches seams against. That queue is a transient spike on top
-    // of the resident set, and a busy thread pool makes it grow, so it is capped independently of the
-    // per-tick request budget.
+    // references to the finer chunks it is matching seams against. That queue is a transient spike on top
+    // of the resident set, so it is capped - and the cap is also what a streaming tick asks for, which
+    // makes it the valve a cold load's duration is measured against (see MaxConcurrentChunkRequests).
     int32 InFlightBudget = FMath::Max(0, FMath::Max(1, MaxConcurrentChunkRequests) - RequestedChunks.Num());
+
+    // The per-tick budget used to be a fixed count per window, asked for whether the thread pool had
+    // finished what it was already given or not. Measured on the shipped windows that is what a cold load
+    // pays for: the queue drains between streaming ticks (the memory report reads "in flight 0" while LOD0
+    // still needs a thousand chunks), so the pool runs at half its rate and LOD0 - the level the player is
+    // standing in - spends 45 s filling a window it can fill in half that time.
+    //
+    // The queue cap is the limit that actually means something: ask for everything the queue can hold and
+    // let the pool feed itself at its own rate. A saturated pool answers this by driving InFlightBudget
+    // back to zero, which is the same throttle as before; an idle pool answers it by taking more work.
+    auto BaseBudgetFor = [&](int32 L) -> int32
+    {
+        // A stopped request gate is a gate, not a rebalance: when the memory governor says "no new
+        // chunks", no LOD gets any, coarse shells included.
+        if (MaxRequestsPerTick <= 0) return 0;
+        return (L == 0) ? MaxRequestsPerTick : FMath::Max(8, MaxRequestsPerTick);
+    };
+
 
     // ============ 加载候选：从最细的窗口往外地扫 ============
     struct FLoadCandidate
@@ -1215,6 +1897,8 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         int32     Priority = 0;   // 1 = child of a coarser chunk that is already resident or requested
         FChunkKey Key;
     };
+
+    const int64 StreamLoopStartNs = VoxelChunkTiming::NowNs();
 
     for (int32 L = 0; L < Windows.Num(); ++L)
     {
@@ -1277,8 +1961,20 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
                 return A.DistSq < B.DistSq;
             });
 
-        // Coarse shells are cheap, so they get their own slice of the per-tick budget.
-        const int32 Budget = (L == 0) ? MaxRequestsPerTick : FMath::Max(8, MaxRequestsPerTick);
+        // Coarse shells keep a reservation out of the queue - the minimum they were always guaranteed - so
+        // LOD0 cannot eat the whole in-flight window and leave the distant rings empty. It is a floor for
+        // them, not a cap: a shell with nothing buildable this tick (its finer neighbours are still being
+        // generated) leaves its share in the queue for the windows that are.
+        int32 CoarseReservation = 0;
+        for (int32 M = L + 1; M < Windows.Num(); ++M) CoarseReservation += BaseBudgetFor(M);
+
+        const int32 BaseBudget = BaseBudgetFor(L);
+        // Written as an either/or rather than a max() so the memory governor cannot be routed around:
+        // bStopRequesting sets MaxRequestsPerTick to 0, and a queue-headroom term on its own would
+        // happily fill that queue. When the guard is on, nothing is requested at any LOD.
+        const int32 Budget = (MaxRequestsPerTick <= 0)
+            ? 0
+            : FMath::Max(BaseBudget, InFlightBudget - CoarseReservation);
         int32 Count = FMath::Min(Candidates.Num(), Budget);
         if (Count > InFlightBudget) Count = InFlightBudget;
 
@@ -1303,7 +1999,12 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         }
     }
 
+    VoxelChunkTiming::Add(VoxelChunkTiming::Counters.StreamLoopNs,
+        VoxelChunkTiming::NowNs() - StreamLoopStartNs);
+    ++VoxelChunkTiming::Counters.StreamTicks;
+
     // ============ 卸载：掉出自己那一级的窗口（放宽一格）超过 UnloadDelay 才回收 ============
+    const int64 UnloadT0 = VoxelChunkTiming::NowNs();
     LocalBounds = FBox(ForceInit);
 
     // A coarse chunk that the finer window now covers completely is redundant. It still has to
@@ -1423,6 +2124,13 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         ToUnload.Add(Key);
     }
 
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.UnloadNs,
+        VoxelChunkTiming::NowNs() - UnloadT0);
+    if (ToUnload.Num() > 0)
+    {
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.UnloadChunks, ToUnload.Num());
+    }
+
     for (const FChunkKey& Key : ToUnload)
     {
         ChunkMeshes.Remove(Key);
@@ -1445,6 +2153,37 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         }
     }
 
+    if (BenchSpreadLeft > 0 && Now >= BenchSpreadDueTime)
+    {
+        if (BenchSpreadStartSeconds <= 0.0)
+        {
+            BenchSpreadStartSeconds = Now;
+            VoxelChunkTiming::ResetEditCounters();
+            FTransvoxelMesher::ResetPartialTimings();
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("BenchEdit spread: editing now, %d pair(s) left, one pair per streaming tick (%.2f s apart, the rate a held mouse button edits at). Read the cost in the StreamDiag fps windows."),
+                BenchSpreadLeft, 0.16);
+        }
+
+        // A fresh spot per pair, same as the burst benchmark, so every pair really changes the density.
+        const int32 i = BenchSpreadIndex++;
+        const FVector Spot = BenchSpreadCentre + FVector((float)(i % 4) * 600.0f, (float)(i / 4) * 600.0f, 0.0f);
+        ApplyEdit(Spot, BenchSpreadRadius, false);
+        ApplyEdit(Spot, BenchSpreadRadius, true);
+        --BenchSpreadLeft;
+
+        if (BenchSpreadLeft == 0)
+        {
+            const double SpreadMs = (Now - BenchSpreadStartSeconds) * 1000.0;
+            const int32 Pairs = i + 1;
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("BenchEdit spread finished: %d pair(s) over %.1f s of real time (%.1f ms of wall clock per pair); collision re-cooked between the ticks, %d chunk(s) still waiting."),
+                Pairs, SpreadMs / 1000.0, SpreadMs / (double)Pairs, DirtyCollisionChunks.Num());
+            VoxelChunkTiming::ReportEdits();
+            BenchSpreadStartSeconds = 0.0;
+        }
+    }
+
     if (BenchEditIterations > 0 && Now >= BenchEditDueTime)
     {
         const float BenchRadius = BenchEditRadius;
@@ -1452,6 +2191,42 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         BenchEditIterations = 0;
         BenchEditDueTime = -1.0;
         RunBenchEdit(BenchRadius, BenchSteps);
+    }
+
+    // A scheduled window switch, so two configurations can be compared inside one session.
+    if (StreamRadiusDueTime >= 0.0 && Now >= StreamRadiusDueTime)
+    {
+        StreamRadiusDueTime = -1.0;
+        const int32 OldXY = LOD0RadiusChunksXY, OldZ = LOD0RadiusChunksZ, OldShell = LODShellChunks;
+        const int32 OldMaxLod = StreamingMaxLOD;
+        LOD0RadiusChunksXY = PendingRadiusXY;
+        LOD0RadiusChunksZ = PendingRadiusZ;
+        LODShellChunks = PendingShell;
+        if (PendingMaxLod >= 0) StreamingMaxLOD = PendingMaxLod;
+        PendingMaxLod = -1;
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("AutoStreamRadius: window is now LOD0 %d x %d chunks, shell %d, max LOD %d (was %d x %d, shell %d, max LOD %d). "
+                 "Read the next StreamDiag fps and Terrain draw volume lines for the new configuration."),
+            LOD0RadiusChunksXY, LOD0RadiusChunksZ, LODShellChunks, StreamingMaxLOD,
+            OldXY, OldZ, OldShell, OldMaxLod);
+    }
+
+    // A scheduled alignment-policy switch (VoxelTerrain.AlignPolicy with a delay): the same A/B argument as
+    // the window switch, only cheaper - the radii, the camera path and the resident set are identical on both
+    // sides, and what differs is how far the fine windows were rounded.
+    if (AlignPolicyDueTime >= 0.0 && Now >= AlignPolicyDueTime)
+    {
+        AlignPolicyDueTime = -1.0;
+        const int32 OldMode = CoverageAlignMode;
+        CoverageAlignMode = (PendingAlignMode != 0) ? 1 : 0;
+        PendingAlignMode = -1;
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("AlignPolicy: coverage alignment is now mode %d (%s), was mode %d (%s). "
+                 "Read the next StreamDiag LOD lines for the window bounds and the churn line for what it cost."),
+            CoverageAlignMode,
+            CoverageAlignMode == 0 ? TEXT("two chunks per level") : TEXT("2^(MaxLOD-LOD)"),
+            OldMode,
+            OldMode == 0 ? TEXT("two chunks per level") : TEXT("2^(MaxLOD-LOD)"));
     }
 
     // The scheduled tests only report seconds after the command line that queued them, and nothing
@@ -1507,7 +2282,19 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
 
     // A finer neighbour appearing or disappearing changes a coarse chunk's transition mask; the
     // chunk has to be re-meshed, otherwise the slab and the regular cells disagree.
-    RebuildChunksWithChangedTransitionMask();
+    // Timed: this walks every resident chunk on the game thread, every tick, and an edit in an LOD0
+    // chunk changes the mask of the coarse shells around it.
+    const int64 MaskT0 = VoxelChunkTiming::NowNs();
+    const int32 MaskRequeued = RebuildChunksWithChangedTransitionMask();
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.MaskNs,
+        VoxelChunkTiming::NowNs() - MaskT0);
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.MaskScanNs,
+        VoxelChunkTiming::NowNs() - MaskT0);
+    if (MaskRequeued > 0)
+    {
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.MaskChunks, MaskRequeued);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.MaskRequeues, MaskRequeued);
+    }
 }
 
 // ============================================================
@@ -1519,6 +2306,12 @@ void UVoxelTerrainComponent::OnChunkGenerated(
     TSharedPtr<FVoxelChunkData> VoxelData,
     int32 Version)
 {
+    // Game-thread half of a chunk: storing the voxel cache and mesh, growing LocalBounds and handing the
+    // mesh to the render thread. Measured separately from the worker because it runs in the same ticker
+    // budget as the request dispatch.
+    VoxelChunkTiming::FScopedAccumulate AcceptTimer(VoxelChunkTiming::Counters.AcceptNs);
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.AcceptCalls, 1);
+
     // Was this chunk still wanted at the moment the result landed? Asked before RequestedChunks.Remove,
     // because asking after it would answer "no" for every chunk and drop every result.
     const bool bStillWanted = RequestedChunks.Contains(Key);
@@ -1537,6 +2330,9 @@ void UVoxelTerrainComponent::OnChunkGenerated(
     // unload rule and the generation queue would chase each other forever.
     if (!bStillWanted)
     {
+        // The whole chunk - voxel cache, mesh, seam work - was generated for a window that no longer
+        // wants it. Counted, because a movement that re-anchors the windows pays for this repeatedly.
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.WastedChunks, 1);
         UE_LOG(LogVoxelTerrain, Verbose,
             TEXT("OnChunkGenerated: dropped the result for chunk (%d, %d, %d) LOD %d, it is no longer requested (unloaded or reclaimed while it was being generated)."),
             Key.X, Key.Y, Key.Z, Key.LOD);
@@ -1616,6 +2412,18 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
 {
     constexpr int32 ChunkN = VoxelConfig::ChunkSize;
     constexpr int32 MaxHalo = ChunkN + 1;
+
+    // Phase marks for EditDiag. Sequential marks partition the call, so the sum of the phases is the
+    // call and no phase can be silently missing from the report.
+    const int64 EditT0 = VoxelChunkTiming::NowNs();
+    int64 EditPhaseT = EditT0;
+    int32 LocalVoxelWrites = 0;
+    auto EditPhase = [&](volatile int64& Counter)
+    {
+        const int64 Ns = VoxelChunkTiming::NowNs();
+        FPlatformAtomics::InterlockedAdd(&Counter, Ns - EditPhaseT);
+        EditPhaseT = Ns;
+    };
 
     const float VoxelSize = VoxelConfig::VoxelSize;
     const float Scale = VoxelSize * 1.5f;
@@ -1732,6 +2540,7 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
                                 : (CurrentWeight > SDFWeight ? CurrentWeight : SDFWeight);
 
                             bChunkDirty = true;
+                            ++LocalVoxelWrites;
 
                             const bool bNegX = (LX0 <= 1);
                             const bool bPosX = (LX0 >= ChunkN - 2);
@@ -1814,11 +2623,24 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
         }
     }
 
-    if (TouchedChunks.IsEmpty()) return;
+    if (TouchedChunks.IsEmpty())
+    {
+        // An edit that hit nothing is not free: the brush box was still walked. Counting it is what
+        // separates "clicks are expensive" from "re-meshing is expensive".
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.Calls, 1);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.VoxelWrites, LocalVoxelWrites);
+        EditPhase(VoxelChunkTiming::EditCounters.VoxelNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.TotalNs,
+            VoxelChunkTiming::NowNs() - EditT0);
+        return;
+    }
+
+    EditPhase(VoxelChunkTiming::EditCounters.VoxelNs);
 
     // ═════════════ Phase 2：每个 chunk 局部重建 ═════════════
     const double Now = FPlatformTime::Seconds();
     constexpr int32 CellN = VoxelConfig::ChunkSize;
+    int32 ChunksRemeshedLocal = 0;
 
     for (const FChunkKey& Key : TouchedChunks)
     {
@@ -1858,6 +2680,8 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
 
         FTransvoxelMesher::GenerateRegularPartial(
             **CachedPtr, VoxelSize, Offset, OriginL0, CellMin, CellMax, MeshData);
+        ++ChunksRemeshedLocal;
+        EditPhase(VoxelChunkTiming::EditCounters.MeshNs);
 
         // ---- Bounds 重算（手写极速版，绕过 FBox 开销）----
         FBox MeshBounds(ForceInit);
@@ -1877,6 +2701,7 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
             MeshBounds = FBox(MinV, MaxV);
         }
         MeshData.Bounds = MeshBounds;
+        EditPhase(VoxelChunkTiming::EditCounters.BoundsNs);
 
         ChunkLastActiveTime[Key] = Now;
         if (MeshData.Bounds.IsValid)
@@ -1900,43 +2725,32 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
         {
             PendingPushToSceneProxy.Add(Key);
         }*/
+        EditPhase(VoxelChunkTiming::EditCounters.PushNs);
 
-        // ---- PMC 碰撞 ----
-        if (UProceduralMeshComponent* PMC = ChunkCollisionProxies.FindRef(Key).Get())
+        // ---- PMC 碰撞：只标记，不在这一帧重 cook ----
+        // Measured: re-cooking one chunk's physics section costs about as much as meshing it again
+        // (~1 ms for a 10k triangle chunk), which made the physics the largest single part of a click
+        // (~31 ms of a 53 ms BenchEdit burst, one 75 ms frame in the profiler). The chunks are cooked a
+        // few per frame by ProcessDirtyCollisionRebuilds instead, so the same work lands spread over
+        // frames that have room for it. Collision stays valid in the meantime - the previous section is
+        // still there, it is just up to a frame or two behind the new surface.
+        if (ChunkCollisionProxies.Contains(Key))
         {
-            if (IsValid(PMC))
-            {
-                const int32 NumIndices = MeshData.Indices.Num();
-
-                TArray<FVector> V;
-                TArray<int32> T;
-                V.SetNumUninitialized(NumVerts);
-                T.SetNumUninitialized(NumIndices);
-
-                const FVector3f* PData = MeshData.Positions.GetData();
-                FVector* VData = V.GetData();
-                for (int32 i = 0; i < NumVerts; ++i)
-                {
-                    VData[i] = FVector(PData[i]);
-                }
-
-                if (NumIndices > 0)
-                {
-                    FMemory::Memcpy(T.GetData(), MeshData.Indices.GetData(), NumIndices * sizeof(int32));
-                }
-
-                PMC->CreateMeshSection_LinearColor(
-                    0, V, T,
-                    TArray<FVector>(), TArray<FVector2D>(),
-                    TArray<FLinearColor>(), TArray<FProcMeshTangent>(),
-                    true, true);
-            }
+            MarkCollisionDirty(Key);
         }
+        EditPhase(VoxelChunkTiming::EditCounters.CollisionNs);
     }
+
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.Calls, 1);
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.VoxelWrites, LocalVoxelWrites);
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.ChunksRemeshed, ChunksRemeshedLocal);
 
     // Coarse shells meet this region through the halo of the LOD0 chunks just edited, so the
     // high-resolution plane data a neighbouring transition layer was built from is now stale.
     InvalidateCoarseChunksInBox(MinGrid, MaxGrid);
+    EditPhase(VoxelChunkTiming::EditCounters.CoarseNs);
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.TotalNs,
+        VoxelChunkTiming::NowNs() - EditT0);
 }
 
 
@@ -2016,6 +2830,10 @@ void UVoxelTerrainComponent::ReturnCollisionComponent(UProceduralMeshComponent* 
 // ============================================================
 void UVoxelTerrainComponent::ProcessCollisionQueue()
 {
+    // Timed because this runs on the game thread from the same ticker as StreamTick: a long collision
+    // cook delays the next request batch, which shows up as "LOD0 loads slowly".
+    VoxelChunkTiming::FScopedAccumulate CollisionTimer(VoxelChunkTiming::Counters.CollisionNs);
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CollisionCalls, 1);
     // ============ 0. 碰撞关闭时全清 ============
     if (!bGenerateCollision)
     {
@@ -2027,6 +2845,7 @@ void UVoxelTerrainComponent::ProcessCollisionQueue()
             }
             It.RemoveCurrent();
         }
+        DirtyCollisionChunks.Reset();
         return;
     }
 
@@ -2053,6 +2872,9 @@ void UVoxelTerrainComponent::ProcessCollisionQueue()
             {
                 ReturnCollisionComponent(PMC);
             }
+            // No proxy to refresh any more: when this chunk comes back into the collidable box,
+            // ProcessCollisionQueue builds its section from the mesh it holds at that moment.
+            DirtyCollisionChunks.Remove(K);
             It.RemoveCurrent();
         }
     }
@@ -2077,22 +2899,7 @@ void UVoxelTerrainComponent::ProcessCollisionQueue()
                 UProceduralMeshComponent* PMC = AcquireCollisionComponent();
                 if (!PMC) return;
 
-                const int32 NumVerts = Mesh.Positions.Num();
-                TArray<FVector> Verts;
-                Verts.SetNumUninitialized(NumVerts);
-                for (int32 i = 0; i < NumVerts; ++i)
-                    Verts[i] = FVector(Mesh.Positions[i]);
-
-                TArray<int32> Tris;
-                Tris.SetNumUninitialized(Mesh.Indices.Num());
-                for (int32 i = 0; i < Mesh.Indices.Num(); ++i)
-                    Tris[i] = (int32)Mesh.Indices[i];
-
-                PMC->CreateMeshSection_LinearColor(
-                    0, Verts, Tris,
-                    TArray<FVector>(), TArray<FVector2D>(),
-                    TArray<FLinearColor>(), TArray<FProcMeshTangent>(),
-                    true, true);
+                CookCollisionSection(PMC, Mesh);
 
                 ChunkCollisionProxies.Add(Key, PMC);
             }
@@ -2111,6 +2918,130 @@ void UVoxelTerrainComponent::RemoveCollisionForChunk(const FChunkKey& Key)
         ReturnCollisionComponent(PMC);
     }
     ChunkCollisionProxies.Remove(Key);
+    DirtyCollisionChunks.Remove(Key);
+}
+
+// ============================================================
+// 一次碰撞写入（自然加载和编辑两条路径共用）
+// ============================================================
+void UVoxelTerrainComponent::CookCollisionSection(UProceduralMeshComponent* PMC, const FVoxelMeshData& Mesh)
+{
+    if (!IsValid(PMC)) return;
+
+    const int32 NumVerts = Mesh.Positions.Num();
+    const int32 NumIndices = Mesh.Indices.Num();
+
+    // A chunk an edit emptied has no surface left to collide with. Clearing the section is the point:
+    // leaving the old one behind would keep blocking the player where the terrain used to be.
+    if (NumVerts == 0 || NumIndices == 0)
+    {
+        PMC->ClearMeshSection(0);
+        return;
+    }
+
+    // Scratch buffers, kept between calls: a chunk is ~10k vertices and a call per chunk allocates two
+    // arrays. Game thread only (the collision tickers), so no sharing to guard.
+    CollisionScratchVerts.SetNumUninitialized(NumVerts);
+    CollisionScratchTris.SetNumUninitialized(NumIndices);
+
+    const FVector3f* PData = Mesh.Positions.GetData();
+    FVector* VData = CollisionScratchVerts.GetData();
+    for (int32 i = 0; i < NumVerts; ++i)
+    {
+        VData[i] = FVector(PData[i]);
+    }
+
+    FMemory::Memcpy(CollisionScratchTris.GetData(), Mesh.Indices.GetData(), NumIndices * sizeof(int32));
+
+    // bSRGBConversion (the last argument) is irrelevant here - no vertex colours are passed - and the
+    // section is never drawn, only cooked: the proxy that draws this chunk is FVoxelSceneProxy's own.
+    PMC->CreateMeshSection_LinearColor(
+        0, CollisionScratchVerts, CollisionScratchTris,
+        TArray<FVector>(), TArray<FVector2D>(),
+        TArray<FLinearColor>(), TArray<FProcMeshTangent>(),
+        true, true);
+}
+
+// ============================================================
+// 编辑后的碰撞：先记脏，下一帧再 cook
+// ============================================================
+void UVoxelTerrainComponent::MarkCollisionDirty(const FChunkKey& Key)
+{
+    DirtyCollisionChunks.Add(Key);
+}
+
+void UVoxelTerrainComponent::ProcessDirtyCollisionRebuilds()
+{
+    if (DirtyCollisionChunks.Num() == 0) return;
+
+    if (!bGenerateCollision)
+    {
+        DirtyCollisionChunks.Reset();
+        return;
+    }
+
+    // Priority only: the chunks under the pawn have to be right before the next footstep, the ones the
+    // brush reached 20 m away can wait for a later frame.
+    FIntVector PawnChunk(0, 0, 0);
+    bool bHavePawn = false;
+    if (UWorld* World = GetWorld())
+    {
+        if (APlayerController* PC = World->GetFirstPlayerController())
+        {
+            if (APawn* Pawn = PC->GetPawnOrSpectator())
+            {
+                PawnChunk = WorldToBaseChunk(Pawn->GetActorLocation());
+                bHavePawn = true;
+            }
+        }
+    }
+
+    TArray<FChunkKey> Order;
+    Order.Reserve(DirtyCollisionChunks.Num());
+    for (const FChunkKey& K : DirtyCollisionChunks)
+    {
+        Order.Add(K);
+    }
+    if (bHavePawn)
+    {
+        Algo::Sort(Order, [&](const FChunkKey& A, const FChunkKey& B)
+        {
+            const int32 DA = FMath::Max(FMath::Abs(A.X - PawnChunk.X), FMath::Max(FMath::Abs(A.Y - PawnChunk.Y), FMath::Abs(A.Z - PawnChunk.Z)));
+            const int32 DB = FMath::Max(FMath::Abs(B.X - PawnChunk.X), FMath::Max(FMath::Abs(B.Y - PawnChunk.Y), FMath::Abs(B.Z - PawnChunk.Z)));
+            return DA < DB;
+        });
+    }
+
+    const int32 Budget = FMath::Clamp(CollisionRebuildsPerTick, 1, 64);
+    const double StartTime = FPlatformTime::Seconds();
+    constexpr double MaxFrameSeconds = 0.002; // ~2 ms of physics cook per frame, whatever the count says
+
+    int32 Cooked = 0;
+    for (const FChunkKey& Key : Order)
+    {
+        if (Cooked >= Budget && Cooked > 0) break;
+        if (Cooked > 0 && FPlatformTime::Seconds() - StartTime > MaxFrameSeconds) break;
+
+        const TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe>* MeshPtr = ChunkMeshes.Find(Key);
+        TObjectPtr<UProceduralMeshComponent>* ProxyPtr = ChunkCollisionProxies.Find(Key);
+
+        // The chunk was unloaded, or it is outside the collidable box: in both cases there is nothing
+        // here to refresh, and the next ProcessCollisionQueue pass builds it from the current mesh.
+        if (!MeshPtr || !MeshPtr->IsValid() || !ProxyPtr || !IsValid(ProxyPtr->Get()))
+        {
+            DirtyCollisionChunks.Remove(Key);
+            continue;
+        }
+
+        const double CookT0 = FPlatformTime::Seconds();
+        CookCollisionSection(ProxyPtr->Get(), **MeshPtr);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.CollisionNs,
+            (int64)((FPlatformTime::Seconds() - CookT0) * 1e9));
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::EditCounters.CollisionChunks, 1);
+
+        DirtyCollisionChunks.Remove(Key);
+        ++Cooked;
+    }
 }
 
 // ============================================================
@@ -2129,6 +3060,7 @@ void UVoxelTerrainComponent::ClearAllCollisions()
         }
     }
     ChunkCollisionProxies.Empty();
+    DirtyCollisionChunks.Reset();
 
     for (UProceduralMeshComponent* PMC : CollisionComponentPool)
     {
@@ -4022,6 +4954,135 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainStreamRadiusCmd(
             FMath::Max(1, XY), FMath::Max(1, Z), FMath::Max(1, Shell), AppliedMaxLod, RunCount);
     }));
 
+// Console entry: VoxelTerrain.AutoStreamRadius <xyChunks> [zChunks] [shell] [delaySec]
+// The A/B form of VoxelTerrain.StreamRadius: it switches the window that many seconds into the same session.
+// Two separate -game runs are not a comparison here, because an unfocused window is throttled and a second
+// process is not the same machine state; inside one session the only thing that changed between the two
+// halves is the window.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoStreamRadiusCmd(
+    TEXT("VoxelTerrain.AutoStreamRadius"),
+    TEXT("VoxelTerrain.AutoStreamRadius <xyChunks> [zChunks] [shell] [delaySec] [maxLod] : switch every UVoxelTerrainComponent to that streaming window this many seconds from now (maxLod -1 or omitted keeps the current one)."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World || Args.Num() < 1)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoStreamRadius <xyChunks> [zChunks] [shell] [delaySec]"));
+            return;
+        }
+
+        const int32 XY = FCString::Atoi(*Args[0]);
+        const int32 Z = Args.Num() > 1 ? FCString::Atoi(*Args[1]) : 1;
+        const int32 Shell = Args.Num() > 2 ? FCString::Atoi(*Args[2]) : 2;
+        const double Delay = Args.Num() > 3 ? FCString::Atod(*Args[3]) : 30.0;
+        const int32 MaxLod = Args.Num() > 4 ? FMath::Clamp(FCString::Atoi(*Args[4]), 0, VoxelLOD::MaxLOD) : -1;
+
+        int32 RunCount = 0;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            Comp->ScheduleStreamRadius(FPlatformTime::Seconds() + Delay, XY, Z, Shell, MaxLod);
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoStreamRadius: no UVoxelTerrainComponent in the world."));
+        }
+    }));
+
+// Console entry: VoxelTerrain.AlignPolicy [0|1] [delaySec]
+// Which coverage-alignment rule the LOD windows are rounded with (VoxelLOD::CoverageAlignment): mode 0 rounds
+// every level below the outermost to two chunks, mode 1 to the older 2^(MaxLOD-LOD). Both keep a window bound
+// from falling inside a coarser chunk; mode 1 only buys that property by rounding the fine windows far more,
+// which is paid for in resident chunks. With no argument it reports the current mode and what both rules would
+// ask for at the current radii, shell, MaxLOD and camera, so the size difference is visible before anything is
+// measured. With a delay it is the A/B form: one session, one camera path, and only the alignment rule changes.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAlignPolicyCmd(
+    TEXT("VoxelTerrain.AlignPolicy"),
+    TEXT("VoxelTerrain.AlignPolicy [0|1] [delaySec] : 0 = coverage alignment of two chunks per LOD level (default), 1 = the older 2^(MaxLOD-LOD) rounding; no argument reports the current mode and the windows both rules would build, a delay switches it that many seconds into the session so the two can be measured in one run."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        const bool bReportOnly = (Args.Num() < 1);
+        const int32 Mode = bReportOnly ? -1 : ((FCString::Atoi(*Args[0]) != 0) ? 1 : 0);
+        const double Delay = Args.Num() > 1 ? FCString::Atod(*Args[1]) : 0.0;
+
+        int32 RunCount = 0;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            if (Mode >= 0)
+            {
+                if (Delay > 0.0)
+                {
+                    Comp->ScheduleCoverageAlign(FPlatformTime::Seconds() + Delay, Mode);
+                }
+                else
+                {
+                    const int32 OldMode = Comp->CoverageAlignMode;
+                    Comp->CoverageAlignMode = Mode;
+                    UE_LOG(LogVoxelTerrain, Display,
+                        TEXT("VoxelTerrain.AlignPolicy: coverage alignment mode %d (was %d); the next streaming tick rebuilds the LOD windows with it."),
+                        Mode, OldMode);
+                }
+            }
+
+            Comp->LogCoverageAlignment();
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AlignPolicy: no UVoxelTerrainComponent in the world."));
+        }
+    }));
+
+// Console entry: VoxelTerrain.ProbeAt [x y z]
+// Answers "is the terrain missing, or is the camera buried?". A chunk mesh is only the solid/air boundary,
+// so a camera inside solid rock renders millions of triangles that all face away from it and the screen reads
+// as empty. With no arguments the probe runs at the pawn, which is also what AutoMoveView prints after every
+// teleport.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainProbeAtCmd(
+    TEXT("VoxelTerrain.ProbeAt"),
+    TEXT("VoxelTerrain.ProbeAt [x y z] : report whether that world position (default: the pawn) is inside solid voxels, and where the column's terrain surface is."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        FVector At = FVector::ZeroVector;
+        if (Args.Num() >= 3)
+        {
+            At = FVector(FCString::Atod(*Args[0]), FCString::Atod(*Args[1]), FCString::Atod(*Args[2]));
+        }
+        else
+        {
+            APlayerController* PC = World->GetFirstPlayerController();
+            APawn* Pawn = PC ? PC->GetPawnOrSpectator() : nullptr;
+            if (!Pawn)
+            {
+                UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.ProbeAt <x y z>, or give the pawn a position."));
+                return;
+            }
+            At = Pawn->GetActorLocation();
+        }
+
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            Comp->ProbeVoxelAt(At);
+            return;
+        }
+
+        UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.ProbeAt: no UVoxelTerrainComponent in the world."));
+    }));
+
 // Console entry: VoxelTerrain.MemoryStats
 // The numbers to read before touching any streaming radius: what the terrain holds, what the system can
 // still hand out, and at which cut level the guard is currently streaming.
@@ -4641,17 +5702,21 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoNormalCheckCmd(
 	}));
 
 	// ---------------------------------------------------------------------------
-	// VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delaySeconds] [repeat] [stepSeconds]
+	// VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delaySeconds] [repeat] [stepSeconds] [sweep]
 	//
 	// Queues moves of the view target that StreamTick applies on the game thread. The watertight
 	// and overlap verdicts are usually taken on a settled world; the failures that were hard to
 	// find all happened while the camera was travelling, when a chunk is kept by the unload slack
 	// on one side and dropped by the coverage rule on the other. Repeating the move tests several
 	// crossings of a chunk boundary in one run.
+	//
+	// sweep defaults to 1, which is a real move and therefore a blocked one: a downward move stops
+	// at the surface and the run silently measures a camera that never moved. sweep 0 teleports, so
+	// a descent through the terrain can actually be measured.
 	// ---------------------------------------------------------------------------
 	static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoMoveViewCmd(
 		TEXT("VoxelTerrain.AutoMoveView"),
-		TEXT("VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delaySeconds] [repeat] [stepSeconds] : queue moves of the view target so streaming is measured while the camera travels."),
+		TEXT("VoxelTerrain.AutoMoveView <dx> <dy> [dz] [delaySeconds] [repeat] [stepSeconds] [sweep] [keepInAir] : queue moves of the view target so streaming is measured while the camera travels. keepInAir (default 1) stops the sequence before the view target ends up inside solid rock."),
 		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 		{
 			if (!World) return;
@@ -4661,8 +5726,10 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoNormalCheckCmd(
 				Args.Num() > 1 ? FCString::Atof(*Args[1]) : 1000.0f,
 				Args.Num() > 2 ? FCString::Atof(*Args[2]) : 0.0f);
 			const double Delay = Args.Num() > 3 ? FMath::Max(0.0, FCString::Atod(*Args[3])) : 0.0;
-			const int32 Repeat = Args.Num() > 4 ? FMath::Clamp(FCString::Atoi(*Args[4]), 1, 32) : 1;
+			const int32 Repeat = Args.Num() > 4 ? FMath::Clamp(FCString::Atoi(*Args[4]), 1, 256) : 1;
 			const double Step = Args.Num() > 5 ? FMath::Max(0.5, FCString::Atod(*Args[5])) : 3.0;
+			const bool bSweep = Args.Num() > 6 ? (FCString::Atoi(*Args[6]) != 0) : true;
+			const bool bKeepInAir = Args.Num() > 7 ? (FCString::Atoi(*Args[7]) != 0) : true;
 
 			int32 RunCount = 0;
 			const double Now = FPlatformTime::Seconds();
@@ -4673,7 +5740,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoNormalCheckCmd(
 				++RunCount;
 				for (int32 r = 0; r < Repeat; ++r)
 				{
-					(*It)->AddPendingViewMove(Now + Delay + (double)r * Step, Offset);
+					(*It)->AddPendingViewMove(Now + Delay + (double)r * Step, Offset, bSweep, bKeepInAir);
 				}
 			}
 
@@ -4701,7 +5768,7 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoNormalCheckCmd(
 	// ---------------------------------------------------------------------------
 	static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainBenchEditCmd(
 		TEXT("VoxelTerrain.BenchEdit"),
-		TEXT("VoxelTerrain.BenchEdit [radiusWorldUnits] [iterations] [delaySeconds] : carve and fill a sphere brush near the view target and report where the partial re-mesh time goes. With a delay the measurement runs that many seconds later, once the world has streamed in."),
+		TEXT("VoxelTerrain.BenchEdit [radiusWorldUnits] [iterations] [delaySeconds] [spread] : carve and fill a sphere brush near the view target and report where the partial re-mesh time goes. With a delay the measurement runs that many seconds later, once the world has streamed in. spread 1 edits one pair per streaming tick instead of one synchronous burst, which is the rate a held mouse button edits at, and leaves the frame rate to the StreamDiag windows."),
 		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 		{
 			if (!World) return;
@@ -4709,11 +5776,29 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoNormalCheckCmd(
 			const float Radius = Args.Num() > 0 ? FMath::Clamp(FCString::Atof(*Args[0]), 50.0f, 2000.0f) : 300.0f;
 			const int32 Iterations = Args.Num() > 1 ? FMath::Clamp(FCString::Atoi(*Args[1]), 1, 64) : 8;
 			const float Delay = Args.Num() > 2 ? FMath::Max(0.0f, FCString::Atof(*Args[2])) : 0.0f;
+			const int32 Spread = Args.Num() > 3 ? FCString::Atoi(*Args[3]) : 0;
 
 			for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
 			{
 				if (!IsValid(*It) || (*It)->GetWorld() != World) continue;
 				UVoxelTerrainComponent* Comp = *It;
+
+				if (Spread != 0)
+				{
+					// Same spot the burst benchmark would use: under the view target.
+					FVector Centre = FVector::ZeroVector;
+					if (APlayerController* PC = World->GetFirstPlayerController())
+					{
+						if (APawn* Pawn = PC->GetPawnOrSpectator())
+						{
+							Centre = Pawn->GetActorLocation();
+						}
+						}
+					Centre.Z -= 150.0f;
+
+					Comp->ScheduleBenchEditSpread(FPlatformTime::Seconds() + (double)FMath::Max(1.0f, Delay), Radius, Iterations, Centre);
+					return;
+				}
 
 				if (Delay > 0.0f)
 				{
@@ -4727,6 +5812,61 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoNormalCheckCmd(
 
 			UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.BenchEdit: no UVoxelTerrainComponent in the world."));
 		}));
+
+// ---------------------------------------------------------------------------
+// VoxelTerrain.EditStats [reset]
+//
+// Prints the editing split measured since the last report (or since the level loaded): what one
+// ApplyEdit costs in voxels, chunk re-mesh, bounds, the render copy, the physics section and the
+// coarse shells it invalidated. With `reset` the counters are cleared instead.
+// ---------------------------------------------------------------------------
+static FAutoConsoleCommand GVoxelTerrainEditStatsCmd(
+	TEXT("VoxelTerrain.EditStats"),
+	TEXT("VoxelTerrain.EditStats [reset] : print (or clear) the per-edit cost split."),
+	FConsoleCommandDelegate::CreateLambda([]()
+	{
+		VoxelChunkTiming::ReportEdits();
+	}));
+
+static FAutoConsoleCommand GVoxelTerrainEditStatsResetCmd(
+	TEXT("VoxelTerrain.EditStats.Reset"),
+	TEXT("VoxelTerrain.EditStats.Reset : clear the per-edit cost counters."),
+	FConsoleCommandDelegate::CreateLambda([]()
+	{
+		VoxelChunkTiming::ResetEditCounters();
+	}));
+
+// ---------------------------------------------------------------------------
+// VoxelTerrain.CollisionRebuildsPerTick [n]
+//
+// How many chunks an edit burst is allowed to re-cook collision for per frame. 1-2 is the smoothest
+// (the cook is spread over more frames), a number as large as the chunks one edit touches (~9) is the
+// old behaviour: everything cooked inside the click frame. Set it while holding a mouse button and
+// watch which side of the trade the frame time is on.
+// ---------------------------------------------------------------------------
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainCollisionRebuildsCmd(
+	TEXT("VoxelTerrain.CollisionRebuildsPerTick"),
+	TEXT("VoxelTerrain.CollisionRebuildsPerTick [n] : how many edited chunks are re-cooked for collision per frame (1-64). Without an argument, reports the current value."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		const int32 Value = Args.Num() > 0 ? FMath::Clamp(FCString::Atoi(*Args[0]), 1, 64) : 0;
+
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			if (!IsValid(Comp) || Comp->IsTemplate()) continue;
+			if (World && Comp->GetWorld() != World) continue;
+
+			if (Value > 0)
+			{
+				Comp->CollisionRebuildsPerTick = Value;
+			}
+
+			UE_LOG(LogVoxelTerrain, Display,
+				TEXT("VoxelTerrain.CollisionRebuildsPerTick: %d chunk(s) per frame, %d chunk(s) waiting for a cook."),
+				Comp->CollisionRebuildsPerTick, Comp->GetDirtyCollisionChunkCount());
+		}
+	}));
 
 static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoDumpPatchCmd(
 	TEXT("VoxelTerrain.AutoDumpPatch"),

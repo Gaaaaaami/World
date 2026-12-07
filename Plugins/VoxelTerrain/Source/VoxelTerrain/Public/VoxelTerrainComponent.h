@@ -154,13 +154,37 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     TObjectPtr<UMaterialInterface> TerrainMaterial;
 
-    /** Load radius along X/Y, expressed in LOD0 chunks (square footprint around the pawn). */
+    /**
+     * Load radius along X/Y, expressed in LOD0 chunks (square footprint around the pawn).
+     *
+     * 4, not the 8 the first LOD builds used. An LOD0 chunk is 64 m of 1 m voxels, so a radius of 8 is
+     * 512-768 m of full detail - far past what the eye resolves, and it was the single biggest term in the
+     * draw volume. Measured on the shipped map, `-game`, with the surface window settled and then with the
+     * camera moved to -470 m:
+     *   8 2 2 : 5 324 resident chunks, 14.12 M triangles at the surface / 17.30 M at -470 m, 124-127 fps and 108-109 fps
+     *   4 1 2 : 2 004 resident chunks,  6.19 M triangles at the surface /  8.69 M at -470 m, 148-149 fps and 156-158 fps
+     *   4 1 3 : 3 240 resident chunks, 12.05 M triangles at the surface / 14.89 M at -470 m, 140-144 fps and 128-129 fps
+     * The area outside the LOD0 window is not lost, it is covered by LOD1/LOD2, which cost about a quarter of
+     * the triangles per unit of terrain surface (an LOD-L chunk is 2^L times wider and 2^L times coarser, so
+     * a chunk with geometry costs about the same at every LOD - `Terrain draw volume by LOD` prints it).
+     * What 4 1 2 gives up is outer view distance along X/Y: 1 280 m instead of 1 536 m. Put the old reach back
+     * with `LODShellChunks` 3 (`4 1 3` above) - that row also shows why `LODShellChunks` is the expensive knob:
+     * every coarser shell grows by it, and a coarse chunk with geometry is ~10 K triangles. Watertight in all
+     * three configurations (`AutoSelfTest`). Runtime switch for A/B: `VoxelTerrain.StreamRadius <xy> <z> <shell>`.
+     */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "LOD0 Radius XY (Chunks)"))
-    int32 LOD0RadiusChunksXY = 8;
+    int32 LOD0RadiusChunksXY = 4;
 
-    /** Load radius along Z, expressed in LOD0 chunks (vertical slab around the pawn). */
+    /**
+     * Load radius along Z, expressed in LOD0 chunks (vertical slab around the pawn).
+     *
+     * 1: the LOD0 slab is one chunk above and below the camera chunk, and everything deeper or higher is
+     * covered by the coarser windows. This is the change that fixes the frame rate drop when the camera goes
+     * down - underground a fine window is surrounded by terrain on every side, and the old 2-chunk slab put
+     * the most expensive chunks exactly where the draw volume was worst.
+     */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "LOD0 Radius Z (Chunks)"))
-    int32 LOD0RadiusChunksZ = 2;
+    int32 LOD0RadiusChunksZ = 1;
 
     /** Grace period (seconds) a chunk must stay outside the unload radius before it is evicted. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
@@ -179,6 +203,15 @@ public:
     /** Extra thickness added to every LOD shell, in that shell's own chunk units. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|LOD", meta = (DisplayName = "LOD Shell Thickness", ClampMin = "1", ClampMax = "8"))
     int32 LODShellChunks = 2;
+
+    /**
+     * Which coverage-alignment rule the LOD windows are rounded with: 0 = two chunks per level
+     * (VoxelLOD::CoverageAlignment), 1 = the older 2^(MaxLOD-LOD) rounding. Both keep a window bound
+     * from falling inside a coarser chunk; mode 1 only does it by rounding the fine windows far more,
+     * which costs resident chunks. Not a tuning knob - it exists so a window policy can be measured
+     * against the rule it replaces (`VoxelTerrain.AlignPolicy 1`).
+     */
+    int32 CoverageAlignMode = 0;
 
     /**
      * Streaming memory governor.
@@ -234,6 +267,12 @@ public:
      * grid, a mesh being built and the shared voxel grids of the finer chunks it is matching seams
      * against, so an unbounded dispatch queue is a transient memory spike on top of the resident set
      * - and a thread pool that is already busy makes that queue grow.
+     *
+     * This is also the number that decides how fast a cold terrain loads: each streaming tick (0.16 s)
+     * dispatches whatever this queue can still hold, so the cap is both the memory ceiling and the
+     * throughput valve - a saturated pool throttles itself back to zero headroom. The cap, not a
+     * per-tick count, is what the load time is measured against: 64 feeds eight cores on an 8-core
+     * machine; a machine with more cores needs a bigger cap to fill them.
      */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (DisplayName = "Max Concurrent Chunk Requests", ClampMin = "1"))
     int32 MaxConcurrentChunkRequests = 64;
@@ -245,6 +284,24 @@ public:
     /** Half-extent (in chunks) of the box kept collidable around the pawn. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Collision")
     FIntVector CollisionRadius = FIntVector(1, 1, 1);
+
+    /**
+     * How many chunks an edit is allowed to re-cook collision for in one streaming tick.
+     *
+     * Rebuilding a chunk's ProceduralMesh section (and with it its physics body) is the single most
+     * expensive part of an edit - measured ~1.0 ms per re-meshed chunk, more than the re-meshing itself.
+     * Doing it inside ApplyEdit() means a burst of clicks pays for every touched chunk back to back in a
+     * single frame (16 bench edits cost ~31 ms of game thread there, one 75 ms frame in the CSV profiler).
+     * Edits therefore only mark the chunks they touched as dirty, and the streaming tick re-cooks this many
+     * of them per tick, which spreads the same work over a few frames instead of stacking it into one.
+     * Raise it towards the number of chunks one edit can touch (~9 at a 3 m brush) to get the old
+     * same-frame behaviour back; VoxelTerrain.CollisionRebuildsPerTick changes it at runtime.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Collision", meta = (DisplayName = "Collision Rebuilds Per Tick", ClampMin = "1", ClampMax = "64"))
+    int32 CollisionRebuildsPerTick = 3;
+
+    /** How many edited chunks are waiting for their collision section to be re-cooked. */
+    int32 GetDirtyCollisionChunkCount() const { return DirtyCollisionChunks.Num(); }
 
     /**
      * Stamps a sphere brush into the terrain.
@@ -291,8 +348,12 @@ public:
      * NOT by per-frame tick. Each call:
      *   1. Flushes chunks that finished generating while the scene proxy was still null.
      *   2. Gathers every not-yet-requested chunk inside LOD0RadiusChunksXY / LOD0RadiusChunksZ
-     *      around the local pawn, sorts them by distance, and dispatches up to
-     *      MaxRequestsPerTick async generation tasks (budget scales with pawn speed).
+     *      around the local pawn, sorts them by distance, and dispatches chunk generation tasks:
+     *      each LOD gets whatever the in-flight queue can still hold, less a reservation for the
+     *      coarser shells, with a per-LOD floor that scales with pawn speed. A chunk whose finer
+     *      neighbours are not finished yet is left for the next tick, so a coarse chunk is only ever
+     *      meshed against the geometry its seam has to match. When the memory guard is on, nothing
+     *      is dispatched at any LOD.
      *   3. Evicts chunks that left the unload radius (load radius + 1) and have been idle
      *      longer than UnloadDelay, releasing their voxel cache, collision proxy and
      *      render-thread resources.
@@ -379,7 +440,7 @@ public:
     bool BuildChunkMeshJob(const FChunkKey& Key, FChunkMeshJob& OutJob) const;
 
     /** Re-requests every loaded LOD > 0 chunk whose transition mask has since changed. */
-    void RebuildChunksWithChangedTransitionMask();
+    int32 RebuildChunksWithChangedTransitionMask();
 
     /** Transition mask a chunk would get from the currently resident voxel cache. */
     uint8 TransitionMaskFor(const FChunkKey& Key) const;
@@ -399,6 +460,19 @@ public:
         int64 VoxelBytes = 0;
         int64 MeshBytes = 0;
         int64 TotalBytes = 0;
+
+        // Draw volume, counted here because this already walks ChunkMeshes for the byte total. Frame rate
+        // in this project is limited by how much geometry the resident set puts on the GPU, so a fps number
+        // is only interpretable next to a triangle number: the same 5324 chunks are 0 triangles in the sky
+        // and ~20 M triangles under the surface.
+        int32 ChunksWithGeometry = 0;
+        int64 ResidentTriangles = 0;
+        // The same numbers split by LOD. Shrinking the LOD0 window moves area to LOD1/LOD2, and whether that
+        // was a win is decided by where the triangles ended up: a chunk with geometry costs roughly the same
+        // at every LOD (an LOD-L chunk is 2^L times wider and 2^L times coarser), so the only thing that
+        // changes the total is how much terrain surface is covered by which LOD.
+        int32 ChunksWithGeometryByLOD[VoxelLOD::MaxLOD + 1] = {0};
+        int64 ResidentTrianglesByLOD[VoxelLOD::MaxLOD + 1] = {0};
     };
 
     /**
@@ -452,6 +526,16 @@ public:
      * chunk's own LOD. Used to skip work for chunks the governor has already decided to reclaim.
      */
     bool IsInStreamingWindow(const FChunkKey& Key) const;
+
+    /**
+     * The coverage windows of one configuration, in absolute chunk indices: BuildLODWindows from the radii,
+     * re-anchored on the view position, then AlignWindowForCoverage. StreamTick builds them every tick and
+     * the AlignPolicy diagnostic builds them the same way, so what a diagnostic prints is what the streaming
+     * pass would actually use - the two cannot drift apart.
+     */
+    TArray<VoxelLOD::FLODWindow> BuildCoverageWindows(
+        int32 RadiusXY, int32 RadiusZ, int32 Shell, int32 MaxLod,
+        const FVector& ViewWorldPos, int32 AlignMode) const;
 
     /**
      * Drops and re-requests every resident chunk mesh. Debug entry for a change that only
@@ -554,7 +638,7 @@ public:
      * stops mattering. A run started from a command line has no way to move a camera, so this is how
      * the travelling case gets measured. See VoxelTerrain.AutoMoveView.
      */
-    void AddPendingViewMove(double DueTime, const FVector& Offset);
+    void AddPendingViewMove(double DueTime, const FVector& Offset, bool bSweep = true, bool bKeepInAir = true);
 
     /**
      * Debug: measure what one edit really costs. Carves and fills a sphere brush next to the view target
@@ -567,6 +651,9 @@ public:
      *  world that has actually streamed in instead of at startup, when nothing is resident yet. */
     void ScheduleBenchEdit(double DueTime, float RadiusWorldUnits, int32 Iterations);
 
+    /** Queue a spread editing benchmark: one edit pair per streaming tick, centred on Centre. */
+    void ScheduleBenchEditSpread(double DueTime, float RadiusWorldUnits, int32 Pairs, const FVector& Centre);
+
     /**
      * Debug: end the session at DueTime.
      *
@@ -576,6 +663,43 @@ public:
      * line; see VoxelTerrain.AutoQuit.
      */
     void ScheduleQuit(double DueTime);
+
+    /**
+     * Switch the streaming window at a due time (VoxelTerrain.AutoStreamRadius). The point is an A/B in one
+     * process: two window configurations measured in the same session, in the same window and focus state,
+     * which is the only comparison this project can trust - an unfocused window is throttled, and a second
+     * -game process is not the same machine state.
+     */
+    void ScheduleStreamRadius(double DueTime, int32 XY, int32 Z, int32 Shell, int32 MaxLod = -1);
+
+    /**
+     * Switch the coverage-alignment rule the LOD windows are rounded with, now or at a due time
+     * (VoxelTerrain.AlignPolicy). Same reason as ScheduleStreamRadius: the two rules are only comparable
+     * inside one session, and the switch costs nothing but the window bounds, so both halves run on the
+     * same world, the same camera path and the same focus state.
+     */
+    void ScheduleCoverageAlign(double DueTime, int32 Mode);
+
+    /**
+     * Debug: log what each alignment policy would ask for with the current radii, shell, MaxLOD and camera
+     * - the window bounds and the chunk slots per LOD under mode 0 and mode 1 - before either is measured
+     * (VoxelTerrain.AlignPolicy with no argument).
+     */
+    void LogCoverageAlignment() const;
+
+    /**
+     * What is actually at a world position: is the chunk resident, what does its voxel cache say, and how far
+     * the column's terrain surface is from that position (VoxelTerrain.ProbeAt).
+     *
+     * A mesh only exists at solid/air boundaries, so "the screen is empty" has two very different meanings -
+     * the camera sitting in open air with nothing streamed around it, or the camera sitting inside solid rock,
+     * where every surface around it faces the wrong way and is back-face culled. This is what tells them apart.
+     */
+    FString DescribeVoxelAt(const FVector& WorldPos) const;
+    void ProbeVoxelAt(const FVector& WorldPos);
+
+    /** True when the LOD0 voxel cache says that position is inside ground (false when that chunk is not resident). */
+    bool IsPositionInsideSolid(const FVector& WorldPos) const;
 
     /** Debug: when true, StreamTick runs the watertight self-test on a timer. */
     UPROPERTY(EditAnywhere, Category = "Voxel|Debug")
@@ -617,8 +741,31 @@ public:
     float BenchEditRadius = 300.f;
     int32 BenchEditIterations = 0;
 
+    /**
+     * Spread bench edit queued by VoxelTerrain.BenchEdit ... <spread>: one edit pair per streaming tick
+     * (~6 Hz, i.e. how fast a held mouse button edits) instead of one synchronous burst, so the frame
+     * rate while the player is editing can be measured instead of argued about.
+     */
+    double BenchSpreadDueTime = -1.0;
+    double BenchSpreadStartSeconds = 0.0;
+    float BenchSpreadRadius = 300.f;
+    int32 BenchSpreadLeft = 0;
+    int32 BenchSpreadIndex = 0;
+    FVector BenchSpreadCentre = FVector::ZeroVector;
+
     /** Exit queued by VoxelTerrain.AutoQuit; negative due time means none queued. */
     double QuitDueTime = -1.0;
+
+    // Pending VoxelTerrain.AutoStreamRadius switch, applied by the streaming tick.
+    double StreamRadiusDueTime = -1.0;
+    int32 PendingRadiusXY = -1;
+    int32 PendingRadiusZ = -1;
+    int32 PendingShell = -1;
+    int32 PendingMaxLod = -1;
+
+    /** Pending VoxelTerrain.AlignPolicy switch, applied by the streaming tick; negative due time means none. */
+    double AlignPolicyDueTime = -1.0;
+    int32 PendingAlignMode = -1;
 
     /** Windows the streaming pass last built; diagnostics use them to ask the same questions. */
     TArray<VoxelLOD::FLODWindow> CachedWindows;
@@ -649,6 +796,21 @@ public:
     {
         double DueTime = 0.0;
         FVector Offset = FVector::ZeroVector;
+
+        /**
+         * Sweep = a real move, which is what a player does, and which is therefore blocked: walking down
+         * out of the sky stops at the surface and a "descend through the ground" run silently measures a
+         * camera that never moved. Sweep 0 teleports instead, so a downward traverse can actually be measured.
+         */
+        bool bSweep = true;
+
+        /**
+         * Stop the sequence before the view target ends up inside solid rock. A chunk mesh only exists at the
+         * solid/air boundary, so a camera buried in ground sees surfaces that all face away from it: the screen
+         * reads as "no terrain", while the renderer still submits every chunk around it. Teleport runs that are
+         * meant to measure the look of a travelling camera therefore stop at the surface.
+         */
+        bool bKeepInAir = true;
     };
 
     /** View moves queued by VoxelTerrain.AutoMoveView. */
@@ -667,6 +829,9 @@ public:
     /** Handle of the ~0.33s core ticker that drives ProcessCollisionQueue(). */
     FTSTicker::FDelegateHandle CollisionTickHandle;
 
+    /** Handle of the per-frame core ticker that drains DirtyCollisionChunks (see ProcessDirtyCollisionRebuilds). */
+    FTSTicker::FDelegateHandle CollisionDirtyTickHandle;
+
     // ==================== Collision system ====================
 public:
     /** Pre-allocates PoolSize hidden ProceduralMeshComponents and registers them (collision disabled until acquired). */
@@ -683,13 +848,38 @@ private:
      * Collision heartbeat, driven by a ~0.33s core ticker.
      *
      * Releases proxies that fell outside CollisionRadius, then creates proxies for every
-     * resident chunk inside the radius. Editing does NOT go through here: ApplyEdit()
-     * rebuilds the touched collision sections synchronously.
+     * resident chunk inside the radius. Editing does not re-cook here either: ApplyEdit() marks the
+     * chunks it touched dirty and ProcessDirtyCollisionRebuilds() re-cooks them a few per frame,
+     * which is why an edited chunk is collidable a frame or two after the click rather than inside it.
      */
     void ProcessCollisionQueue();
 
     /** Releases the collision proxy of one chunk back into the pool, if any. */
     void RemoveCollisionForChunk(const FChunkKey& Key);
+
+    /**
+     * Write a chunk mesh into a collision component's section 0 (the one place the CPU mesh becomes
+     * physics). Shared by the natural streaming path and the edit path so the two cannot drift apart.
+     * An empty mesh clears the section instead of leaving the previous one behind.
+     */
+    void CookCollisionSection(UProceduralMeshComponent* PMC, const FVoxelMeshData& Mesh);
+
+    /** Remember that a chunk's collision section no longer matches its mesh. Called from ApplyEdit(). */
+    void MarkCollisionDirty(const FChunkKey& Key);
+
+    /**
+     * Re-cook up to CollisionRebuildsPerTick of the chunks ApplyEdit() marked dirty, nearest the pawn
+     * first, and stop early if the work passes ~2 ms. Runs from a per-frame core ticker, so an edit
+     * burst is spread over a few frames instead of stacking every physics cook into the click frame.
+     */
+    void ProcessDirtyCollisionRebuilds();
+
+    /** Chunks whose collision section is stale because an edit changed their mesh. */
+    TSet<FChunkKey> DirtyCollisionChunks;
+
+    /** Scratch buffers for CookCollisionSection (game thread only, kept between calls). */
+    TArray<FVector> CollisionScratchVerts;
+    TArray<int32> CollisionScratchTris;
 
     /** Destroys every active collision proxy and every pooled component. Called from EndPlay(). */
     void ClearAllCollisions();
