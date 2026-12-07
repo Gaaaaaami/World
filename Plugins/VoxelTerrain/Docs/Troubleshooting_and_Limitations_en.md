@@ -96,6 +96,9 @@ This is draw volume, not streaming, and it is measurable in the log (§7 of Arch
   under the shipped rule the same windows are smaller (Architecture §7 has both, including the deep-view half:
   `8 2 2` at -1 600 m is 5 324 resident / 14.81 M triangles / 123.5-124.0 fps under mode 1 and 4 225 resident /
   13.48 M triangles / 124.6-125.8 fps under mode 0, and `4 1 2` there is 1 850 / 10.73 M / 124.6-125.8).
+  The shipped window on the current build measures 1 850 resident / 751 with geometry / 6.81 M triangles at
+  **150.1-152.5 fps** walking at the surface, 124.5-125.1 fps settled at -1 600 m and 195.5-197.8 fps settled at
+  -2 400 m (`World_covfix_surface.log`, `World_covfix_412.log`, `World_covfix_deep2400.log`; Architecture §7).
 * What does not help, measured on this map: `r.HZBOcclusion 1` (124.5-124.7 fps, and
   `DrawCall/BeginOcclusionTests` stays 0.00), `r.AmbientOcclusion.Compute 0` (125.1-125.2 fps), and trying to
   keep the view distance by raising `LODShellChunks` (`4 1 4` measured 33.46 M resident triangles and 101 fps,

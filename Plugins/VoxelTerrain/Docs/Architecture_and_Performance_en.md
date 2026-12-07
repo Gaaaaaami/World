@@ -484,8 +484,25 @@ surface (`VoxelTerrain.AutoMoveView 3000 0 0 5 30 0.6 0 1`):
 
 | window | resident chunks | with geometry | resident triangles | `StreamDiag` fps |
 |---|---|---|---|---|
-| `4 1 2`, the shipped default | 2 004 | 808 | 7.34 M | **145-147** |
+| `4 1 2`, the shipped default | 1 850 | 751 | 6.81 M | **150.1-152.5** |
 | `8 2 2`, the old default | 5 324 | 1 752 | 15.84 M | 120-121 |
+
+(The shipped-default row is the current build with the shipped alignment, `World_covfix_surface.log`, a sideways
+surface walk `AutoMoveView 1200 600 0 12 20 4`; the same window measured 2 004 / 808 / 7.34 M / 145-147 fps under
+`AlignPolicy 1`, the older rounding. The `8 2 2` row predates the alignment change and still reproduces with
+`AlignPolicy 1`.)
+
+The shipped window at depth, same build, settled `StreamDiag fps` windows after the movement stops: -1 600 m
+(`AutoMoveView 0 0 -1600 6 100 0.5 0 0`, `World_covfix_412.log`) is 1 850 resident / 1 146 with geometry /
+10.73 M triangles at **124.5-125.1 fps**, and -2 400 m (`AutoMoveView 0 0 -2400 6 100 0.5 0 0`,
+`World_covfix_deep2400.log`) is 1 850 resident / 1 047 with geometry / 9.71 M triangles at **195.5-197.8 fps**.
+Both are settled, both report 0 unfilled window cells and both pass `AutoSelfTest 2 2 10 64` WATERTIGHT at LOD0 /
+LOD≤1 / LOD≤2. The two depths differ far more than their triangle counts do, because the draw volume is what the
+view actually sees: -1 600 m ends inside a large open chamber, -2 400 m ends where the surrounding rock hides most
+of the window. Compare the old default for the same kind of view: `8 2 2` at -470 m read 17.3-18.0 M triangles and
+104-110 fps earlier in this section, so the shipped window is the same view class at roughly +20 % to +80 % frames.
+(`AutoSelfTest` itself is a heavy diagnostic: the same run's fps drops to 77.7 and 2.8 in the two 5 s windows where
+its edge tables are allocated. Those windows are the tool, not the terrain.)
 
 Half the resident chunks and half the triangles for +21 % frame rate, in the same session. `4 1 3` (3 240
 resident, 1 596 with geometry, 14.89 M triangles, 128-129 fps in its own session, 128 fps against that session's

@@ -45,6 +45,19 @@ mode 0 = 4 225 常驻 / 13.48 M / 439 + 404 + 529（LOD2 完全相同：mode 0 �
 卸载扫描 0.08-0.09 ms/tick、churn 0），`GameThreadTime` 两半都是 2.87 ms：帧时间一对一地跟着 GPUTime 与提交数走。
 内存（`ab_shell1` / maxlod3）：commit 4.23 GiB、峰值 4.69 GiB、headroom 2.9 GiB——不是内存问题。
 
+**出厂窗口在当前构建上的实测（就是应该报给用户的数字）**：
+
+| 视角 | 常驻 | 有几何 | 常驻三角形 | 静止 fps |
+|---|---|---|---|---|
+| 地表左右行走（`AutoMoveView 1200 600 0 12 20 4`，`World_covfix_surface.log`） | 1 850 | 751 | 6.81 M | **150.1-152.5** |
+| -1 600 m 静止（`World_covfix_412.log`） | 1 850 | 1 146 | 10.73 M | **124.5-125.1** |
+| -2 400 m 静止（`World_covfix_deep2400.log`） | 1 850 | 1 047 | 9.71 M | **195.5-197.8** |
+
+对比旧默认值 `8 2 2` 在 -470 m 的 17.3-18.0 M / 104-110 fps：同一类视角 +20 % 到 +80 % 帧。两个深度三角形只差
+10 % 而帧数差很多，因为 -1 600 m 结束在一个大空腔里（四周都看得见），-2 400 m 周围岩石把窗口大部分藏起来了。
+两个深度都 0 个未填满窗口格、`AutoSelfTest`（maxLod 2、detail 2、quantum 64）LOD0 / LOD≤1 / LOD≤2 全 WATERTIGHT。
+（`AutoSelfTest` 自己建边表的那两个 5 秒窗口里帧数读到 77.7 与 2.8——那是诊断工具，不是地形。）
+
 **但 watertight 自测在地下失败**：`4 1 1 2` 在 -1 600 m 留下 9 个 LOD2 未填满窗口格（mode 0，`ab_shell1.log`）
 或 15 个（mode 1，`ab_shell1_oldalign.log`，141 格里常驻 126），`requested=0`，LOD2 常驻在移动停止 50 秒后仍冻结
 在 224 格里的 215 → `AutoSelfTest` 读成 `RESULT BROKEN (STREAMING NOT SETTLED)`，裂缝 2 310 / 811 条，第一条问题边

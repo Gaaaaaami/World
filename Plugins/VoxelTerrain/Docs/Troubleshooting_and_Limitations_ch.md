@@ -86,6 +86,9 @@ LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同�
   在出厂规则下同样的窗口更小（架构篇 §7 两套都有，也包括地下那一半：-1 600 m 处 `8 2 2` 在旧规则下是
   常驻 5 324 区块 / 14.81 M 三角形 / 123.5-124.0 fps，在新规则下是 4 225 常驻 / 13.48 M 三角形 /
   124.6-125.8 fps；那里 `4 1 2` 是 1 850 常驻 / 10.73 M 三角形 / 124.6-125.8 fps）。
+  当前构建上的出厂窗口实测：地表左右行走 1 850 常驻 / 751 有几何 / 6.81 M 三角形，**150.1-152.5 fps**；
+  -1 600 m 静止 124.5-125.1 fps；-2 400 m 静止 195.5-197.8 fps（`World_covfix_surface.log`、
+  `World_covfix_412.log`、`World_covfix_deep2400.log`；架构篇 §7）。
 * 实测无效的：`r.HZBOcclusion 1`（124.5-124.7 fps，且 `DrawCall/BeginOcclusionTests` 始终是 0.00）、
   `r.AmbientOcclusion.Compute 0`（125.1-125.2 fps），以及靠抬高 `LODShellChunks` 保住视距（`4 1 4` 实测
   33.46 M 常驻三角形、101 fps，比默认更差）。拆掉深度预通道也没有用：用 `-cvarsini=` 传一个
