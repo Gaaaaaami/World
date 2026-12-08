@@ -14,6 +14,14 @@ struct FVoxelMeshData
     // World-space bounds already computed on the worker thread; the game thread only merges them
     FBox              Bounds = FBox(ForceInit);
 
+    /**
+     * Which VoxelTerrain.NormalSource produced this mesh (see EVoxelNormalSource). Set by whoever meshes
+     * the chunk, never guessed afterwards. A normal source can only be changed together with a re-mesh, so
+     * a resident set that mixes sources is a half-migrated set - and a seam measurement on such a mix says
+     * something about the migration, not about the mesher. This is how a report can tell the two apart.
+     */
+    uint8 NormalSourceUsed = 0;
+
     void Reset()
     {
         Positions.Reset();
@@ -23,6 +31,7 @@ struct FVoxelMeshData
         Indices.Reset();
         //SurfaceHeights.Reset();
         Bounds.Init();
+        NormalSourceUsed = 0;
     }
 
     int32 NumTriangles() const { return Indices.Num() / 3; }

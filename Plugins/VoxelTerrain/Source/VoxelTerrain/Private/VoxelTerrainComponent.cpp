@@ -1,4 +1,4 @@
-﻿// Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
+// Copyright 2026 GlimmerWorks Studio. All Rights Reserved.
 
 #include "VoxelTerrainComponent.h"
 #include "VoxelTerrain.h"
@@ -7,6 +7,7 @@
 #include "VoxelChunkData.h"
 #include "TransvoxelMesher.h"
 #include "Transvoxel.h"      // lookup tables, used by the debug patch dumps below
+#include "VoxelVertexKey.h"  // FVertexPosKey / FEdgePosKey: shared with FTransvoxelMesher's weld pass
 #include "RenderingThread.h"
 #include "ProceduralMeshComponent.h"
 #include "Materials/Material.h"
@@ -195,6 +196,10 @@ void UVoxelTerrainComponent::WaitForWorkerTasks(int32 TimeoutMs)
 void UVoxelTerrainComponent::ForgetRequestedChunk(const FChunkKey& Key)
 {
     if (!RequestedChunks.Remove(Key)) return;
+
+    RemeshingChunks.Remove(Key);
+    ChunkGeometryAbsentSince.Remove(Key);
+    ChunkGeometryTornDown.Remove(Key);
 
     UE_LOG(LogVoxelTerrain, Verbose,
         TEXT("ForgetRequestedChunk: chunk (%d, %d, %d) LOD %d - its generation task gave up before producing a result"),
@@ -557,6 +562,22 @@ namespace VoxelChunkTiming
         volatile int64 FootprintNs    = 0;   // EstimateStreamingFootprint (game thread, every tick)
         volatile int64 FootprintCalls = 0;
 
+        // Coverage-gap census (see ChunkGeometryAbsentSince / NoteChunkGeometryArrived): how long a region
+        // the streaming pass wants covered had nothing drawn in it. Counted apart because the two causes
+        // are different work: a chunk that has never existed is worker + queue latency, a chunk that was
+        // torn down to be re-meshed is the teardown itself, and only the second one can be removed.
+        volatile int64 CoverageChunks   = 0;   // chunks installed after being demanded with nothing there
+        volatile int64 CoverageNs       = 0;
+        volatile int64 CoverageMaxNs    = 0;
+        volatile int64 RemeshGapChunks  = 0;   // resident chunks that had no geometry mid-re-mesh
+        volatile int64 RemeshGapNs      = 0;
+        volatile int64 RemeshGapMaxNs   = 0;
+        volatile int64 RemeshInPlaceChunks = 0;  // re-meshes dispatched with the old mesh kept on screen
+        volatile int64 RemeshLatticeChanged = 0; // of those, the ones whose regenerated lattice differs from the one still meshed above it
+        volatile int64 GapOpenChunks    = 0;   // last streaming scan: demanded cells with nothing drawn in them
+        volatile int64 GapOpenMaxAgeNs  = 0;   // how long the oldest of them has been like that
+        volatile int64 GapOpenCovered   = 0;   // of those, the ones a resident coarser chunk still covers
+
         // Focus accounting. An unfocused window is throttled by the engine itself - UEditorEngine::Tick
         // disables all viewport rendering when `!FApp::HasFocus()` and the project's "Use Less CPU when in
         // Background" (`EditorSettings`, `bThrottleCPUWhenNotForeground`, on by default) is set, and the game
@@ -687,6 +708,10 @@ namespace VoxelChunkTiming
         static int64 LastCollisionNs = 0, LastCollisionCalls = 0;
         static int64 LastAcceptNs = 0, LastAcceptCalls = 0;
         static int64 LastUnload = 0, LastUnloadNs = 0, LastWaste = 0;
+        static int64 LastCoverageChunks = 0, LastCoverageNs = 0;
+        static int64 LastRemeshInPlace = 0;
+        static int64 LastRemeshLatticeChanged = 0;
+        static int64 LastRemeshGapChunks = 0, LastRemeshGapNs = 0;
         static int64 LastMaskChunks = 0, LastMaskNs = 0;
         static int64 LastFootprintNs = 0, LastFootprintCalls = 0;
 
@@ -711,7 +736,7 @@ namespace VoxelChunkTiming
             const int64 DTris = Counters.Tris[L] - Last[L][7];
 
             UE_LOG(LogVoxelTerrain, Display,
-                TEXT("StreamDiag cost LOD%d: %d chunk(s) | queue %.1f ms | voxels %.1f ms | fine faces %.1f ms | regular mesh %.1f ms | transition mesh %.1f ms | uv/bounds %.1f ms | worker total %.1f ms | %.0f tri/chunk"),
+                TEXT("StreamDiag cost LOD%d: %d chunk(s) | queue %.1f ms | voxels %.1f ms | fine faces %.1f ms | regular mesh %.3f ms | transition mesh %.3f ms | uv/bounds %.3f ms | worker total %.1f ms | %.0f tri/chunk"),
                 L, (int32)DChunks,
                 (double)DQueue / DChunks * Ms, (double)DVoxel / DChunks * Ms, (double)DFace / DChunks * Ms,
                 (double)DReg / DChunks * Ms, (double)DTrans / DChunks * Ms, (double)DPost / DChunks * Ms,
@@ -792,6 +817,31 @@ namespace VoxelChunkTiming
             TEXT("StreamDiag churn: %d chunk(s) unloaded, %d coarse chunk(s) re-meshed by a mask change, %d chunk(s) generated and then dropped (%d unloaded in total)"),
             (int32)DUnload, (int32)DMaskChunks, (int32)DWaste, (int32)Counters.UnloadChunks);
 
+        // Coverage gaps: how long a region the streaming wants covered had nothing drawn in it, split by
+        // cause. "demanded before they existed" is worker + queue latency (a chunk generated for the first
+        // time); "had no geometry during a re-mesh" is the teardown path, the part streaming controls - with
+        // Replace Chunk Mesh In Place on that second pair stays at zero while the last column shows the same
+        // re-meshes still happening, which is the difference between "no re-mesh work" and "re-mesh work that
+        // never opens a hole". "open now" is the last scan's snapshot: demanded cells with no mesh, and the
+        // age of the oldest.
+        {
+            const double GapMs = 1e-6;
+            const int64 DCov = Counters.CoverageChunks - LastCoverageChunks;
+            const int64 DRemesh = Counters.RemeshGapChunks - LastRemeshGapChunks;
+            const int64 DInPlace = Counters.RemeshInPlaceChunks - LastRemeshInPlace;
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("StreamDiag coverage gaps: %d chunk(s) demanded before they existed (mean %.0f ms, max %.0f ms) | %d chunk(s) had no geometry during a re-mesh (mean %.0f ms, max %.0f ms) | %d chunk(s) re-meshed with the old mesh kept, %d of them changed the lattice a coarser chunk is meshed against | open now: %d demanded cell(s) without geometry of their own, %d of them still covered by a coarser resident chunk, oldest %.2f s"),
+                (int32)DCov,
+                DCov > 0 ? (double)(Counters.CoverageNs - LastCoverageNs) / DCov * GapMs : 0.0,
+                (double)Counters.CoverageMaxNs * GapMs,
+                (int32)DRemesh,
+                DRemesh > 0 ? (double)(Counters.RemeshGapNs - LastRemeshGapNs) / DRemesh * GapMs : 0.0,
+                (double)Counters.RemeshGapMaxNs * GapMs,
+                (int32)DInPlace,
+                (int32)(Counters.RemeshLatticeChanged - LastRemeshLatticeChanged),
+                (int32)Counters.GapOpenChunks, (int32)Counters.GapOpenCovered, (double)Counters.GapOpenMaxAgeNs * 1e-9);
+        }
+
         for (int32 L = 0; L < NumLODs; ++L)
         {
             Last[L][0] = Counters.Chunks[L];
@@ -812,6 +862,12 @@ namespace VoxelChunkTiming
         LastUnload = Counters.UnloadChunks;
         LastUnloadNs = Counters.UnloadNs;
         LastWaste = Counters.WastedChunks;
+        LastCoverageChunks = Counters.CoverageChunks;
+        LastCoverageNs = Counters.CoverageNs;
+        LastRemeshGapChunks = Counters.RemeshGapChunks;
+        LastRemeshGapNs = Counters.RemeshGapNs;
+        LastRemeshInPlace = Counters.RemeshInPlaceChunks;
+        LastRemeshLatticeChanged = Counters.RemeshLatticeChanged;
         LastMaskChunks = Counters.MaskRequeues;
         LastMaskNs = Counters.MaskScanNs;
         LastFootprintNs = Counters.FootprintNs;
@@ -938,6 +994,11 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
             // interface is now the same float on both sides of that interface.
             const FIntVector OriginL0 = VoxelLOD::L0OriginVector(Key);
 
+            // Read once for this chunk, and record it on the result: the mesher branches on the same
+            // cvar internally, so this is the settings this mesh was made under rather than a guess
+            // made afterwards from whatever the cvar says now.
+            const EVoxelNormalSource NormalSource = FTransvoxelMesher::GetNormalSource();
+
             // Regular cells first, then the transition slab of each transitioned face: both
             // append to the same vertex pool, which is what makes their shared edges match.
             FTransvoxelMesher::GenerateRegular(
@@ -953,6 +1014,18 @@ void UVoxelTerrainComponent::SpawnChunkAsyncTask(const FChunkKey& Key, int32 Cur
                 FTransvoxelMesher::GenerateTransitionFace(
                     ChunkData, Faces, Face, Mask, VoxelConfig::VoxelSize, Key.LOD, OriginL0, *MeshData);
             }
+
+            // One shading pass for the whole chunk, slab included. This is where a welded normal is
+            // made: the regular boundary layer and this chunk's own transition slab have written
+            // their duplicate positions by now, so a single pass over the merged buffer is what lets
+            // the two share one normal instead of each averaging only its own triangles. With the
+            // default FaceNormal source both generation passes above have already shaded everything,
+            // so nothing runs here and the streaming path is byte for byte what it was.
+            if (NormalSource == EVoxelNormalSource::FaceNormalWelded)
+            {
+                FTransvoxelMesher::ApplyFaceNormalsWelded(*MeshData, 0, 0);
+            }
+            MeshData->NormalSourceUsed = (uint8)NormalSource;
 
             const int64 T4 = VoxelChunkTiming::NowNs();
             VoxelChunkTiming::Add(VoxelChunkTiming::Counters.TransMeshNs[Lod], T4 - T3);
@@ -1024,6 +1097,19 @@ bool UVoxelTerrainComponent::BuildChunkMeshJob(const FChunkKey& Key, FChunkMeshJ
         VoxelLOD::FineFaceChunks(Key, Face, Fine);
         for (int32 i = 0; i < 4; ++i)
         {
+            // Sampling against voxel data that is being replaced would bake the previous sampling into a
+            // seam that is about to change. This one stays on whatever the coverage policy is: it is about
+            // data moving under the mesh, not about how fast the world is filled.
+            if (RemeshingChunks.Contains(Fine[i])) return false;
+
+            if (bCoarseCoverFirst)
+            {
+                // Coarse first: mesh now with no band on this face, and let the mask change re-mesh it in
+                // place when the finer neighbour lands. Costs a mesh that is thrown away; buys a far region
+                // that is covered from the first seconds of a load instead of after it.
+                continue;
+            }
+
             if (RequestedChunks.Contains(Fine[i])) return false;
 
             // A finer neighbour the windows demand but that has not been asked for yet is a mask this
@@ -1091,9 +1177,16 @@ bool UVoxelTerrainComponent::BuildChunkMeshJob(const FChunkKey& Key, FChunkMeshJ
     return true;
 }
 
-void UVoxelTerrainComponent::RequeueChunk(const FChunkKey& Key)
+bool UVoxelTerrainComponent::RequeueChunk(const FChunkKey& Key)
 {
-    if (RequestedChunks.Contains(Key)) return;
+    if (RequestedChunks.Contains(Key)) return false;
+
+    // The replacement is the same work either way; what differs is whether the chunk is on screen while it
+    // runs. Tearing it down first is what a visible hole at an LOD switch is made of.
+    if (bReplaceChunkMeshInPlace && ChunkMeshes.Contains(Key))
+    {
+        return RemeshResidentChunkInPlace(Key);
+    }
 
     // Build the replacement first: if the finer sources are still in flight, keep the mesh we
     // already have and let the next tick try again, instead of leaving a hole for a frame.
@@ -1103,7 +1196,7 @@ void UVoxelTerrainComponent::RequeueChunk(const FChunkKey& Key)
         Job = MakeShared<FChunkMeshJob>();
         if (!BuildChunkMeshJob(Key, *Job))
         {
-            return;
+            return false;
         }
     }
 
@@ -1111,6 +1204,9 @@ void UVoxelTerrainComponent::RequeueChunk(const FChunkKey& Key)
     ChunkVoxelData.Remove(Key);
     ChunkTransitionMasks.Remove(Key);
     ChunkLastActiveTime.Add(Key, FPlatformTime::Seconds());
+
+    // The census starts here: from this moment nothing is drawn in this chunk's volume.
+    NoteChunkGeometryAbsent(Key, FPlatformTime::Seconds(), true);
 
     RemoveCollisionForChunk(Key);
 
@@ -1127,11 +1223,91 @@ void UVoxelTerrainComponent::RequeueChunk(const FChunkKey& Key)
     const int32 NewVersion = ChunkVersions.FindOrAdd(Key) + 1;
     RequestedChunks.Add(Key);
     SpawnChunkAsyncTask(Key, NewVersion, Job);
+    return true;
+}
+
+bool UVoxelTerrainComponent::RemeshResidentChunkInPlace(const FChunkKey& Key)
+{
+    // Only a chunk that already has a mesh can be replaced under itself.
+    if (!ChunkMeshes.Contains(Key)) return false;
+    if (RequestedChunks.Contains(Key) || RemeshingChunks.Contains(Key)) return false;
+
+    TSharedPtr<FChunkMeshJob> Job;
+    if (Key.LOD > 0)
+    {
+        Job = MakeShared<FChunkMeshJob>();
+        if (!BuildChunkMeshJob(Key, *Job))
+        {
+            return false;   // finer sources not resident: the current mesh stays, retried later
+        }
+    }
+
+    ChunkLastActiveTime.FindOrAdd(Key) = FPlatformTime::Seconds();
+
+    // Bumped before the dispatch, so the result that lands wins over anything else in flight for this key,
+    // and an edit that happens meanwhile wins over this one (its own version bump makes this result lose).
+    const int32 NewVersion = ChunkVersions.FindOrAdd(Key) + 1;
+    RequestedChunks.Add(Key);
+    RemeshingChunks.Add(Key);
+    FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshInPlaceChunks, 1);
+    SpawnChunkAsyncTask(Key, NewVersion, Job);
+    return true;
+}
+
+void UVoxelTerrainComponent::NoteChunkGeometryAbsent(const FChunkKey& Key, double Now, bool bTornDown)
+{
+    // First contact wins: the gap is measured from when the chunk was first noticed as missing, not from
+    // the tick its request finally got a slot in the queue. The cause recorded at first contact is kept - a
+    // chunk that was torn down by a re-mesh is the part streaming controls, a chunk that never existed is
+    // worker and queue latency, and mixing the two would make the report unusable.
+    if (const double* Existing = ChunkGeometryAbsentSince.Find(Key))
+    {
+        if (bTornDown && !ChunkGeometryTornDown.Contains(Key))
+        {
+            ChunkGeometryTornDown.Add(Key);
+        }
+        return;
+    }
+    ChunkGeometryAbsentSince.Add(Key, Now);
+    if (bTornDown)
+    {
+        ChunkGeometryTornDown.Add(Key);
+    }
+}
+
+void UVoxelTerrainComponent::NoteChunkGeometryArrived(const FChunkKey& Key, double Now, bool bWasTornDownForRemesh)
+{
+    const double* Since = ChunkGeometryAbsentSince.Find(Key);
+    if (!Since) return;
+
+    const int64 GapNs = (int64)((Now - *Since) * 1e9);
+    ChunkGeometryAbsentSince.Remove(Key);
+    ChunkGeometryTornDown.Remove(Key);
+
+    if (GapNs <= 0) return;
+
+    if (bWasTornDownForRemesh)
+    {
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshGapNs, GapNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshGapChunks, 1);
+        if (GapNs > VoxelChunkTiming::Counters.RemeshGapMaxNs)
+        {
+            VoxelChunkTiming::Counters.RemeshGapMaxNs = GapNs;
+        }
+    }
+    else
+    {
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CoverageNs, GapNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CoverageChunks, 1);
+        if (GapNs > VoxelChunkTiming::Counters.CoverageMaxNs)
+        {
+            VoxelChunkTiming::Counters.CoverageMaxNs = GapNs;
+        }
+    }
 }
 
 int32 UVoxelTerrainComponent::RebuildResidentChunks()
 {
-    // Copy the keys first: RequeueChunk removes the entry it is handed.
     TArray<FChunkKey> Keys;
     Keys.Reserve(ChunkMeshes.Num());
     for (const TPair<FChunkKey, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe>>& Pair : ChunkMeshes)
@@ -1139,13 +1315,106 @@ int32 UVoxelTerrainComponent::RebuildResidentChunks()
         Keys.Add(Pair.Key);
     }
 
-    int32 Rebuilt = 0;
+    RebuildPendingKeys.Empty();
     for (const FChunkKey& Key : Keys)
     {
-        if (RequestedChunks.Contains(Key)) continue;   // already being rebuilt
-        RequeueChunk(Key);
-        ++Rebuilt;
+        RebuildPendingKeys.Add(Key);
     }
+
+    return ContinueResidentRebuild();
+}
+
+/**
+ * One pass over the chunks a rebuild could not re-request, and the follow-up passes it schedules for
+ * itself while any of them is still waiting.
+ *
+ * Only the pending keys are touched. Re-running the whole resident set instead would re-request the
+ * finer voxel data a coarse chunk is built from, so every pass would leave the coarse chunks deferred
+ * again - a rebuild that never finishes and that also makes the meshing cost it is meant to measure
+ * unrealistically large.
+ */
+int32 UVoxelTerrainComponent::ContinueResidentRebuild()
+{
+    int32 Rebuilt = 0;
+    int32 Waiting = 0;
+
+    TArray<FChunkKey> Keys;
+    Keys.Reserve(RebuildPendingKeys.Num());
+    for (const FChunkKey& Key : RebuildPendingKeys)
+    {
+        Keys.Add(Key);
+    }
+
+    for (const FChunkKey& Key : Keys)
+    {
+        if (!ChunkMeshes.Contains(Key))
+        {
+            // Nothing resident any more: the streaming pass asks for it again under the current
+            // settings on its own, so there is nothing left for this rebuild to do.
+            RebuildPendingKeys.Remove(Key);
+            continue;
+        }
+
+        if (RequestedChunks.Contains(Key))
+        {
+            // Being generated, so it cannot be re-requested yet. Its task may have been dispatched
+            // under the settings this rebuild replaces; once it lands it is idle and the next pass
+            // here replaces it.
+            ++Waiting;
+            continue;
+        }
+
+        if (RequeueChunk(Key))
+        {
+            RebuildPendingKeys.Remove(Key);
+            ++Rebuilt;
+        }
+        else
+        {
+            // A coarse chunk that kept its mesh because its finer voxel sources are not resident
+            // yet. Those are exactly the chunks that carry a transition slab, i.e. the ones a seam
+            // lives on, so skipping them silently leaves the measured set half migrated.
+            ++Waiting;
+        }
+    }
+
+    if (Waiting > 0)
+    {
+        if (!bRebuildRetrying)
+        {
+            bRebuildRetrying = true;
+            RebuildRetriesLeft = RebuildRetriesMax;
+        }
+
+        if (RebuildRetriesLeft > 0)
+        {
+            --RebuildRetriesLeft;
+            RebuildRetryDueTime = FPlatformTime::Seconds() + 2.0;
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("RebuildChunks: %d re-meshed, %d still waiting (already generating, or their finer voxel "
+                     "sources are not resident yet); retry pass in 2.0 s, %d of %d left"),
+                Rebuilt, Waiting, RebuildRetriesLeft, RebuildRetriesMax);
+        }
+        else
+        {
+            bRebuildRetrying = false;
+            UE_LOG(LogVoxelTerrain, Warning,
+                TEXT("RebuildChunks: %d chunk(s) still not re-meshed after %d retry pass(es); they keep the mesh "
+                     "they were given under the previous settings"),
+                Waiting, RebuildRetriesMax);
+        }
+    }
+    else
+    {
+        if (bRebuildRetrying)
+        {
+            bRebuildRetrying = false;
+            UE_LOG(LogVoxelTerrain, Display,
+                TEXT("RebuildChunks: every resident chunk is now meshed under normal source %d weld method %d"),
+                (int32)FTransvoxelMesher::GetNormalSource(), (int32)FTransvoxelMesher::GetNormalWeldMethod());
+        }
+    }
+
     return Rebuilt;
 }
 
@@ -1203,6 +1472,32 @@ void UVoxelTerrainComponent::ScheduleQuit(double DueTime)
 
     UE_LOG(LogVoxelTerrain, Display, TEXT("AutoQuit: session ends in %.1f s"),
         QuitDueTime - FPlatformTime::Seconds());
+}
+
+void UVoxelTerrainComponent::ScheduleResidentRebuild(double DueTime, int32 NormalSource, int32 WeldMethod)
+{
+    // Kept in due-time order: one command line can queue several re-meshes, and they have to run in the
+    // order they were written or the settings they switch would be applied out of sequence.
+    int32 InsertAt = QueuedRebuilds.Num();
+    for (int32 i = 0; i < QueuedRebuilds.Num(); ++i)
+    {
+        if (QueuedRebuilds[i].DueTime > DueTime)
+        {
+            InsertAt = i;
+            break;
+        }
+    }
+
+    FQueuedChunkRebuild Job;
+    Job.DueTime = DueTime;
+    Job.NormalSource = NormalSource;
+    Job.WeldMethod = WeldMethod;
+    QueuedRebuilds.Insert(Job, InsertAt);
+
+    UE_LOG(LogVoxelTerrain, Display, TEXT("AutoRebuildChunks: %d resident chunk mesh(es) re-mesh in %.1f s%s%s"),
+        ChunkMeshes.Num(), DueTime - FPlatformTime::Seconds(),
+        NormalSource >= 0 ? TEXT(" (switching the mesher settings first)") : TEXT(""),
+        WeldMethod >= 0 ? TEXT(" and weld method") : TEXT(""));
 }
 
 void UVoxelTerrainComponent::ScheduleStreamRadius(double DueTime, int32 XY, int32 Z, int32 Shell, int32 MaxLod)
@@ -1732,6 +2027,10 @@ int32 UVoxelTerrainComponent::RebuildChunksWithChangedTransitionMask()
         const uint8* Stored = ChunkTransitionMasks.Find(Key);
         if (Stored && *Stored == Now) continue;
 
+        // A replacement for this chunk is already on its way; re-dispatching it on every tick would pay
+        // for the same chunk several times and would keep the census from ever settling.
+        if (RemeshingChunks.Contains(Key)) continue;
+
         Rebuild.Add(Key);
     }
 
@@ -2072,6 +2371,40 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
 
     const int64 StreamLoopStartNs = VoxelChunkTiming::NowNs();
 
+    // Coverage census for this tick: demanded window cells with nothing covering them, and the age of the
+    // oldest. Reported by StreamDiag as "coverage gaps", because a chunk that will appear in 900 ms is only
+    // a defect for as long as it is not there.
+    int32 GapChunksThisTick = 0;
+    double GapMaxAgeThisTick = 0.0;
+    int32 GapCoveredByCoarserThisTick = 0;
+
+    // A cell is "still showing terrain" when some resident chunk at a coarser LOD has a volume that
+    // contains it. Windows are aligned so a finer cell normally sits wholly inside one coarser cell; the
+    // scan walks the coarser levels outward from this one and stops at the first resident hit.
+    auto IsCellCoveredByResidentCoarser = [this](const FChunkKey& Key) -> bool
+    {
+        const double FineSize = VoxelLOD::ChunkWorldSize(Key.LOD);
+        const double WorldMin[3] =
+        {
+            (double)Key.X * FineSize,
+            (double)Key.Y * FineSize,
+            (double)Key.Z * FineSize
+        };
+
+        for (int32 C = Key.LOD + 1; C <= VoxelLOD::MaxLOD; ++C)
+        {
+            const double CoarseSize = VoxelLOD::ChunkWorldSize(C);
+            const FChunkKey Coarser(
+                FMath::FloorToInt(WorldMin[0] / CoarseSize),
+                FMath::FloorToInt(WorldMin[1] / CoarseSize),
+                FMath::FloorToInt(WorldMin[2] / CoarseSize),
+                C);
+
+            if (ChunkMeshes.Contains(Coarser)) return true;
+        }
+        return false;
+    };
+
     for (int32 L = 0; L < Windows.Num(); ++L)
     {
         const VoxelLOD::FLODWindow& W = Windows[L];
@@ -2098,6 +2431,25 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
 
                     // Rule 1: a coarse chunk only exists where the finer window stops covering it.
                     if (VoxelLOD::IsCoveredByFiner(Key, Windows)) continue;
+
+                    // Coverage census: this window cell is demanded and has nothing drawn in it, which is
+                    // the hole a player sees. Timed from the first tick it was noticed missing, so a chunk
+                    // that queued behind the budget is charged for the queue too.
+                    NoteChunkGeometryAbsent(Key, Now, false);
+                    if (const double* GapSince = ChunkGeometryAbsentSince.Find(Key))
+                    {
+                        const double GapAge = Now - *GapSince;
+                        ++GapChunksThisTick;
+                        if (GapAge > GapMaxAgeThisTick) GapMaxAgeThisTick = GapAge;
+
+                        // Nothing is drawn *at this cell's own LOD* - but is anything drawn there at all? A
+                        // resident coarser chunk whose volume contains this cell still shows terrain, which
+                        // is the difference between a hole in the world and a region waiting to be refined.
+                        if (IsCellCoveredByResidentCoarser(Key))
+                        {
+                            ++GapCoveredByCoarserThisTick;
+                        }
+                    }
 
                     const FVector Center(
                         (float)((Key.X + 0.5) * ChunkWorld),
@@ -2174,6 +2526,10 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
     VoxelChunkTiming::Add(VoxelChunkTiming::Counters.StreamLoopNs,
         VoxelChunkTiming::NowNs() - StreamLoopStartNs);
     ++VoxelChunkTiming::Counters.StreamTicks;
+
+    VoxelChunkTiming::Counters.GapOpenChunks   = GapChunksThisTick;
+    VoxelChunkTiming::Counters.GapOpenMaxAgeNs = (int64)(GapMaxAgeThisTick * 1e9);
+    VoxelChunkTiming::Counters.GapOpenCovered  = GapCoveredByCoarserThisTick;
 
     // ============ 卸载：掉出自己那一级的窗口（放宽一格）超过 UnloadDelay 才回收 ============
     const int64 UnloadT0 = VoxelChunkTiming::NowNs();
@@ -2312,6 +2668,12 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         RequestedChunks.Remove(Key);
         ChunkVersions.Remove(Key);
 
+        // No gap is recorded for a chunk streaming no longer wants, and its census entry must not survive
+        // it: the key can come back later as a fresh demand.
+        RemeshingChunks.Remove(Key);
+        ChunkGeometryAbsentSince.Remove(Key);
+        ChunkGeometryTornDown.Remove(Key);
+
         RemoveCollisionForChunk(Key);
 
         FVoxelSceneProxy* Proxy = static_cast<FVoxelSceneProxy*>(SceneProxy);
@@ -2413,6 +2775,39 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
         if (GEngine) GEngine->Exec(GetWorld(), TEXT("Quit"));
     }
 
+    // A whole-set re-mesh, on a timer, so the mesh stage can be measured against itself: the resident
+    // chunk set is the same for every queued re-mesh in this session, which is what makes the StreamDiag
+    // cost line a comparison of mesher settings rather than a comparison of two streaming histories.
+    while (QueuedRebuilds.Num() > 0 && Now >= QueuedRebuilds[0].DueTime)
+    {
+        const FQueuedChunkRebuild Job = QueuedRebuilds[0];
+        QueuedRebuilds.RemoveAt(0);
+
+        // Switched through the console variables themselves, the same way an operator would type them,
+        // so a scheduled A/B cannot drift away from what the mesher actually reads.
+        if (Job.NormalSource >= 0 && GEngine)
+        {
+            GEngine->Exec(GetWorld(), *FString::Printf(TEXT("VoxelTerrain.NormalSource %d"), Job.NormalSource));
+        }
+        if (Job.WeldMethod >= 0 && GEngine)
+        {
+            GEngine->Exec(GetWorld(), *FString::Printf(TEXT("VoxelTerrain.NormalWeld %d"), Job.WeldMethod));
+        }
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("AutoRebuildChunks: re-meshing %d resident chunk mesh(es), normal source %d weld method %d"),
+            ChunkMeshes.Num(), (int32)FTransvoxelMesher::GetNormalSource(),
+            (int32)FTransvoxelMesher::GetNormalWeldMethod());
+        RebuildResidentChunks();
+    }
+
+    // The follow-up passes a rebuild scheduled for itself (see ContinueResidentRebuild).
+    if (RebuildRetryDueTime >= 0.0 && Now >= RebuildRetryDueTime)
+    {
+        RebuildRetryDueTime = -1.0;
+        ContinueResidentRebuild();
+    }
+
     if (bAutoSelfTest && AutoSelfTestRunsLeft > 0 && Now >= SelfTestDueTime)
     {
         UE_LOG(LogVoxelTerrain, Display, TEXT("SelfTest: auto run, %d left, resident chunks=%d"),
@@ -2427,7 +2822,7 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
 
         // Queued patch dumps run once, after the last self-test pass, so they see the same settled
         // chunk set the watertight report was measured on.
-        if (AutoSelfTestRunsLeft <= 0 && (PendingDumps.Num() > 0 || bPendingNormalCheck))
+        if (AutoSelfTestRunsLeft <= 0 && (PendingDumps.Num() > 0 || bPendingNormalCheck || bPendingSeamCheck))
         {
             for (const FDumpRequest& Request : PendingDumps)
             {
@@ -2448,6 +2843,14 @@ void UVoxelTerrainComponent::StreamTick_Implementation()
             {
                 bPendingNormalCheck = false;
                 RunNormalCheck(PendingNormalCheckLod, PendingNormalCheckDetail);
+            }
+
+            // After the normal check on purpose: the two report on the same settled chunk set, and
+            // the seam numbers only mean something next to the per-mesh ones.
+            if (bPendingSeamCheck)
+            {
+                bPendingSeamCheck = false;
+                RunSeamCheck(PendingSeamCheckLod, PendingSeamCheckDetail);
             }
         }
     }
@@ -2490,6 +2893,10 @@ void UVoxelTerrainComponent::OnChunkGenerated(
 
     RequestedChunks.Remove(Key);
 
+    // Was this an in-place re-mesh? Read before the early returns below, because every one of them ends the
+    // re-mesh too: a chunk left in RemeshingChunks would keep its finer consumers deferring forever.
+    const bool bWasRemeshInPlace = RemeshingChunks.Remove(Key) != 0;
+
     if (!Mesh.IsValid()) return;
 
     // 版本不匹配 → 丢弃（编辑期间版本号会变，让编辑的同步结果胜出）
@@ -2512,6 +2919,89 @@ void UVoxelTerrainComponent::OnChunkGenerated(
     }
 
     ChunkMeshes.Add(Key, Mesh);
+
+    // The coverage census ends here. A chunk that was replaced in place had its old mesh on screen the
+    // whole time, so it is not a gap and is not timed; a chunk that had been torn down for a re-mesh, or
+    // that had never existed, is timed from the moment it was first noticed missing.
+    if (bWasRemeshInPlace)
+    {
+        ChunkGeometryAbsentSince.Remove(Key);
+        ChunkGeometryTornDown.Remove(Key);
+
+        // Is the lattice this chunk now samples with the same one a coarser neighbour was meshed against?
+        // An in-place re-mesh keeps the chunk resident, so the CoarseNeighbour mask of every chunk one level
+        // above it is unchanged and none of them is re-meshed by it. That is only safe while regenerating this
+        // chunk's voxel lattice reproduces it exactly; if it does not, every band above this chunk is now
+        // meshing against samples that no longer exist, and the seam opens without any mask ever changing.
+        if (VoxelData.IsValid())
+        {
+            if (const TSharedPtr<FVoxelChunkData>* Old = ChunkVoxelData.Find(Key))
+            {
+                if (Old->IsValid())
+                {
+                    int64 Differ = 0, Total = 0, FirstAt = -1;
+                    FVoxelWeight OldW = 0, NewW = 0;
+                    for (int32 x = -1; x <= VoxelConfig::ChunkSize; ++x)
+                    {
+                        for (int32 y = -1; y <= VoxelConfig::ChunkSize; ++y)
+                        {
+                            for (int32 z = -1; z <= VoxelConfig::ChunkSize; ++z)
+                            {
+                                const FVoxel& A = (*Old)->At(x, y, z);
+                                const FVoxel& B = VoxelData->At(x, y, z);
+                                ++Total;
+                                if (A.Weight != B.Weight)
+                                {
+                                    if (Differ == 0)
+                                    {
+                                        FirstAt = (int64)(((x + 1) * VoxelConfig::PaddedStride) + (y + 1)) * VoxelConfig::PaddedStride + (z + 1);
+                                        OldW = A.Weight;
+                                        NewW = B.Weight;
+                                    }
+                                    ++Differ;
+                                }
+                            }
+                        }
+                    }
+
+                    int32 Consumers = 0;
+                    for (int32 Face = 0; Face < 6; ++Face)
+                    {
+                        FChunkKey Coarser;
+                        if (VoxelLOD::CoarseNeighbour(Key, Face, Coarser) && ChunkMeshes.Contains(Coarser))
+                        {
+                            ++Consumers;
+                        }
+                    }
+
+                    if (Differ > 0)
+                    {
+                        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshLatticeChanged, 1);
+                        UE_LOG(LogVoxelTerrain, Warning,
+                            TEXT("RemeshInPlace: chunk (%d, %d, %d) LOD %d regenerated its voxel lattice and %lld of %lld samples differ (first at flat index %lld: %d -> %d); %d resident coarser chunk(s) are meshed against the old one and no mask changed for them."),
+                            Key.X, Key.Y, Key.Z, Key.LOD, Differ, Total, FirstAt, (int32)OldW, (int32)NewW, Consumers);
+                    }
+                    else
+                    {
+                        UE_LOG(LogVoxelTerrain, Verbose,
+                            TEXT("RemeshInPlace: chunk (%d, %d, %d) LOD %d regenerated its voxel lattice bitwise identical (%lld samples), %d resident coarser chunk(s) above it."),
+                            Key.X, Key.Y, Key.Z, Key.LOD, Total, Consumers);
+                    }
+                }
+            }
+        }
+
+        // Its collision was kept as it was, so it has to be re-cooked from the new mesh. LOD0 only:
+        // collision is an LOD0 concept in this plugin (see ProcessCollisionQueue).
+        if (Key.LOD <= 0 && ChunkCollisionProxies.Contains(Key))
+        {
+            MarkCollisionDirty(Key);
+        }
+    }
+    else
+    {
+        NoteChunkGeometryArrived(Key, FPlatformTime::Seconds(), ChunkGeometryTornDown.Contains(Key) != 0);
+    }
 
     // ⭐ 缓存体素数据（供 ApplyEdit 读原始密度）
     if (VoxelData.IsValid())
@@ -2850,6 +3340,7 @@ void UVoxelTerrainComponent::ApplyEdit(const FVector& WorldPos, float Radius, bo
         const FVector3f Offset(KVX * VoxelSize, KVY * VoxelSize, KVZ * VoxelSize);
         const FIntVector OriginL0(KVX, KVY, KVZ);   // the same corner in LOD0 lattice indices
 
+        MeshData.NormalSourceUsed = (uint8)FTransvoxelMesher::GetNormalSource();
         FTransvoxelMesher::GenerateRegularPartial(
             **CachedPtr, VoxelSize, Offset, OriginL0, CellMin, CellMax, MeshData);
         ++ChunksRemeshedLocal;
@@ -3709,66 +4200,8 @@ namespace
         int32 DirectionSum = 0;
     };
 
-    /**
-     * Bit pattern of a stored vertex position, used as the identity of a vertex by the RunNormalCheck edge
-     * census. Bits rather than values: the watertight contract is bitwise, and a vertex a chunk shares with
-     * its neighbour is one rounding of one double written by both sides.
-     *
-     * File scope rather than a local struct next to its use because MSVC will not resolve a friend
-     * GetTypeHash declared inside a local class from another local class (error C4813 / C2689), which is a
-     * compiler fact and not something worth rediscovering; the watertight keys above live here for the same
-     * reason.
-     */
-    struct FVertexPosKey
-    {
-        uint32 X = 0;
-        uint32 Y = 0;
-        uint32 Z = 0;
-
-        static FVertexPosKey From(const FVector3f& P)
-        {
-            FVertexPosKey K;
-            K.X = FMath::AsUInt(P.X);
-            K.Y = FMath::AsUInt(P.Y);
-            K.Z = FMath::AsUInt(P.Z);
-            return K;
-        }
-
-        FORCEINLINE bool operator==(const FVertexPosKey& Other) const
-        {
-            return X == Other.X && Y == Other.Y && Z == Other.Z;
-        }
-
-        // A canonical order for an undirected edge: the same pair seen from either end gets the same key.
-        FORCEINLINE bool operator<(const FVertexPosKey& Other) const
-        {
-            return X != Other.X ? X < Other.X : (Y != Other.Y ? Y < Other.Y : Z < Other.Z);
-        }
-
-        friend uint32 GetTypeHash(const FVertexPosKey& K)
-        {
-            // Bit-exact lattice positions differ in the high mantissa bits and are often zero in the low
-            // ones, and HashCombine mixes mostly the low ones, so each component is scrambled first.
-            const uint32 H = HashCombine(HashCombine(K.X * 0x9E3779B9u, K.Y * 0x85EBCA6Bu), K.Z * 0xC2B2AE35u);
-            return H ^ (H >> 16);
-        }
-    };
-
-    struct FEdgePosKey
-    {
-        FVertexPosKey A;
-        FVertexPosKey B;
-
-        FORCEINLINE bool operator==(const FEdgePosKey& Other) const
-        {
-            return A == Other.A && B == Other.B;
-        }
-
-        friend uint32 GetTypeHash(const FEdgePosKey& K)
-        {
-            return HashCombine(GetTypeHash(K.A), GetTypeHash(K.B));
-        }
-    };
+    // FVertexPosKey / FEdgePosKey live in VoxelVertexKey.h now: FTransvoxelMesher welds normals by
+    // the same bitwise identity, so the key cannot stay private to this file.
 }
 
 int32 UVoxelTerrainComponent::SelfTestWatertight() const
@@ -4299,6 +4732,49 @@ int32 UVoxelTerrainComponent::RunWatertightCheck(int32 MaxLODToCheck, int32 MaxD
 		UE_LOG(LogVoxelTerrain, Display,
 			TEXT("SelfTest  LOD%d: resident index range [%d..%d)x[%d..%d)x[%d..%d), resident outside its window=%lld"),
 			L, Lo[0], Hi[0], Lo[1], Hi[1], Lo[2], Hi[2], OutsideStrict);
+	}
+
+	// Does each resident coarse mesh still describe the neighbourhood it is standing in? A re-mesh that was
+	// dispatched, counted, and then never accepted leaves a chunk whose mesh is out of step with its transition
+	// mask: no band where a finer neighbour now stands, or a band where that neighbour is gone. The edge census
+	// below reads that as thousands of cracks concentrated in a few dozen chunks - which is how it is told apart
+	// from a seam rule that is wrong everywhere.
+	{
+		int64 MaskDisagree = 0, MaskDisagreeRequested = 0, MaskDisagreeRemeshing = 0, MaskChecked = 0;
+		for (const auto& Pair : ChunkMeshes)
+		{
+			const FChunkKey& Key = Pair.Key;
+			if (Key.LOD <= 0 || !Pair.Value.IsValid()) continue;
+			++MaskChecked;
+			const uint8* Stored = ChunkTransitionMasks.Find(Key);
+			const uint8 Now = TransitionMaskFor(Key);
+			if (Stored && *Stored == Now) continue;
+
+			++MaskDisagree;
+			const bool bRequested = RequestedChunks.Contains(Key);
+			const bool bRemeshing = RemeshingChunks.Contains(Key);
+			if (bRequested) ++MaskDisagreeRequested;
+			if (bRemeshing) ++MaskDisagreeRemeshing;
+
+			if (MaskDisagree <= 8)
+			{
+				UE_LOG(LogVoxelTerrain, Warning,
+					TEXT("  SelfTest mask: chunk (%d, %d, %d) LOD%d mesh carries mask=%d, its neighbours now need %d (requested=%d remeshing=%d in-window=%d)"),
+					Key.X, Key.Y, Key.Z, Key.LOD, Stored ? (int32)*Stored : -1, (int32)Now,
+					bRequested ? 1 : 0, bRemeshing ? 1 : 0, IsInStreamingWindow(Key) ? 1 : 0);
+			}
+		}
+		if (MaskDisagree > 0)
+		{
+			UE_LOG(LogVoxelTerrain, Warning,
+				TEXT("SelfTest mask agreement: %lld of %lld coarse resident meshes disagree with their neighbours' mask (%lld of them have a task in flight)"),
+				MaskDisagree, MaskChecked, MaskDisagreeRemeshing);
+		}
+		else
+		{
+			UE_LOG(LogVoxelTerrain, Display,
+				TEXT("SelfTest mask agreement: %lld coarse resident meshes all match their neighbours' mask"), MaskChecked);
+		}
 	}
 
 	UE_LOG(LogVoxelTerrain, Display,
@@ -5061,6 +5537,865 @@ static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainNormalCheckCmd(
         }
     }));
 
+// ============================================================
+// VoxelTerrain.SeamCheck [maxLod] [detail]
+//
+// NormalCheck walks one chunk at a time and rebuilds its edge map per chunk, so every number it
+// prints is *inside* a mesh. That is the wrong scope for the transition band: the hard line the eye
+// catches runs along a mesh boundary, where a coarse chunk's transition slab meets either its own
+// regular cells (one chunk, one position written into two vertex slots, two normals) or the finer
+// chunk on the far side of the interface plane (two chunks, two normals). Neither is visible to a
+// per-chunk census.
+//
+// Two censuses, both keyed on the bit pattern of the stored positions - the same identity the
+// watertight contract uses, for the same reason: a position two meshes are supposed to share is one
+// rounding of one double written by both sides, so equal bits means "the same vertex" and a
+// one-ulp difference is exactly a crack.
+//
+//   Vertex census - every position that occurs more than once, paired with its first occurrence.
+//   The angle between the two stored normals is the shading step at that point. Which pair of
+//   owners the two occurrences have decides the category:
+//     intra-chunk   both in one mesh: the regular boundary layer and this chunk's own transition
+//                   slab writing the same position twice. This is the coarse side of the band, and
+//                   where a lattice point was left at its primary position (Rule 4 did not scale
+//                   it) it is the pinch line Continue.md counted: LOD1 8 640, LOD2 6 720.
+//     same-LOD      two resident chunks of the same LOD across a plain face.
+//     LOD interface a transition slab and the finer chunk across the interface plane.
+//
+//   Edge census - every triangle edge that occurs in two *different* meshes. The dihedral between
+//   the two face normals is the geometric crease; the angle between the two stored normals at an
+//   endpoint is the shading step. A normal pass can remove the second and cannot touch the first,
+//   so the two are counted separately: that split is the difference between "the hard edge is the
+//   shading" and "the hard edge is a real fold". RunNormalCheck already covers edges inside one
+//   mesh, so those are skipped here rather than measured twice.
+//
+// Cost: one hash entry per resident vertex and one per unpaired triangle edge. This is a diagnostic
+// for the console and the scripted regression; it never runs in a streaming tick.
+// ============================================================
+
+namespace
+{
+    /** Who owns the two sides of a shared position or shared edge. See the block comment above. */
+    enum EVoxelSeamKind : int32
+    {
+        SeamIntraChunk = 0,
+        SeamSameLod = 1,
+        SeamLodInterface = 2,
+        SeamKindCount = 3
+    };
+
+    FORCEINLINE const TCHAR* SeamKindName(int32 Kind)
+    {
+        switch (Kind)
+        {
+        case SeamIntraChunk:  return TEXT("intra-chunk regular<->slab");
+        case SeamSameLod:     return TEXT("same-LOD chunk boundary");
+        default:              return TEXT("LOD interface slab<->finer");
+        }
+    }
+
+    /**
+     * An angle distribution in 0.05 deg buckets up to 30 deg (anything wider lands in the last
+     * bucket). mean / p50 / p90 / p99 / max all come out of the same 601 counters, which is what
+     * lets the acceptance numbers (mean < 0.5, p99 < 2, the >=15 deg share < 0.1 %) be read off one
+     * line without keeping an angle for every one of the ~2 million shared vertices.
+     */
+    struct FSeamAngleHistogram
+    {
+        static constexpr int32 Buckets = 601;         // 600 x 0.05 deg = 30 deg, plus one overflow
+        static constexpr double Resolution = 0.05;
+
+        int64 Count = 0;
+        int64 Identical = 0;      // both sides hold bitwise the same normal: already one value
+        int64 Pulled = 0;         // intra-chunk only: shared point on a pulled (half-res) plane
+        int64 Primary = 0;        // intra-chunk only: shared point on the zero-thickness face plane
+        int64 Wide[4] = { 0, 0, 0, 0 };   // <1, 1-5, 5-15, >=15 deg
+        int64 Hist[Buckets];
+        double Sum = 0.0;
+        double Max = 0.0;
+
+        FSeamAngleHistogram() { FMemory::Memzero(Hist, sizeof(Hist)); }
+
+        /**
+         * A bitwise identical pair counts as a step of exactly zero. The angle itself cannot say that:
+         * acos of a float32 dot product of a vector with itself peaks at sqrt(1 - 1.19e-7), about 3.5e-4
+         * radians or 0.02 degrees, and the quantiser rounds that up to 0.05. So anything that is NOT the
+         * same number lands at 0.05 degrees or higher, which is what makes "max step < 0.01" a test for
+         * identity rather than a tolerance.
+         */
+        void Add(double AngleDeg, bool bBitwiseIdentical)
+        {
+            if (bBitwiseIdentical)
+            {
+                AngleDeg = 0.0;
+                ++Identical;
+            }
+
+            ++Count;
+            Sum += AngleDeg;
+            if (AngleDeg > Max) Max = AngleDeg;
+            if (AngleDeg < 1.0)       ++Wide[0];
+            else if (AngleDeg < 5.0)  ++Wide[1];
+            else if (AngleDeg < 15.0) ++Wide[2];
+            else                      ++Wide[3];
+
+            int32 B = (int32)(AngleDeg / Resolution);
+            if (B < 0) B = 0;
+            if (B >= Buckets) B = Buckets - 1;
+            ++Hist[B];
+        }
+
+        /** Smallest bucket edge that covers fraction P of the measurements (upper bound, +-0.05 deg). */
+        double Percentile(double P) const
+        {
+            if (Count == 0) return 0.0;
+            const double Target = (double)Count * P;
+            int64 Run = 0;
+            for (int32 B = 0; B < Buckets; ++B)
+            {
+                Run += Hist[B];
+                if (Run >= Target) return (double)(B + 1) * Resolution;
+            }
+            return Max;
+        }
+    };
+
+    /** Worst samples kept for the detail lines; the default TLess heap keeps the largest few. */
+    struct FSeamSample
+    {
+        double StepDeg = 0.0;
+        int32 LodA = 0, LodB = 0;
+        FChunkKey KeyA, KeyB;
+        FVector At = FVector::ZeroVector;
+        FVector3f NormalA, NormalB;
+
+        bool operator<(const FSeamSample& Other) const { return StepDeg < Other.StepDeg; }
+    };
+
+    /** One shared triangle edge between two meshes: geometric crease vs shading step. */
+    struct FSeamEdgeStats
+    {
+        int64 Edges = 0;
+        int64 SkippedDegenerate = 0;   // zero-area face on either side
+        int64 FlatGeometry = 0;        // dihedral < 5 deg: no fold in the geometry at all
+        int64 CreasedGeometry = 0;     // dihedral >= 15 deg: a real fold, no normal pass fixes it
+        int64 FlatButStepping = 0;     // flat geometry, normals >= 15 deg apart: pure shading edge
+        FSeamAngleHistogram Dihedral;
+        FSeamAngleHistogram Step;
+    };
+
+    /**
+     * Which plane of its own chunk a shared position sits on: a pulled half-resolution plane (the
+     * slab has thickness there) or the primary chunk face plane (zero thickness, the pinch line).
+     *
+     * Positions are in the component's space, so this converts back to that chunk's LOD0 lattice
+     * coordinates and tests the four planes per axis a shared vertex can lie on: 0 and
+     * ChunkSize*Step (primary), TransitionWidthL0 and ChunkSize*Step - TransitionWidthL0 (pulled).
+     *
+     * The tolerance is the position rounding, not the arithmetic: a coarse lattice plane is an
+     * exact multiple of VoxelSize on both sides of a seam (VoxelLOD::LatticeCrossPoint scales one
+     * shared double once), and at the outer reach of the shipped window (~1e5 cm) a float32 is
+     * ~1e-2 cm wide, i.e. ~1e-4 LOD0 voxels. 0.05 is two orders of magnitude inside the narrowest
+     * gap between two candidate planes, which is one LOD0 voxel (LOD1 pulls by exactly one).
+     */
+    int32 ClassifySeamPlane(const FVector3f& P, const FIntVector& OriginL0, int32 LOD)
+    {
+        const int32 S = VoxelLOD::Step(LOD);
+        const int32 N = VoxelConfig::ChunkSize;
+        const int32 W = VoxelLOD::TransitionWidthL0(LOD);
+        const double Coords[3] = { (double)P.X, (double)P.Y, (double)P.Z };
+
+        bool bPulled = false, bPrimary = false;
+        for (int32 a = 0; a < 3; ++a)
+        {
+            const double L0 = Coords[a] / (double)VoxelConfig::VoxelSize - (double)OriginL0[a];
+            const double Cands[4] = { 0.0, (double)N * S, (double)W, (double)N * S - W };
+            for (int32 c = 0; c < 4; ++c)
+            {
+                if (FMath::Abs(L0 - Cands[c]) > 0.05) continue;
+                if (c >= 2) bPulled = true;
+                else        bPrimary = true;
+            }
+        }
+        if (bPulled) return 1;
+        if (bPrimary) return 0;
+        return -1;   // not on any plane this chunk can share a vertex on
+    }
+}
+
+void UVoxelTerrainComponent::RunSeamCheck(int32 MaxLODToCheck, int32 MaxDetailReports) const
+{
+	MaxLODToCheck    = FMath::Clamp(MaxLODToCheck, 0, VoxelLOD::MaxLOD);
+	MaxDetailReports = FMath::Clamp(MaxDetailReports, 0, 64);
+
+	const int32 MaxL = VoxelLOD::MaxLOD;
+
+	struct FSeamMesh
+	{
+		FChunkKey   Key;
+		FIntVector  OriginL0;
+		const FVoxelMeshData* M;
+		int32 Lod;
+	};
+
+	TArray<FSeamMesh> Meshes;
+	Meshes.Reserve(ChunkMeshes.Num());
+
+	int64 TotalVerts = 0, TotalTris = 0;
+	int64 LodChunks[VoxelLOD::MaxLOD + 1] = { 0 };
+	int64 LodVerts[VoxelLOD::MaxLOD + 1] = { 0 };
+	int64 LodTris[VoxelLOD::MaxLOD + 1] = { 0 };
+	// How many resident meshes each normal source produced. A seam number measured on a set that
+	// mixes sources is a measurement of the migration, not of the mesher, so the report says whether
+	// the set it is reading is homogeneous.
+	int64 SourceMeshes[8] = { 0 };
+
+	for (const TPair<FChunkKey, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe>>& Pair : ChunkMeshes)
+	{
+		if (Pair.Key.LOD > MaxLODToCheck || !Pair.Value.IsValid()) continue;
+
+		const FVoxelMeshData& M = *Pair.Value;
+		const int32 NumV = M.Positions.Num();
+		const int32 NumI = M.Indices.Num();
+		// A mesh without its own normals cannot be censused; BuildTransitionData's borrowed meshes
+		// are the only case and they are never resident in ChunkMeshes.
+		if (NumV < 3 || NumI < 3 || M.Normals.Num() != NumV) continue;
+
+		const int32 L = FMath::Clamp(Pair.Key.LOD, 0, MaxL);
+		FSeamMesh Entry;
+		Entry.Key      = Pair.Key;
+		Entry.M        = &M;
+		Entry.Lod      = L;
+		Entry.OriginL0 = VoxelLOD::L0OriginVector(Pair.Key);
+		Meshes.Add(Entry);
+
+		++LodChunks[L];
+		LodVerts[L] += NumV;
+		LodTris[L]  += NumI / 3;
+		TotalVerts  += NumV;
+		TotalTris   += NumI / 3;
+		if (M.NormalSourceUsed < 8) ++SourceMeshes[M.NormalSourceUsed];
+	}
+
+	{
+		FString SourceTally;
+		for (int32 s = 0; s < 8; ++s)
+		{
+			if (SourceMeshes[s] > 0)
+			{
+				SourceTally += FString::Printf(TEXT(" source %d=%lld"), s, SourceMeshes[s]);
+			}
+		}
+		const int32 CurSource = FMath::Clamp((int32)FTransvoxelMesher::GetNormalSource(), 0, 7);
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SeamCheck resident meshes by the normal source that made them:%s  [%s]"),
+			*SourceTally,
+			SourceMeshes[CurSource] == (int64)Meshes.Num()
+				? TEXT("homogeneous: every resident mesh was made under the current settings")
+				: TEXT("MIXED: some resident meshes were made under other settings - re-mesh before trusting this measurement"));
+	}
+
+	UE_LOG(LogVoxelTerrain, Display,
+		TEXT("SeamCheck: %d resident meshes, %lld verts, %lld tris, LOD<=%d, normal source %d, weld method %d"),
+		Meshes.Num(), TotalVerts, TotalTris, MaxLODToCheck,
+		(int32)FTransvoxelMesher::GetNormalSource(), (int32)FTransvoxelMesher::GetNormalWeldMethod());
+
+	if (Meshes.Num() == 0)
+	{
+		UE_LOG(LogVoxelTerrain, Warning, TEXT("SeamCheck: no resident meshes at these LODs, nothing to measure."));
+		return;
+	}
+
+	TArray<FSeamAngleHistogram> VertexStats;
+	VertexStats.Init(FSeamAngleHistogram(), (MaxL + 1) * SeamKindCount);
+
+	TArray<FSeamEdgeStats> EdgeStats;
+	EdgeStats.Init(FSeamEdgeStats(), (MaxL + 1) * SeamKindCount);
+
+	// Shared positions and shared edges per pair of LODs: the LOD interface census has to be
+	// attributable to the coarse/fine pair it belongs to, otherwise "the seam at LOD1<->LOD0" and
+	// "the seam at LOD2<->LOD1" are the same number.
+	int64 LodPairVerts[VoxelLOD::MaxLOD + 1][VoxelLOD::MaxLOD + 1][SeamKindCount] = { 0 };
+	int64 LodPairEdges[VoxelLOD::MaxLOD + 1][VoxelLOD::MaxLOD + 1][SeamKindCount] = { 0 };
+
+	TArray<FSeamSample> Worst[SeamKindCount];
+
+	// ---------------- vertex census ----------------
+	// Scoped so the map is destroyed before the edge census starts: both are large and the peak is
+	// what the memory guard reacts to, not the sum of two capacities kept alive at once.
+	int64 PositionsSeenTwice = 0;
+	{
+	struct FSeamHead { int32 Mesh; int32 Vertex; };
+
+	TMap<FVertexPosKey, FSeamHead> Seen;
+	Seen.Reserve((int32)FMath::Min<int64>(TotalVerts, MAX_int32));
+
+	for (int32 mi = 0; mi < Meshes.Num(); ++mi)
+	{
+		const FSeamMesh& Sm = Meshes[mi];
+		const int32 NumV = Sm.M->Positions.Num();
+		const FVector3f* Pos = Sm.M->Positions.GetData();
+		const FVector3f* Nrm = Sm.M->Normals.GetData();
+
+		for (int32 v = 0; v < NumV; ++v)
+		{
+			const FVertexPosKey K = FVertexPosKey::From(Pos[v]);
+			const FSeamHead* Prev = Seen.Find(K);
+			if (!Prev)
+			{
+				Seen.Add(K, FSeamHead{ mi, v });
+				continue;
+			}
+
+			// Pair with the first occurrence only. Three or four meshes can meet at one corner of
+			// a coarse chunk; the head keeps every such vertex comparable to the same reference and
+			// the extra occurrences are counted rather than averaged in.
+			const FSeamMesh& So = Meshes[Prev->Mesh];
+			const int32 Kind = (Prev->Mesh == mi)
+				? SeamIntraChunk
+				: (So.Lod == Sm.Lod ? SeamSameLod : SeamLodInterface);
+			const int32 Lod = FMath::Max(So.Lod, Sm.Lod);
+
+			const FVector3f& NA = So.M->Normals[Prev->Vertex];
+			const FVector3f& NB = Nrm[v];
+			const double Step = AngleBetweenDegrees(FVector(NA), FVector(NB));
+
+			FSeamAngleHistogram& H = VertexStats[Lod * SeamKindCount + Kind];
+			H.Add(Step, NA == NB);
+
+			const int32 Lo = FMath::Min(So.Lod, Sm.Lod), Hi = FMath::Max(So.Lod, Sm.Lod);
+			++LodPairVerts[Lo][Hi][Kind];
+
+			if (Kind == SeamIntraChunk)
+			{
+				++PositionsSeenTwice;
+				const int32 Plane = ClassifySeamPlane(Pos[v], Sm.OriginL0, Sm.Lod);
+				if (Plane == 1)      ++H.Pulled;
+				else if (Plane == 0) ++H.Primary;
+			}
+
+			if (MaxDetailReports > 0)
+			{
+				FSeamSample S;
+				S.StepDeg = Step;
+				S.LodA = So.Lod; S.LodB = Sm.Lod;
+				S.KeyA = So.Key; S.KeyB = Sm.Key;
+				S.At = FVector::ZeroVector;   // filled below from the position itself
+				S.At = (FVector)Pos[v];
+				S.NormalA = NA; S.NormalB = NB;
+				if (Worst[Kind].Num() < MaxDetailReports)
+				{
+					Worst[Kind].HeapPush(S);
+				}
+				else if (Step > Worst[Kind].HeapTop().StepDeg)
+				{
+					Worst[Kind].HeapPopDiscard();
+					Worst[Kind].HeapPush(S);
+				}
+			}
+		}
+	}
+
+	for (int32 L = 0; L <= MaxLODToCheck; ++L)
+	{
+		if (LodChunks[L] == 0) continue;
+
+		for (int32 Kind = 0; Kind < SeamKindCount; ++Kind)
+		{
+			const FSeamAngleHistogram& H = VertexStats[L * SeamKindCount + Kind];
+			if (H.Count == 0) continue;
+
+			UE_LOG(LogVoxelTerrain, Display,
+				TEXT("SeamCheck LOD%d verts [%s]: shared=%lld  bitwise-identical=%lld  step <1=%lld 1-5=%lld 5-15=%lld >=15=%lld  mean=%.4f p50=%.2f p90=%.2f p99=%.2f max=%.2f"),
+				L, SeamKindName(Kind), H.Count, H.Identical,
+				H.Wide[0], H.Wide[1], H.Wide[2], H.Wide[3],
+				H.Sum / (double)H.Count, H.Percentile(0.50), H.Percentile(0.90), H.Percentile(0.99), H.Max);
+
+			if (Kind == SeamIntraChunk)
+			{
+				UE_LOG(LogVoxelTerrain, Display,
+					TEXT("SeamCheck LOD%d verts [intra-chunk regular<->slab] planes: pulled=%lld  primary/pinch=%lld"),
+					L, H.Pulled, H.Primary);
+			}
+		}
+	}
+
+	}
+	// ---------------- edge census ----------------
+	//
+	// An edge is identified by the bit patterns of its two endpoints in canonical order, so the same
+	// edge seen from either side of a seam is the same key. The map value is the first occurrence
+	// packed as (mesh << 32 | triangle); the entry is removed as soon as it is paired, which keeps
+	// the peak at roughly the edges whose second side has not been reached yet instead of every
+	// edge of every resident mesh.
+	struct FSeamEdgeFirst { int32 Mesh; int32 Tri; };
+
+	TMap<FEdgePosKey, FSeamEdgeFirst> EdgeFirst;
+	EdgeFirst.Reserve((int32)FMath::Min<int64>(TotalTris * 3, MAX_int32));
+
+	TArray<FVector> FaceNormal;           // unit normal per triangle of the mesh being walked
+	int64 CrossMeshEdges = 0;
+
+	for (int32 mi = 0; mi < Meshes.Num(); ++mi)
+	{
+		const FSeamMesh& Sm = Meshes[mi];
+		const int32 NumV = Sm.M->Positions.Num();
+		const int32 NumI = Sm.M->Indices.Num();
+		const int32 NumT = NumI / 3;
+		const uint32* Idx = Sm.M->Indices.GetData();
+		const FVector3f* Pos = Sm.M->Positions.GetData();
+		const FVector3f* Nrm = Sm.M->Normals.GetData();
+
+		FaceNormal.SetNumUninitialized(NumT, EAllowShrinking::No);
+		for (int32 t = 0; t < NumT; ++t)
+		{
+			const int32 I0 = (int32)Idx[t * 3 + 0];
+			const int32 I1 = (int32)Idx[t * 3 + 1];
+			const int32 I2 = (int32)Idx[t * 3 + 2];
+			if (((uint32)I0 | (uint32)I1 | (uint32)I2) >= (uint32)NumV)
+			{
+				FaceNormal[t] = FVector::ZeroVector;
+				continue;
+			}
+			const FVector P0 = (FVector)Pos[I0], P1 = (FVector)Pos[I1], P2 = (FVector)Pos[I2];
+			FVector N = FVector::CrossProduct(P1 - P0, P2 - P0);
+			if (N.SizeSquared() > 1e-12) N.Normalize();
+			FaceNormal[t] = N;
+		}
+
+		for (int32 t = 0; t < NumT; ++t)
+		{
+			if (FaceNormal[t].SizeSquared() < 1e-12) continue;   // degenerate face carries no dihedral
+
+			const int32 A[3] = { (int32)Idx[t * 3 + 0], (int32)Idx[t * 3 + 1], (int32)Idx[t * 3 + 2] };
+
+			for (int32 e = 0; e < 3; ++e)
+			{
+				const int32 a = A[e];
+				const int32 b = A[(e + 1) % 3];
+				FVertexPosKey Ka = FVertexPosKey::From(Pos[a]);
+				FVertexPosKey Kb = FVertexPosKey::From(Pos[b]);
+				if (Ka == Kb) continue;         // a collapsed edge holds no seam information
+
+				FEdgePosKey Key;
+				Key.A = Ka < Kb ? Ka : Kb;
+				Key.B = Ka < Kb ? Kb : Ka;
+
+				const FSeamEdgeFirst* First = EdgeFirst.Find(Key);
+				if (!First)
+				{
+					EdgeFirst.Add(Key, FSeamEdgeFirst{ mi, t });
+					continue;
+				}
+
+				const int32 om = First->Mesh;
+				const int32 ot = First->Tri;
+				EdgeFirst.Remove(Key);
+
+				// Edges inside one mesh are RunNormalCheck's territory; measuring them twice would
+				// only make the totals look bigger.
+				if (om == mi) continue;
+
+				const FSeamMesh& So = Meshes[om];
+				const int32 ONumV = So.M->Positions.Num();
+				const uint32* OIdx = So.M->Indices.GetData();
+				const FVector3f* OPos = So.M->Positions.GetData();
+				const FVector3f* ONrm = So.M->Normals.GetData();
+
+				const int32 oa0 = (int32)OIdx[ot * 3 + 0];
+				const int32 oa1 = (int32)OIdx[ot * 3 + 1];
+				const int32 oa2 = (int32)OIdx[ot * 3 + 2];
+				if (((uint32)oa0 | (uint32)oa1 | (uint32)oa2) >= (uint32)ONumV) continue;
+
+				// The two faces wind the shared edge in opposite directions, so the endpoints only
+				// match after comparing their keys; pairing them wrongly would compare a vertex with
+				// its neighbour and report a step that is not there.
+				int32 oa = oa0, ob = oa1;
+				const FVertexPosKey O0 = FVertexPosKey::From(OPos[oa0]);
+				if (!(O0 == Ka))
+				{
+					// The shared edge is not the (0,1) edge of the other triangle: find it.
+					bool bFound = false;
+					for (int32 oe = 0; oe < 3 && !bFound; ++oe)
+					{
+						const int32 c = (int32)OIdx[ot * 3 + oe];
+						const int32 d = (int32)OIdx[ot * 3 + (oe + 1) % 3];
+						const FVertexPosKey Kc = FVertexPosKey::From(OPos[c]);
+						const FVertexPosKey Kd = FVertexPosKey::From(OPos[d]);
+						if (Kc == Ka && Kd == Kb) { oa = c; ob = d; bFound = true; }
+						else if (Kc == Kb && Kd == Ka) { oa = d; ob = c; bFound = true; }
+					}
+					if (!bFound) continue;   // not the same edge after all: a hash collision is not possible
+				}
+
+				const int32 Kind = (So.Lod == Sm.Lod) ? SeamSameLod : SeamLodInterface;
+				const int32 Lod = FMath::Max(So.Lod, Sm.Lod);
+				FSeamEdgeStats& ES = EdgeStats[Lod * SeamKindCount + Kind];
+				++ES.Edges;
+				++CrossMeshEdges;
+
+				const int32 Lo = FMath::Min(So.Lod, Sm.Lod), Hi = FMath::Max(So.Lod, Sm.Lod);
+				++LodPairEdges[Lo][Hi][Kind];
+
+				// The other face's normal: recomputed rather than cached, because the cache is only
+				// the current mesh's and re-deriving it from the same positions is exact.
+				const FVector P0 = (FVector)OPos[oa0], P1 = (FVector)OPos[oa1], P2 = (FVector)OPos[oa2];
+				FVector ON = FVector::CrossProduct(P1 - P0, P2 - P0);
+				if (ON.SizeSquared() <= 1e-12)
+				{
+					++ES.SkippedDegenerate;
+					continue;
+				}
+				ON.Normalize();
+
+				const double Dihedral = AngleBetweenDegrees(FaceNormal[t], ON);
+				ES.Dihedral.Add(Dihedral, FaceNormal[t] == ON);
+				if (Dihedral < 5.0)  ++ES.FlatGeometry;
+				if (Dihedral >= 15.0) ++ES.CreasedGeometry;
+
+				const double StepA = AngleBetweenDegrees(FVector(Nrm[a]), FVector(ONrm[oa]));
+				const double StepB = AngleBetweenDegrees(FVector(Nrm[b]), FVector(ONrm[ob]));
+				const double Step = FMath::Max(StepA, StepB);
+				ES.Step.Add(Step, Nrm[a] == ONrm[oa] && Nrm[b] == ONrm[ob]);
+
+				if (Dihedral < 5.0 && Step >= 15.0) ++ES.FlatButStepping;
+
+				if (MaxDetailReports > 0)
+				{
+					FSeamSample S;
+					S.StepDeg = Step;
+					S.LodA = So.Lod; S.LodB = Sm.Lod;
+					S.KeyA = So.Key; S.KeyB = Sm.Key;
+					S.At = (FVector)Pos[a];
+					S.NormalA = Nrm[a]; S.NormalB = ONrm[oa];
+					if (Worst[Kind].Num() < MaxDetailReports)
+					{
+						Worst[Kind].HeapPush(S);
+					}
+					else if (Step > Worst[Kind].HeapTop().StepDeg)
+					{
+						Worst[Kind].HeapPopDiscard();
+						Worst[Kind].HeapPush(S);
+					}
+				}
+			}
+		}
+	}
+
+	for (int32 L = 0; L <= MaxLODToCheck; ++L)
+	{
+		if (LodChunks[L] == 0) continue;
+
+		for (int32 Kind = 0; Kind < SeamKindCount; ++Kind)
+		{
+			const FSeamEdgeStats& ES = EdgeStats[L * SeamKindCount + Kind];
+			if (ES.Edges == 0) continue;
+
+			UE_LOG(LogVoxelTerrain, Display,
+				TEXT("SeamCheck LOD%d edges [%s]: cross-mesh=%lld  dihedral <1=%lld 1-5=%lld 5-15=%lld >=15=%lld mean=%.2f max=%.2f  |  normal step <1=%lld 1-5=%lld 5-15=%lld >=15=%lld mean=%.4f p99=%.2f max=%.2f"),
+				L, SeamKindName(Kind), ES.Edges,
+				ES.Dihedral.Wide[0], ES.Dihedral.Wide[1], ES.Dihedral.Wide[2], ES.Dihedral.Wide[3],
+				ES.Dihedral.Sum / (double)ES.Dihedral.Count, ES.Dihedral.Max,
+				ES.Step.Wide[0], ES.Step.Wide[1], ES.Step.Wide[2], ES.Step.Wide[3],
+				ES.Step.Count ? ES.Step.Sum / (double)ES.Step.Count : 0.0,
+				ES.Step.Percentile(0.99), ES.Step.Max);
+
+			UE_LOG(LogVoxelTerrain, Display,
+				TEXT("SeamCheck LOD%d edges [%s] attribution: flat geometry (<5 deg fold)=%lld  crease (>=15 deg fold)=%lld  flat geometry with normals >=15 deg apart=%lld  degenerate skipped=%lld"),
+				L, SeamKindName(Kind), ES.FlatGeometry, ES.CreasedGeometry, ES.FlatButStepping, ES.SkippedDegenerate);
+		}
+	}
+
+	// Which coarse/fine pair each interface number belongs to.
+	for (int32 Lo = 0; Lo <= MaxLODToCheck; ++Lo)
+	{
+		for (int32 Hi = Lo; Hi <= MaxLODToCheck; ++Hi)
+		{
+			for (int32 Kind = 0; Kind < SeamKindCount; ++Kind)
+			{
+				if (LodPairVerts[Lo][Hi][Kind] == 0 && LodPairEdges[Lo][Hi][Kind] == 0) continue;
+				UE_LOG(LogVoxelTerrain, Display,
+					TEXT("SeamCheck pair LOD%d<->LOD%d [%s]: shared verts=%lld  shared edges=%lld"),
+					Lo, Hi, SeamKindName(Kind), LodPairVerts[Lo][Hi][Kind], LodPairEdges[Lo][Hi][Kind]);
+			}
+		}
+	}
+
+	// The acceptance line: the cross-chunk categories are what the eye reads as a seam, and the
+	// intra-chunk maximum is what the weld pass has to bring to zero.
+	{
+		int64 CrossVerts = 0, CrossSteep = 0, IntraVerts = 0, IntraEdges = 0, CrossEdges = 0;
+		double CrossSum = 0.0, IntraMax = 0.0;
+		FSeamAngleHistogram CrossAll, IntraAll;
+
+		for (int32 L = 0; L <= MaxLODToCheck; ++L)
+		{
+			for (int32 Kind = 0; Kind < SeamKindCount; ++Kind)
+			{
+				const FSeamAngleHistogram& H = VertexStats[L * SeamKindCount + Kind];
+				if (Kind == SeamIntraChunk)
+				{
+					IntraVerts += H.Count;
+					IntraAll.Identical += H.Identical;
+					IntraAll.Wide[0] += H.Wide[0];
+					IntraAll.Wide[1] += H.Wide[1];
+					IntraAll.Wide[2] += H.Wide[2];
+					IntraAll.Wide[3] += H.Wide[3];
+					IntraAll.Count += H.Count;
+					IntraAll.Sum += H.Sum;
+					if (H.Max > IntraMax) IntraMax = H.Max;
+				}
+				else
+				{
+					CrossVerts += H.Count;
+					CrossSum += H.Sum;
+					CrossSteep += H.Wide[3];
+					for (int32 B = 0; B < FSeamAngleHistogram::Buckets; ++B)
+					{
+						CrossAll.Hist[B] += H.Hist[B];
+					}
+					CrossAll.Count += H.Count;
+					CrossAll.Identical += H.Identical;
+					CrossAll.Sum += H.Sum;
+					if (H.Max > CrossAll.Max) CrossAll.Max = H.Max;
+				}
+
+				const FSeamEdgeStats& ES = EdgeStats[L * SeamKindCount + Kind];
+				if (Kind == SeamIntraChunk) IntraEdges += ES.Edges;
+				else CrossEdges += ES.Edges;
+			}
+		}
+
+		const double CrossMean = CrossVerts ? CrossSum / (double)CrossVerts : 0.0;
+		const double CrossShare = CrossVerts ? 100.0 * (double)CrossSteep / (double)CrossVerts : 0.0;
+		const double IntraMean = IntraVerts ? IntraAll.Sum / (double)IntraVerts : 0.0;
+
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SeamCheck summary: cross-chunk shared verts=%lld mean=%.4f deg p50=%.2f p90=%.2f p99=%.2f max=%.2f  >=15 deg=%lld (%.2f %%)  bitwise-identical=%lld"),
+			CrossVerts, CrossMean, CrossAll.Percentile(0.50), CrossAll.Percentile(0.90),
+			CrossAll.Percentile(0.99), CrossAll.Max, CrossSteep, CrossShare, CrossAll.Identical);
+
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SeamCheck summary: intra-chunk regular<->slab shared verts=%lld mean=%.4f deg max=%.4f deg  bitwise-identical=%lld  (cross-mesh edges=%lld, intra edges=%lld, positions seen twice=%lld)"),
+			IntraVerts, IntraMean, IntraMax, IntraAll.Identical, CrossEdges, IntraEdges, PositionsSeenTwice);
+
+		const bool bCrossOk  = CrossVerts == 0 || (CrossMean < 0.5 && CrossAll.Percentile(0.99) < 2.0 && CrossShare < 0.1);
+		const bool bIntraOk  = IntraMax < 0.01;
+
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SeamCheck RESULT %s: cross-chunk mean %.4f (want <0.500), p99 %.2f (want <2.00), >=15 deg share %.2f %% (want <0.10), intra-chunk max step %.4f (want <0.01)"),
+			(bCrossOk && bIntraOk) ? TEXT("SEAM NORMALS CONTINUOUS") : TEXT("SEAM NORMALS STEP"),
+			CrossMean, CrossAll.Percentile(0.99), CrossShare, IntraMax);
+	}
+
+	{
+		const auto Mem = FPlatformMemory::GetStats();
+		UE_LOG(LogVoxelTerrain, Display,
+			TEXT("SeamCheck memory: resident meshes=%d  verts=%lld  used %.2f GiB physical, peak %.2f GiB virtual, available %.2f GiB virtual"),
+			ChunkMeshes.Num(), TotalVerts,
+			(double)Mem.UsedPhysical / (1024.0 * 1024.0 * 1024.0),
+			(double)Mem.PeakUsedVirtual / (1024.0 * 1024.0 * 1024.0),
+			(double)Mem.AvailableVirtual / (1024.0 * 1024.0 * 1024.0));
+	}
+
+	static const TCHAR* const KindPrefix[SeamKindCount] =
+	{
+		TEXT("  intra-chunk seam at"),
+		TEXT("  same-LOD seam at"),
+		TEXT("  LOD interface seam at")
+	};
+
+	for (int32 Kind = 0; Kind < SeamKindCount; ++Kind)
+	{
+		for (int32 i = Worst[Kind].Num() - 1; i >= 0; --i)
+		{
+			const FSeamSample& S = Worst[Kind][i];
+			UE_LOG(LogVoxelTerrain, Display,
+				TEXT("%s (%.1f, %.1f, %.1f): chunk (%d, %d, %d) LOD%d normal (%.3f, %.3f, %.3f) vs chunk (%d, %d, %d) LOD%d normal (%.3f, %.3f, %.3f), %.2f deg apart"),
+				KindPrefix[Kind], S.At.X, S.At.Y, S.At.Z,
+				S.KeyA.X, S.KeyA.Y, S.KeyA.Z, S.LodA, S.NormalA.X, S.NormalA.Y, S.NormalA.Z,
+				S.KeyB.X, S.KeyB.Y, S.KeyB.Z, S.LodB, S.NormalB.X, S.NormalB.Y, S.NormalB.Z,
+				S.StepDeg);
+		}
+	}
+}
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainSeamCheckCmd(
+    TEXT("VoxelTerrain.SeamCheck"),
+    TEXT("VoxelTerrain.SeamCheck [maxLod] [detail] : measure the normal step ACROSS chunk boundaries (NormalCheck only sees inside one mesh)."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        int32 RunCount = 0;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            const int32 MaxLod = Args.Num() > 0 ? FMath::Clamp(FCString::Atoi(*Args[0]), 0, VoxelLOD::MaxLOD)
+                : VoxelLOD::MaxLOD;
+            const int32 Detail = Args.Num() > 1 ? FMath::Clamp(FCString::Atoi(*Args[1]), 0, 64) : 8;
+            Comp->RunSeamCheck(MaxLod, Detail);
+            ++RunCount;
+        }
+
+        if (RunCount == 0)
+        {
+            UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.SeamCheck: no UVoxelTerrainComponent instance in this world."));
+        }
+    }));
+
+// Console entry: VoxelTerrain.CoarseCoverFirst [0|1] - fill the world coarse first, or fine first.
+// Both leave nothing drawn with a hole in it; they differ in what is drawn while the load runs, and in how
+// much meshing is thrown away to get there.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainCoarseCoverFirstCmd(
+    TEXT("VoxelTerrain.CoarseCoverFirst"),
+    TEXT("VoxelTerrain.CoarseCoverFirst [0|1] : 1 lets a coarse chunk generate and mesh at once, band-less where its finer neighbours do not exist yet, and re-mesh in place when they land (the far region is covered from the first seconds of a load, at the cost of meshing that is thrown away). 0 keeps the current schedule where a coarse chunk waits for the finer neighbour its band would be built against (cheaper in CPU, but the far ring appears only after the near rings are done). Clears the coverage-gap counters so the two settings can be compared in one session."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        const bool bNewValue = Args.Num() > 0 ? (FCString::Atoi(*Args[0]) != 0) : true;
+
+        int32 RunCount = 0;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            if (Comp->bCoarseCoverFirst != bNewValue)
+            {
+                Comp->bCoarseCoverFirst = bNewValue;
+                Comp->ChunkGeometryAbsentSince.Reset();
+                Comp->ChunkGeometryTornDown.Reset();
+            }
+            ++RunCount;
+        }
+
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CoverageChunks, -VoxelChunkTiming::Counters.CoverageChunks);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CoverageNs, -VoxelChunkTiming::Counters.CoverageNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CoverageMaxNs, -VoxelChunkTiming::Counters.CoverageMaxNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshGapChunks, -VoxelChunkTiming::Counters.RemeshGapChunks);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshGapNs, -VoxelChunkTiming::Counters.RemeshGapNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshGapMaxNs, -VoxelChunkTiming::Counters.RemeshGapMaxNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshInPlaceChunks, -VoxelChunkTiming::Counters.RemeshInPlaceChunks);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshLatticeChanged, -VoxelChunkTiming::Counters.RemeshLatticeChanged);
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("CoarseCoverFirst: %d voxel terrain(s) now %s (a coarse chunk waits for a finer neighbour: %s; coverage-gap counters cleared)"),
+            RunCount,
+            bNewValue ? TEXT("coarse first") : TEXT("fine first"),
+            bNewValue ? TEXT("no") : TEXT("yes"));
+    }));
+
+// Console entry: VoxelTerrain.RemeshInPlace [0|1] - the A/B switch of the two re-mesh paths, and the
+// coverage-gap census reset that makes the two halves of one session comparable.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainRemeshInPlaceCmd(
+    TEXT("VoxelTerrain.RemeshInPlace"),
+    TEXT("VoxelTerrain.RemeshInPlace [0|1] : keep a chunk's current mesh on screen while its replacement is generated (1, the default), or drop the chunk first (0, the old behaviour that leaves a hole for the duration of the worker task). Clears the coverage-gap counters so the two settings can be compared in one session."),
+    FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+    {
+        if (!World) return;
+
+        const bool bNewValue = Args.Num() > 0 ? (FCString::Atoi(*Args[0]) != 0) : true;
+
+        int32 RunCount = 0;
+        for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+        {
+            UVoxelTerrainComponent* Comp = *It;
+            if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+            if (Comp->bReplaceChunkMeshInPlace != bNewValue)
+            {
+                Comp->bReplaceChunkMeshInPlace = bNewValue;
+                // A chunk torn down under the old setting is still missing its replacement; drop the census
+                // entries so a later report does not charge the previous mode's gap to this one.
+                Comp->ChunkGeometryAbsentSince.Reset();
+                Comp->ChunkGeometryTornDown.Reset();
+            }
+            ++RunCount;
+        }
+
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CoverageChunks, -VoxelChunkTiming::Counters.CoverageChunks);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CoverageNs, -VoxelChunkTiming::Counters.CoverageNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.CoverageMaxNs, -VoxelChunkTiming::Counters.CoverageMaxNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshGapChunks, -VoxelChunkTiming::Counters.RemeshGapChunks);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshGapNs, -VoxelChunkTiming::Counters.RemeshGapNs);
+        FPlatformAtomics::InterlockedAdd(&VoxelChunkTiming::Counters.RemeshGapMaxNs, -VoxelChunkTiming::Counters.RemeshGapMaxNs);
+
+        UE_LOG(LogVoxelTerrain, Display,
+            TEXT("RemeshInPlace: %d voxel terrain(s) now %s (re-mesh keeps the old mesh on screen: %s; coverage-gap counters cleared)"),
+            RunCount,
+            bNewValue ? TEXT("in place") : TEXT("teardown first"),
+            bNewValue ? TEXT("yes") : TEXT("no"));
+    }));
+
+void UVoxelTerrainComponent::QueueSeamCheckAfterSelfTest(int32 MaxLodToCheck, int32 DetailReports)
+{
+    bPendingSeamCheck = true;
+    PendingSeamCheckLod = FMath::Clamp(MaxLodToCheck, 0, VoxelLOD::MaxLOD);
+    PendingSeamCheckDetail = FMath::Clamp(DetailReports, 0, 64);
+
+    if (!bAutoSelfTest || AutoSelfTestRunsLeft <= 0)
+    {
+        UE_LOG(LogVoxelTerrain, Warning,
+            TEXT("SeamCheck: queued but no SelfTest run is scheduled; run VoxelTerrain.AutoSelfTest first."));
+    }
+
+    UE_LOG(LogVoxelTerrain, Display, TEXT("SeamCheck: queued for LOD <= %d"), PendingSeamCheckLod);
+}
+
+// Schedule a whole-set re-mesh. Only exists to make the mesh stage measurable: VoxelTerrain.RebuildChunks
+// itself has to be typed by hand, and a scripted A/B needs it to land after the view has settled.
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoRebuildChunksCmd(
+	TEXT("VoxelTerrain.AutoRebuildChunks"),
+	TEXT("VoxelTerrain.AutoRebuildChunks [delaySec] [normalSource] [weldMethod] : drop and re-request every resident chunk mesh on every voxel terrain in this world once the delay has passed, optionally switching VoxelTerrain.NormalSource and VoxelTerrain.NormalWeld first (-1 leaves a setting alone). Several of these on one command line measure one mesher setting after another in the same process, on the same resident chunk set."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (!World) return;
+
+		const float Delay = Args.Num() > 0 ? FCString::Atof(*Args[0]) : 60.f;
+		const int32 Source = Args.Num() > 1 ? FCString::Atoi(*Args[1]) : -1;
+		const int32 Weld = Args.Num() > 2 ? FCString::Atoi(*Args[2]) : -1;
+
+		int32 Scheduled = 0;
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+			Comp->ScheduleResidentRebuild(FPlatformTime::Seconds() + Delay, Source, Weld);
+			++Scheduled;
+		}
+
+		if (Scheduled == 0)
+		{
+			UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoRebuildChunks: no UVoxelTerrainComponent in the world."));
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GVoxelTerrainAutoSeamCheckCmd(
+	TEXT("VoxelTerrain.AutoSeamCheck"),
+	TEXT("VoxelTerrain.AutoSeamCheck [maxLod] [detail] : run the cross-chunk seam normal pass after the scheduled SelfTest."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		if (!World) return;
+
+		for (TObjectIterator<UVoxelTerrainComponent> It; It; ++It)
+		{
+			UVoxelTerrainComponent* Comp = *It;
+			if (!IsValid(Comp) || Comp->IsTemplate() || Comp->GetWorld() != World) continue;
+
+			const int32 MaxLod = Args.Num() > 0 ? FMath::Clamp(FCString::Atoi(*Args[0]), 0, VoxelLOD::MaxLOD)
+				: VoxelLOD::MaxLOD;
+			const int32 Detail = Args.Num() > 1 ? FMath::Clamp(FCString::Atoi(*Args[1]), 0, 64) : 8;
+			Comp->QueueSeamCheckAfterSelfTest(MaxLod, Detail);
+			return;
+		}
+
+		UE_LOG(LogVoxelTerrain, Warning, TEXT("VoxelTerrain.AutoSeamCheck: no UVoxelTerrainComponent in the world."));
+	}));
 // Console entry: VoxelTerrain.RebuildChunks - drop and re-request every resident chunk mesh.
 // The normal source itself is the console variable VoxelTerrain.NormalSource (0 / 1 / 2), so it
 // is set the usual way: `VoxelTerrain.NormalSource 1`, or -VoxelTerrain.NormalSource=1 on the
@@ -5073,8 +6408,8 @@ static FAutoConsoleCommandWithWorld GVoxelTerrainRebuildChunksCmd(
     {
         if (!World) return;
 
-        UE_LOG(LogVoxelTerrain, Display, TEXT("VoxelTerrain.RebuildChunks: normal source = %d (0 face, 1 flat face, 2 density gradient)"),
-            (int32)FTransvoxelMesher::GetNormalSource());
+        UE_LOG(LogVoxelTerrain, Display, TEXT("VoxelTerrain.RebuildChunks: normal source = %d (0 face, 1 flat face, 2 density gradient, 3 welded face), weld method = %d (0 hash, 1 sort)"),
+            (int32)FTransvoxelMesher::GetNormalSource(), (int32)FTransvoxelMesher::GetNormalWeldMethod());
 
         int32 RunCount = 0;
         int32 Rebuilt = 0;

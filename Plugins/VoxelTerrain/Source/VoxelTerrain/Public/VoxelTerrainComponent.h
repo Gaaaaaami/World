@@ -296,6 +296,49 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (DisplayName = "Max Concurrent Chunk Requests", ClampMin = "1"))
     int32 MaxConcurrentChunkRequests = 64;
 
+    /**
+     * Re-mesh a resident chunk **in place**: keep the mesh that is on screen while its replacement is
+     * being generated and overwrite it when the result lands, instead of dropping the chunk first.
+     *
+     * What it fixes is real and measured: a re-queued chunk used to be torn down first, so a chunk whose
+     * transition mask changed (a finer neighbour arrived or was evicted) sat empty for the whole worker
+     * task - 206-382 ms per chunk and 24-72 chunks per 5 s window while the view travelled one chunk every
+     * 5 s (`Saved/Logs/watertight_inplace0.log`). On, that column is 0 while the same re-meshes still run.
+     *
+     * It is shipped **off**, because the same run with it on leaves the resident set not watertight
+     * (`Saved/Logs/diag_gate_mode1.log`: LOD<=1 `cracks=7835 overlaps=15`, LOD<=2 `cracks=15996 overlaps=34`,
+     * concentrated in 40 LOD1 chunks, while `RemeshInPlace 0` in the same scenario is RESULT WATERTIGHT at
+     * every level). The two explanations that would make it safe are both measured out: every resident coarse
+     * chunk's stored transition mask agrees with its neighbours (`SelfTest mask agreement: 1590 coarse resident
+     * meshes all match their neighbours' mask`), and every in-place re-mesh regenerates its voxel lattice
+     * bitwise identically (`0 of them changed the lattice a coarser chunk is meshed against`). So a coarse
+     * chunk is keeping a mesh whose seam no longer matches the finer neighbour standing beside it, with both
+     * the mask and the samples claiming it should. Until that is understood, the teardown path is what keeps
+     * the watertight promise.
+     *
+     * Switchable live for the A/B with `VoxelTerrain.RemeshInPlace [0|1]`; the census that produced those
+     * numbers (`StreamDiag coverage gaps`, `SelfTest mask agreement`, the `RemeshInPlace:` lattice comparison)
+     * stays in the build.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel|Streaming", meta = (DisplayName = "Replace Chunk Mesh In Place"))
+    bool bReplaceChunkMeshInPlace = false;
+
+    /**
+     * Fill the world coarse first instead of fine first.
+     *
+     * A coarse chunk normally waits for the finer neighbour it would have to build a transition band
+     * against: meshing against a half-finished boundary used to buy a mesh that the mask change threw away
+     * a few ticks later. Waiting is free for the watertight contract, but it also postpones the coarse
+     * chunk's own voxel sampling, so the far ring appears only after the near rings are done - on a cold
+     * load that is several seconds of distant terrain missing.
+     *
+     * With this on, a coarse chunk is generated and meshed at once, band-less where its finer neighbours do
+     * not exist yet, and re-meshed in place when they land. Nothing is ever drawn with a hole in it: the
+     * far region shows coarse terrain first and is refined without disappearing.
+     * Default off - the wait is cheaper in CPU, and a level that is already loaded is the common case.
+     */
+    bool bCoarseCoverFirst = false;
+
     /** Master switch for the ProceduralMesh collision pool. When off, ProcessCollisionQueue() releases everything. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voxel")
     bool bGenerateCollision = true;
@@ -466,7 +509,37 @@ public:
 
     /** Drops and re-requests loaded LOD > 0 chunks overlapping a LOD0 voxel box (edits). */
     void InvalidateCoarseChunksInBox(const FIntVector& MinGrid, const FIntVector& MaxGrid);
-    void RequeueChunk(const FChunkKey& Key);
+    /**
+     * Drop a resident chunk mesh and request its replacement.
+     *
+     * Returns false when the replacement could not be requested yet - the chunk is already being
+     * generated, or a coarse chunk whose finer voxel sources are still in flight. In the second case the
+     * mesh that is already there is deliberately kept rather than leaving a hole for a frame, so the
+     * caller has to try again later.
+     */
+    bool RequeueChunk(const FChunkKey& Key);
+
+    /**
+     * Replace a resident chunk mesh without removing it first.
+     *
+     * The old mesh - its render resources and its collision - stays exactly where it is while the
+     * replacement is being generated, and the arrival overwrites it in place. This is the no-flicker path
+     * for a re-mesh that only changes *how* a chunk is tessellated: a transition mask changed by a finer
+     * neighbour arriving, an edit, or a rebuild after VoxelTerrain.NormalSource changed. The alternative
+     * (RequeueChunk) tears the chunk down first, which leaves a whole chunk - 64 m of terrain at LOD1 -
+     * with nothing drawn in it for the duration of the worker task.
+     *
+     * Returns false when the replacement could not be requested yet, in which case nothing was touched.
+     */
+    bool RemeshResidentChunkInPlace(const FChunkKey& Key);
+
+    /**
+     * Coverage-gap census: a chunk that is wanted and has no geometry is timed, and the duration is
+     * reported when its mesh arrives. Two causes are counted apart because they have different fixes:
+     * a chunk that has never existed (generation latency) and a chunk that was torn down to be re-meshed.
+     */
+    void NoteChunkGeometryAbsent(const FChunkKey& Key, double Now, bool bTornDown);
+    void NoteChunkGeometryArrived(const FChunkKey& Key, double Now, bool bWasTornDownForRemesh);
 
     /**
      * Streaming footprint, in bytes: the CPU side of what is resident (voxel caches + mesh copies)
@@ -559,8 +632,21 @@ public:
     /**
      * Drops and re-requests every resident chunk mesh. Debug entry for a change that only
      * affects chunks meshed after it - VoxelTerrain.NormalSource being the one.
+     *
+     * One call is usually not enough: a chunk that is already being generated cannot be re-requested,
+     * and a coarse chunk whose finer voxel sources are in flight keeps its mesh instead of opening a
+     * hole. Both are re-attempted by the follow-up passes this schedules for itself (see RebuildRetriesLeft).
      */
     int32 RebuildResidentChunks();
+
+    /**
+     * One pass over RebuildPendingKeys - the chunks a rebuild could not re-request yet - and the follow-up
+     * passes it schedules while any of them is still waiting. Only these keys are touched, so the finer
+     * voxel data a coarse chunk needs is left alone and can settle.
+     */
+    int32 ContinueResidentRebuild();
+
+    TSet<FChunkKey> RebuildPendingKeys;
     /**
      * Debug: runs the manifold / watertight check over every resident chunk mesh, the same
      * test Tools/tv_lod3.py runs offline. Also reachable from the console as
@@ -636,6 +722,26 @@ public:
     int32 PendingNormalCheckDetail = 8;
 
     /**
+     * The same measurement as RunNormalCheck, taken across chunk boundaries instead of inside one
+     * mesh: a census of every stored position that occurs in more than one place, and of every
+     * triangle edge that occurs in two meshes, split by who owns the two sides (this chunk's own
+     * regular cells against this chunk's transition slab, two chunks of the same LOD, a slab and
+     * the finer chunk across the interface plane).
+     *
+     * RunNormalCheck cannot see any of it because its edge map is rebuilt per chunk, which is why
+     * a band can score "all stored normals agree with their geometry" there and still show a hard
+     * line on screen.
+     */
+    void RunSeamCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 8) const;
+
+    /** Debug: queue the cross-chunk seam pass to run once streaming has settled. */
+    void QueueSeamCheckAfterSelfTest(int32 MaxLodToCheck, int32 DetailReports);
+
+    bool bPendingSeamCheck = false;
+    int32 PendingSeamCheckLod = 2;
+    int32 PendingSeamCheckDetail = 8;
+
+    /**
      * Vertex identity tolerance for the watertight check, in quantisation steps per LOD0 voxel.
      *
      * 64 is the shipped tolerance and 1024 the strict probe; -1 asks for the strictest the check can
@@ -682,6 +788,15 @@ public:
      * line; see VoxelTerrain.AutoQuit.
      */
     void ScheduleQuit(double DueTime);
+
+    /**
+     * Debug: re-mesh every resident chunk at DueTime (VoxelTerrain.AutoRebuildChunks).
+     *
+     * Same reason as ScheduleStreamRadius: a scripted A/B of mesher settings needs the whole resident set
+     * re-meshed once, after the view has settled, so the StreamDiag cost lines measure the same chunk set
+     * twice instead of two different streaming histories.
+     */
+    void ScheduleResidentRebuild(double DueTime, int32 NormalSource = -1, int32 WeldMethod = -1);
 
     /**
      * Switch the streaming window at a due time (VoxelTerrain.AutoStreamRadius). The point is an A/B in one
@@ -749,6 +864,23 @@ public:
     /** Chunks with an async task in flight; prevents duplicate requests in StreamTick(). */
     TSet<FChunkKey> RequestedChunks;
 
+    /**
+     * Resident chunks whose replacement mesh is in flight (see RemeshResidentChunkInPlace). The old mesh
+     * stays in ChunkMeshes and keeps being drawn, so a re-mesh cannot open a hole; the set exists so the
+     * mask scan does not re-dispatch the same chunk on every tick, and so a coarser chunk that would
+     * sample this one as a finer source defers instead of building against data that is about to change.
+     */
+    TSet<FChunkKey> RemeshingChunks;
+
+    /** Coverage-gap census: when a chunk last stopped having geometry, or when it was first demanded.
+      * Read at install time by NoteChunkGeometryArrived; pruned by the unload rules and the streaming scan. */
+    TMap<FChunkKey, double> ChunkGeometryAbsentSince;
+
+    /** Of those, the ones that stopped having geometry because a re-mesh tore them down (rather than
+      * never having existed) - reported apart, because that gap is the part the streaming controls. */
+    TSet<FChunkKey> ChunkGeometryTornDown;
+
+
     /** Debug bookkeeping for bAutoSelfTest / ScheduleSelfTest(). */
     double SelfTestDueTime = 0.0;
     int32 AutoSelfTestRunsLeft = 0;
@@ -774,6 +906,25 @@ public:
 
     /** Exit queued by VoxelTerrain.AutoQuit; negative due time means none queued. */
     double QuitDueTime = -1.0;
+
+    /** Re-mesh queued by VoxelTerrain.AutoRebuildChunks, kept in due-time order. */
+    struct FQueuedChunkRebuild
+    {
+        double DueTime = 0.0;
+        /** Mesher settings to switch to first; -1 leaves that setting alone. */
+        int32 NormalSource = -1;
+        int32 WeldMethod = -1;
+    };
+    TArray<FQueuedChunkRebuild> QueuedRebuilds;
+
+    /**
+     * Re-request every resident chunk mesh, and keep trying while some of them were in flight.
+     * See RebuildResidentChunks; these are its retry budget.
+     */
+    static constexpr int32 RebuildRetriesMax = 5;
+    bool bRebuildRetrying = false;
+    int32 RebuildRetriesLeft = 0;
+    double RebuildRetryDueTime = -1.0;
 
     // Pending VoxelTerrain.AutoStreamRadius switch, applied by the streaming tick.
     double StreamRadiusDueTime = -1.0;

@@ -62,7 +62,51 @@ enum class EVoxelNormalSource : uint8
      * Legacy behaviour, kept only to A/B the two above: the central difference of the density
      * field described above.
      */
-    DensityGradient = 2
+    DensityGradient = 2,
+
+    /**
+     * FaceNormal, except that a vertex shares its vote sum with every vertex of the chunk mesh that
+     * sits on the *same* position. Two things make that necessary and neither is visible from
+     * inside one mesh:
+     *
+     *  - A chunk's regular cells and its transition slab are meshed by different code with
+     *    different crossing caches, and they write the same position twice: the watertight contract
+     *    puts the regular boundary layer's vertex and the slab's vertex at one point. ApplyFaceNormals
+     *    averages the triangles that use a vertex *index*, so the regular vertex only ever hears
+     *    the regular triangles and the slab vertex only the slab ones, and the two disagree. That
+     *    disagreement is the hard edge at the transition band; VoxelTerrain.SeamCheck measures it.
+     *  - The same happens across a chunk boundary, where a coarse chunk's slab and the finer chunk
+     *    on the far side of the interface plane meet.
+     *
+     * Only Normals is written. Positions, indices and the lattice arithmetic are untouched, so a
+     * mesh built this way is exactly as watertight as one built with FaceNormal - VoxelTerrain
+     * .AutoSelfTest / VoxelTerrain.WatertightCheck is the proof, not this comment.
+     *
+     * The pass has to run after the whole chunk is meshed, slab included, which is why this mode
+     * skips the per-face pass of GenerateTransitionFace and the component runs one pass per chunk.
+     */
+    FaceNormalWelded = 3
+};
+
+/**
+ * How EVoxelNormalSource::FaceNormalWelded finds the vertices that share a position.
+ *
+ * Both groupings accumulate a vertex's votes in ascending vertex-index order, so they write bitwise
+ * identical normals and differ only in cost and in peak allocation. Both stay selectable because
+ * the whole question is what welding a chunk mesh costs: a hash table over a few tens of thousands
+ * of positions versus sorting the same few tens of thousands. VoxelTerrain.NormalWeld 0 = hash,
+ * 1 = sort.
+ */
+enum class EVoxelNormalWeldMethod : uint8
+{
+    /** Accumulate in a hash table keyed by the position bits while walking the vertices. */
+    Hash = 0,
+
+    /** Sort the vertex indices by that key, then scan each run of equal keys. */
+    Sort = 1,
+
+    /** Take it from VoxelTerrain.NormalWeld. */
+    Auto = 2
 };
 
 class VOXELTERRAIN_API FTransvoxelMesher
@@ -78,6 +122,12 @@ public:
      */
     static EVoxelNormalSource GetNormalSource();
     static void SetNormalSource(EVoxelNormalSource InSource);
+
+    /**
+     * Which grouping FaceNormalWelded uses (VoxelTerrain.NormalWeld, 0 hash / 1 sort). Resolved to
+     * Hash or Sort, never to Auto.
+     */
+    static EVoxelNormalWeldMethod GetNormalWeldMethod();
 
     /**
      * Streaming path: the regular cells of a whole chunk.
@@ -152,6 +202,28 @@ public:
      * GenerateTransitionFace only touches the slab it appended to the shared vertex pool.
      */
     static void ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex);
+
+    /**
+     * The same vote sum as ApplyFaceNormals, with the vertices that share a position welded: a
+     * position key is the bit pattern of the stored FVector3f (FVertexPosKey), every vertex with
+     * that key accumulates into one sum, and the normalised result is written back to all of them.
+     *
+     * Bitwise identity is the criterion, exactly as it is for the watertight contract: the vertex a
+     * regular cell and a transition slab write twice is the same bits, and a position one ulp away
+     * is a crack that a shading pass must not paper over. Vertices that appear once are unaffected
+     * beyond the normalisation, so a chunk without a transition band is shaded exactly as with
+     * FaceNormal.
+     *
+     * Nothing is welded between two FVoxelMeshData buffers: two resident chunks that share a
+     * position cannot see each other's accumulator, and do not need to - both sides compute the
+     * same number from the same triangles on the same positions. Only the two sides of a seam that
+     * are in one buffer (a chunk's regular cells and its own slab) get merged here.
+     *
+     * Same range convention as ApplyFaceNormals: the triangles from FirstIndex must only reference
+     * vertices from FirstVertex on.
+     */
+    static void ApplyFaceNormalsWelded(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex,
+        EVoxelNormalWeldMethod Method = EVoxelNormalWeldMethod::Auto);
 
     /**
      * Flat variant: every triangle in Mesh.Indices[FirstIndex...] gets its own three vertices

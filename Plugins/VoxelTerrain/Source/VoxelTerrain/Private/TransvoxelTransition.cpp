@@ -367,6 +367,12 @@ void FTransvoxelMesher::GenerateTransitionFace(
 	}
 
 	// Shading pass, slab only: the regular cells this chunk already wrote keep their own normals.
+	//
+	// FaceNormalWelded is skipped here, and skipping it is the point of that mode: the regular
+	// boundary vertex and the slab vertex sitting on the same position are only welded by a pass that
+	// runs once, after the slab is appended. Per face, each side averages its own triangles and the
+	// two disagree at the position they are required to share - VoxelTerrain.SeamCheck counts those
+	// disagreements, and it is the hard edge this mode exists to remove.
 	if (NormalSource == EVoxelNormalSource::FlatFaceNormal)
 	{
 		ApplyFlatFaceNormals(Out, FirstIndexForNormals);

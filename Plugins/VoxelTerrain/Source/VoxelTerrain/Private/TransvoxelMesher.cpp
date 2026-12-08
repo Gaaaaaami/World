@@ -3,6 +3,7 @@
 #include "TransvoxelMesher.h"
 #include "Transvoxel.h"
 #include "HAL/IConsoleManager.h"
+#include "VoxelVertexKey.h"   // FVertexPosKey: the identity a welded normal is shared between two vertices
 
 namespace
 {
@@ -168,7 +169,8 @@ FColor ComputeVoxelVertexColor(const FVector3f& WorldPos, const FVector3f& Norma
 // difference a normal". The triangles are the geometry; the normal now comes out of them.
 // =====================================================================================
 
-// 0 = face normals (default), 1 = flat face normals, 2 = the old density gradient.
+// 0 = face normals (default), 1 = flat face normals, 2 = the old density gradient,
+// 3 = face normals welded by position (see EVoxelNormalSource::FaceNormalWelded).
 static TAutoConsoleVariable<int32> CVoxelNormalSource(
     TEXT("VoxelTerrain.NormalSource"),
     (int32)EVoxelNormalSource::FaceNormal,
@@ -176,7 +178,22 @@ static TAutoConsoleVariable<int32> CVoxelNormalSource(
     TEXT("  0 face normals (default) - area-weighted average of the planes of the triangles that use the vertex\n")
     TEXT("  1 flat face normals      - one normal per triangle, every triangle gets its own three vertices\n")
     TEXT("  2 density gradient       - the old finite difference of the density field (the banded / zebra shading)\n")
+    TEXT("  3 face normals, welded   - as 0, but a vertex shares its vote with every vertex on the same position\n")
     TEXT("Only chunks meshed after the change follow the new value; VoxelTerrain.RebuildChunks re-meshes everything resident."),
+    ECVF_Default);
+
+/**
+ * Which grouping the welded normal source uses to find the vertices that share a position. Both
+ * write bitwise identical normals - each accumulates a position's votes in ascending vertex-index
+ * order - so this only selects the cost, which is the thing that has to be measured.
+ */
+static TAutoConsoleVariable<int32> CVoxelNormalWeld(
+    TEXT("VoxelTerrain.NormalWeld"),
+    (int32)EVoxelNormalWeldMethod::Hash,
+    TEXT("How VoxelTerrain.NormalSource 3 groups the vertices that share a position:\n")
+    TEXT("  0 hash - one accumulator per distinct position, found while walking the vertices\n")
+    TEXT("  1 sort - vertex indices sorted by position key, then one scan over each run of equal keys\n")
+    TEXT("Both write the same numbers; VoxelTerrain.MeshDiag reports the time and the peak of each."),
     ECVF_Default);
 
 EVoxelNormalSource FTransvoxelMesher::GetNormalSource()
@@ -184,7 +201,15 @@ EVoxelNormalSource FTransvoxelMesher::GetNormalSource()
     const int32 Value = CVoxelNormalSource.GetValueOnAnyThread();
     if (Value == (int32)EVoxelNormalSource::FlatFaceNormal) return EVoxelNormalSource::FlatFaceNormal;
     if (Value == (int32)EVoxelNormalSource::DensityGradient) return EVoxelNormalSource::DensityGradient;
+    if (Value == (int32)EVoxelNormalSource::FaceNormalWelded) return EVoxelNormalSource::FaceNormalWelded;
     return EVoxelNormalSource::FaceNormal;
+}
+
+EVoxelNormalWeldMethod FTransvoxelMesher::GetNormalWeldMethod()
+{
+    const int32 Value = CVoxelNormalWeld.GetValueOnAnyThread();
+    if (Value == (int32)EVoxelNormalWeldMethod::Sort) return EVoxelNormalWeldMethod::Sort;
+    return EVoxelNormalWeldMethod::Hash;
 }
 
 void FTransvoxelMesher::SetNormalSource(EVoxelNormalSource InSource)
@@ -216,27 +241,21 @@ static FORCEINLINE FVector3f VoxelFaceNormal(const FVector3f& P0, const FVector3
     return FVector3f::CrossProduct(P2 - P0, P1 - P0);
 }
 
-void FTransvoxelMesher::ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex)
+/**
+ * The vote accumulation both shading passes run, shared on purpose: the welded pass and the plain
+ * one then start from bitwise the same numbers, so anything a comparison of the two shows is the
+ * welding and nothing else.
+ *
+ * A vote is the un-normalised plane normal of the triangle (see VoxelFaceNormal): its length is
+ * twice the triangle area, which is the weight a vertex normal should be voted with.
+ */
+static void AccumulateFaceNormalVotes(FVoxelMeshData& Mesh, int32 FirstIndex)
 {
     const int32 NumVerts = Mesh.Positions.Num();
     const int32 NumIndices = Mesh.Indices.Num();
-    if (NumVerts == 0 || NumIndices < 3)
-    {
-        return;
-    }
-
-    FirstIndex = FMath::Clamp(FirstIndex, 0, NumIndices);
-    FirstVertex = FMath::Clamp(FirstVertex, 0, NumVerts);
-    if (Mesh.Normals.Num() < NumVerts)
-    {
-        Mesh.Normals.SetNumUninitialized(NumVerts);
-    }
-
-    FVector3f* Normals = Mesh.Normals.GetData();
     const FVector3f* Positions = Mesh.Positions.GetData();
     const uint32* Indices = Mesh.Indices.GetData();
-
-    FMemory::Memzero(Normals + FirstVertex, sizeof(FVector3f) * (NumVerts - FirstVertex));
+    FVector3f* Normals = Mesh.Normals.GetData();
 
     for (int32 i = FirstIndex; i + 2 < NumIndices; i += 3)
     {
@@ -258,19 +277,168 @@ void FTransvoxelMesher::ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex,
         Normals[B] += Face;
         Normals[C] += Face;
     }
+}
+
+/**
+ * Unit length in place. The degenerate case keeps the fallback the plain pass uses, so a vertex
+ * with only degenerate triangles around it is shaded the same way whichever pass ran.
+ */
+static FORCEINLINE void NormalizeFaceNormal(FVector3f& N)
+{
+    const float LenSq = N.SizeSquared();
+    if (LenSq < 1e-12f)
+    {
+        // Only degenerate triangles around this vertex: no plane to average, keep the old
+        // up fallback instead of normalising float noise into a random direction.
+        N = FVector3f(0.f, 0.f, 1.f);
+        return;
+    }
+    N *= 1.0f / FMath::Sqrt(LenSq);
+}
+
+void FTransvoxelMesher::ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex)
+{
+    const int32 NumVerts = Mesh.Positions.Num();
+    const int32 NumIndices = Mesh.Indices.Num();
+    if (NumVerts == 0 || NumIndices < 3)
+    {
+        return;
+    }
+
+    FirstIndex = FMath::Clamp(FirstIndex, 0, NumIndices);
+    FirstVertex = FMath::Clamp(FirstVertex, 0, NumVerts);
+    if (Mesh.Normals.Num() < NumVerts)
+    {
+        Mesh.Normals.SetNumUninitialized(NumVerts);
+    }
+
+    FVector3f* Normals = Mesh.Normals.GetData();
+
+    FMemory::Memzero(Normals + FirstVertex, sizeof(FVector3f) * (NumVerts - FirstVertex));
+
+    AccumulateFaceNormalVotes(Mesh, FirstIndex);
 
     for (int32 v = FirstVertex; v < NumVerts; ++v)
     {
-        FVector3f& N = Normals[v];
-        const float LenSq = N.SizeSquared();
-        if (LenSq < 1e-12f)
+        NormalizeFaceNormal(Normals[v]);
+    }
+}
+
+void FTransvoxelMesher::ApplyFaceNormalsWelded(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex, EVoxelNormalWeldMethod Method)
+{
+    const int32 NumVerts = Mesh.Positions.Num();
+    const int32 NumIndices = Mesh.Indices.Num();
+    if (NumVerts == 0 || NumIndices < 3)
+    {
+        return;
+    }
+
+    FirstIndex = FMath::Clamp(FirstIndex, 0, NumIndices);
+    FirstVertex = FMath::Clamp(FirstVertex, 0, NumVerts);
+    if (Mesh.Normals.Num() < NumVerts)
+    {
+        Mesh.Normals.SetNumUninitialized(NumVerts);
+    }
+
+    if (Method == EVoxelNormalWeldMethod::Auto)
+    {
+        Method = GetNormalWeldMethod();
+    }
+
+    FVector3f* Normals = Mesh.Normals.GetData();
+    const FVector3f* Positions = Mesh.Positions.GetData();
+    const int32 WeldCount = NumVerts - FirstVertex;
+
+    FMemory::Memzero(Normals + FirstVertex, sizeof(FVector3f) * (NumVerts - FirstVertex));
+    AccumulateFaceNormalVotes(Mesh, FirstIndex);
+
+    if (Method == EVoxelNormalWeldMethod::Hash)
+    {
+        // thread_local because meshing runs on the thread pool: this is per-thread scratch reused
+        // from chunk to chunk, not state shared between them.
+        //
+        // The capacity is tracked here rather than asked for per call because TArray::Empty(N)
+        // resizes the allocation to exactly N: Empty(WeldCount) on every chunk would free and
+        // re-take the table whenever a chunk is smaller than the one before it.
+        static thread_local TMap<FVertexPosKey, FVector3f> Sums;
+        static thread_local int32 WeldCapacity = 0;
+
+        if (WeldCapacity < WeldCount)
         {
-            // Only degenerate triangles around this vertex: no plane to average, keep the old
-            // up fallback instead of normalising float noise into a random direction.
-            N = FVector3f(0.f, 0.f, 1.f);
-            continue;
+            WeldCapacity = WeldCount;
         }
-        N *= 1.0f / FMath::Sqrt(LenSq);
+        Sums.Empty(WeldCapacity);
+        Sums.Reserve(WeldCapacity);
+
+        // Accumulated in ascending vertex order, which is also the order the sort variant uses.
+        // Not incidental: floating point addition is not associative, and the two variants are only
+        // comparable - and the shading only reproducible - while both sum in one fixed order.
+        for (int32 v = FirstVertex; v < NumVerts; ++v)
+        {
+            Sums.FindOrAdd(FVertexPosKey::From(Positions[v])) += Normals[v];
+        }
+
+        for (auto& Pair : Sums)
+        {
+            NormalizeFaceNormal(Pair.Value);
+        }
+
+        // One position, one number. Every slot of a welded position gets the same value written to
+        // it, so the two sides of the seam cannot disagree even in the last bit.
+        for (int32 v = FirstVertex; v < NumVerts; ++v)
+        {
+            const FVector3f* Sum = Sums.Find(FVertexPosKey::From(Positions[v]));
+            Normals[v] = Sum ? *Sum : FVector3f(0.f, 0.f, 1.f);
+        }
+        return;
+    }
+
+    // The same groups, found by ordering the vertex slots by their position key instead of hashing.
+    struct FWeldEntry
+    {
+        FVertexPosKey Key;
+        int32 Vertex = 0;
+    };
+
+    static thread_local TArray<FWeldEntry> Entries;
+
+    Entries.SetNumUninitialized(WeldCount, EAllowShrinking::No);
+    for (int32 i = 0; i < WeldCount; ++i)
+    {
+        const int32 v = FirstVertex + i;
+        Entries[i].Key = FVertexPosKey::From(Positions[v]);
+        Entries[i].Vertex = v;
+    }
+
+    // Position key first, vertex slot second. The tie-break is not decoration: it fixes the order
+    // the votes are added in, which is what makes this sum bitwise equal to the hash variant's.
+    Entries.Sort([](const FWeldEntry& A, const FWeldEntry& B)
+    {
+        if (!(A.Key == B.Key)) return A.Key < B.Key;
+        return A.Vertex < B.Vertex;
+    });
+
+    for (int32 i = 0; i < WeldCount;)
+    {
+        const FVertexPosKey& Key = Entries[i].Key;
+        int32 j = i + 1;
+        while (j < WeldCount && Entries[j].Key == Key)
+        {
+            ++j;
+        }
+
+        FVector3f Sum = FVector3f::ZeroVector;
+        for (int32 k = i; k < j; ++k)
+        {
+            Sum += Normals[Entries[k].Vertex];
+        }
+        NormalizeFaceNormal(Sum);
+        for (int32 k = i; k < j; ++k)
+        {
+            Normals[Entries[k].Vertex] = Sum;
+        }
+
+        i = j;
     }
 }
 
@@ -679,6 +847,10 @@ void FTransvoxelMesher::GenerateRegular(const FVoxelChunkData& Chunk,
 
     // Shading pass. The normal of a vertex now comes from the triangles that use it, never from a
     // finite difference of the density field.
+    //
+    // FaceNormalWelded is deliberately not run here: a welded normal has to be voted by the regular
+    // cells and by the transition slab that is appended to this same buffer afterwards, so the pass
+    // belongs at the end of the chunk. See the streaming task in VoxelTerrainComponent.cpp.
     if (NormalSource == EVoxelNormalSource::FlatFaceNormal)
     {
         ApplyFlatFaceNormals(Out, 0);
@@ -1077,6 +1249,14 @@ void FTransvoxelMesher::GenerateRegularPartial(
     else if (NormalSource == EVoxelNormalSource::FaceNormal)
     {
         ApplyFaceNormals(InOut, 0, 0);
+    }
+    else if (NormalSource == EVoxelNormalSource::FaceNormalWelded)
+    {
+        // Whole mesh, welded. This is the editing path, and InOut still holds the transition slab
+        // from the previous build, so the regular cells regenerated above and the slab that survived
+        // are welded in the same pass. Anything else lets an edited chunk grow back the hard band
+        // edge the streaming path just removed.
+        ApplyFaceNormalsWelded(InOut, 0, 0);
     }
 
     const double BenchT2 = FPlatformTime::Seconds();
