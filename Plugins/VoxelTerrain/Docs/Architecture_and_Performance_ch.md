@@ -111,6 +111,80 @@ covered-by-finer / resident 计数，每级一条 `window fully resident (N chun
 tick`，各阶段的工作线程耗时，以及 fps 与该窗口完成区块数那一行——重叠检查报警或预热看起来太慢时先看这些行。如果 pawn 在区块边界来回移动时出现区块闪烁，
 请加大 `UnloadDelay`。
 
+`StreamDiag coverage gaps` 那一行量的是本节讲的东西：窗口要求覆盖的一片区域里，有多长时间什么也没画出来，
+并按原因分开。
+
+```
+StreamDiag coverage gaps: 170 chunk(s) demanded before they existed (mean 266 ms, max 5 602 ms)
+  | 70 chunk(s) had no geometry during a re-mesh (mean 222 ms, max 382 ms)
+  | 0 chunk(s) re-meshed with the old mesh kept
+  | open now: 16 demanded cell(s) without geometry of their own, 4 of them still covered by a
+    coarser resident chunk, oldest 0.49 s
+```
+
+第一列是一个从未存在过的区块的生成延迟（工作线程加队列的成本，插件无法把它压得比工作本身更小）。
+第二列是流送能控制的那部分：一个本来有几何的区块，在它的替代品生成期间失去了几何。第四列把世界里的洞
+与一块只是等着被细化的区域分开——一个仍被更粗的常驻区块覆盖的窗口格是画得出地形来的。
+
+### 重网格的洞，以及为什么修它的开关发布是关
+
+重网格一个区块是一次拆除。`RequeueChunk` 会先释放 CPU 网格、体素缓存、过渡 mask、碰撞代理和渲染线程
+上的区块，然后才派发替代品。在那个工作任务期间，这个区块从屏幕上消失了，而流送对此无能为力：这个区块是
+被需要的，它刚刚还常驻，而它现在是空的。在视角每 5 秒走一个区块的运行里
+（`VoxelTerrain.AutoMoveView 3200 0 0 20 14 5`，`Saved/Logs/watertight_inplace0.log`），每个移动窗口都会拆除
+24–72 个过渡 mask 刚变过的粗区块，量具报出 `24 chunk(s) had no geometry during a re-mesh
+(mean 206 ms, max 248 ms)` 与 `70 chunk(s) … (mean 222 ms, max 382 ms)`——每个区块四分之一秒的洞，每个窗口
+几十个，这正是玩家看到的“区块先空一段时间、然后才被创建出来”。
+
+`bReplaceChunkMeshInPlace`（`VoxelTerrain.RemeshInPlace [0|1]`）是直觉上的答案，而且它确实把这一列提掉了：
+`RemeshResidentChunkInPlace` 派发替代任务、把 key 记进 `RemeshingChunks`，结果落地时 `OnChunkGenerated` 一次性
+交换网格、渲染条目与碰撞记账。同一个移动运行于是报 `0 chunk(s) had no geometry during a re-mesh`，而
+`24`、`27`、`45 chunk(s) re-meshed with the old mesh kept` 说明工作照旧在发生。
+
+**它发布是关的，因为在同一个场景里它把 watertight 弄坏了。** `NormalSource 3` 加 12 次移动
+（`Saved/Logs/diag_gate_mode1.log`，`VoxelTerrain.RemeshInPlace 1, VoxelTerrain.AutoMoveView 3200 0 0 20 12 5 0 1,
+VoxelTerrain.AutoSelfTest 95 1 2 10 64`）：LOD≤1 `cracks=7835 overlaps=15`，LOD≤2 `cracks=15996 overlaps=34`，
+集中在 40 个区块——其中 33 个问题边超过 100 条，全是 `mask=0`、`mask=1` 或 `mask=2` 的 LOD1 区块——而完全相同的
+运行里 `VoxelTerrain.RemeshInPlace 0` 在 LOD0、LOD≤1、LOD≤2 都是 `RESULT WATERTIGHT`
+（`Saved/Logs/diag_gate_mode0.log`）。
+
+三个新量具说明它**不是**什么，这才是这个发现的有用部分：
+
+* **不是过渡 mask 过期。** `SelfTest mask agreement` 把每个常驻粗网格存的 mask 与它邻居现在要求的值相比：
+  失败那次运行里是 `1590 coarse resident meshes all match their neighbours' mask`。没有任何区块在等一次
+  mask 扫描忘记安排的重新 mesh。
+* **不是体素数据过期。** 每一次被接受的 in-place 重网格都会把新生成的格子与它替换掉的那份相比：那个运行
+  500 多次 in-place 重网格里，覆盖行读的是 `0 of them changed the lattice a coarser chunk is meshed against`
+  ——生成是逐位可复现的，所以被重网格区块上方的粗过渡带读的不是变了样的采样。
+* **不是流送未静止。** 检查报的是 `requested=0`、`unfilled window cells=0`、`pending-unload resident=0`、
+  `resident outside its window=0`，而之前的 `StreamDiag churn` 窗口里是 `0 coarse chunk(s) re-meshed by a mask change`。
+
+剩下的就是那个令人不舒服的结论：保留旧网格时，某个粗区块最终会对看一个它并未对着 mesh 的细邻居，而 mask 和
+体素数据都看不见这件事。拆除路径从结构上避免了它——接缝已过期的那个区块在被修好之前不在屏幕上。所以出厂
+默认是拆除路径，watertight 门禁就是强制这一点的机制：
+
+| | `RemeshInPlace 0`（出厂） | `RemeshInPlace 1` |
+|---|---|---|
+| 重网格期间的洞 | 每 5 秒窗口 24–72 个区块，每个 206–382 ms | 0 |
+| 视角移动时的 watertight | `RESULT WATERTIGHT` ×3 | `cracks=7835`（LOD≤1）、`cracks=15996`（LOD≤2） |
+| 体积重叠 | `RESULT CLEAN` | `RESULT CLEAN` |
+
+接下去的人应该从这三个量具开始，而不是从裂缝列表开始：开出来的那道缝，在现有记账里被描述成正确的，所以下一个
+问题是“一份被保留的网格记得什么，而 mask 与格子记不住”。
+
+拆除路径也修不了第一列。填满一个还什么都没有的窗口是工作线程吐量问题：出厂窗口下冷加载每个区块需要
+`voxels 24–25 ms` 加 `regular mesh 4–5 ms`，所以 1 850 个区块在 LOD0/LOD1 需要约 5 秒、在 LOD2 约 10 秒
+（`window fully resident` 为 5.1 / 5.1 / 10.1 秒），量具峰值是 250–260 个窗口格完全没有自己的几何。
+要让这一步更快意味着让 `UVoxelGenerator::GenerateChunk` 更便宜，而不是重排流送。
+
+有一种重排被试过并实测过，发布状态也是关：`bCoarseCoverFirst`（`VoxelTerrain.CoarseCoverFirst`）让粗区块立刻
+生成并 mesh，在它更细的邻居还不存在的那些面上不带过渡带，而不是等待它本该用来建带的那个邻居。冷加载下
+（`Saved/Logs/coverfirst_0.log` / `coverfirst_1.log`）同时为空的窗口格峰值从 252 降到 174，但预热一点也没有
+变快——`window fully resident` 仍是 5.1 / 5.1 / 10.1 秒，因为工作量只是搬进了队列（LOD2 的 `queue` 从每块
+66.7 ms 升到 104.4 ms）——同时 198 个粗区块被迫重网格，而等待本来避免了这些，LOD2 窗口的 `regular mesh`
+从 700 次区块 mesh 升到 713+117。两种设置下 watertight 与体积重叠都仍然干净。粗先因此是一种覆盖偏好而不是
+速度收益：它用被丢掉的一次 meshing 换取远区域更早被覆盖。
+
 ### 流送内存护栏（`UpdateStreamingMemoryGuard`）
 
 流送是插件里唯一足迹随世界增长的部分，因此也是唯一会跑出机器能力的部分：每个常驻区块持有它的体素缓存、
@@ -237,6 +311,29 @@ resident meshes=5324 verts=7651024 used 6.97 GiB physical, peak 11.53 GiB virtua
 关于旧数据：这项度量以前算的是 `Cross(P1 - P0, P2 - P0)`，方向指向实体内部，所以任何法线都被读成接近
 180° 偏差——当时梯度法线报出 139.83 / 143.46 / 147.23 度，而表面看起来只是“有点平”。绕序修正为
 `Cross(P2 - P0, P1 - P0)` 后，同一套网格读出的就是上表的数字。
+
+### 焊接面法线（`3`）：一个区块自己关不上的那道缝
+
+`0` 把使用某个顶点的三角形加起来取平均。而在一个区块网格内部，边界上的位置被用了两次：规则边层写了一次，这个区块自己的过渡 slab 又写了一次——两者是位级完全相同的浮点数，这也正是 `VoxelTerrain.SelfTest` 能过的原因——然后两边各自平均两个不同的三角形扇。过渡带跨处的几何是连续的，着色不是，这就是那道带上出现的硬边。`VoxelTerrain.NormalSource 3`（`ApplyFaceNormalsWelded`）保留 `0` 的全部选票——同一个累加 helper、同一个面积权重、同一个顶点周围全是退化三角形时的 `(0,0,1)` 兜底——然后把这个位置的每一个槽都改成它们所有选票之和。
+
+什么算“同一个位置”：三个浮点数的位模式（`FVertexPosKey`，`Source/VoxelTerrain/Public/VoxelVertexKey.h`，网格器、`SeamCheck` 与 `NormalCheck` 共用，三者对同一件事用同一把尺）。两个槽焊接当且仅当它们的位置每一位都相等。差一个 ulp 的位置**故意不焊**：那是一条裂缝，而 watertight 度量的就是这些位；一条暗中把它们合并的着色规则会把一个几何 bug 藏在平滑的光照下面。`VoxelTerrain.NormalWeld` 选的是分组的方式（哈希，还是排序后扫描连续段）；两者都按顶点索引递增的顺序累加，因为浮点加法不满足结合律，结果不能取决于跑了哪一个方法。
+
+这个 pass 每区块只跑一次，在最后一块过渡 slab 已经追入同一个顶点池之后；`GenerateRegularPartial` 则在存活的缓冲区上跑（一次编辑删掉了三角形，生成 pass 存下的法线那时已经作废）。它不逐面跑：逐面生成时就地着色本来就是造成分歧的原因。因此在模式 3 下 `GenerateRegular` 故意不管法线，不去算一份即将被全区块 pass 替换掉的值。
+
+在同一进程里两个设置交替、常驻区块集相同的情况下实测（`8 2 2` 半径，`-ExecCmds="VoxelTerrain.AutoRebuildChunks 60 0 0, … 130 3 0, … 200 0 0, … 270 3 0, … 340 0 0, … 410 3 0, VoxelTerrain.AutoSelfTest 470 1 2 10 64, VoxelTerrain.AutoSeamCheck 2 8, VoxelTerrain.AutoQuit 520"`，`Saved/Logs/gate_final.log`）：
+
+| | `0` 面法线（默认） | `3` 焊接面法线 |
+|---|---|---|
+| 区块内共用位置（LOD1 + LOD2） | 6 060，其中位级完全相同 **0** 个，跳变均值 29.24°，最大 129.15° | 7 214，其中 **7 214** 个完全相同，均值 0.0000°，最大 0.0000° |
+| watertight 内部边数，LOD0 / LOD≤1 / LOD≤2 | 2 158 256 / 5 069 949 / 10 656 151 | 2 158 256 / 5 069 949 / 10 656 151（`Saved/Logs/seam_src3_hash.log`，同一套已静止的常驻集） |
+| 网格化开销 | 5.038 ms/区块（规则 + 过渡 + uv） | 5.587 ms/区块，**+10.90 %** |
+| 帧率，已静止的窗口 | 144.8 fps | 144.2 fps，**−0.41 %** |
+| 地形内存 | CPU 网格 0.45 GiB，地形合计 1.00 GiB | CPU 网格 0.45 GiB，地形合计 1.00 GiB |
+| 跨区块共用顶点 | 均值 9.02°，15.88 % ≥ 15° | 均值 9.18°，16.18 % ≥ 15°——没有变化，而这句是对几何说的 |
+
+几何不变量是这项练习的重点：模式 3 不动顶点数、索引数、也不动一个区块的内部边计数，只改 `Normals`，而 watertight 普查出来的数字与之前一模一样。焊接用的草稿是每网格化线程一份的 `static thread_local`（一张位置→和的表，容量按该线程网格过的最大区块长，几兆字节），因此区块之间不共享任何状态，流送路径仍然是线程安全的。
+
+为什么跨区块那一列不动，以及为什么这才是诚实的结果：`SeamCheck` 会把共用边上两个面的二面角与法线跳变并排报出，而在 LOD 交界处两者几乎完全跟踪彼此——LOD2 上 slab 对更细区块，二面角均值 24.10° 对着法线跳变均值 25.86°，7 598 条边里 4 498 条折了 ≥ 15°。那是表面上真实的折叠，原因是把同一个表面用 4 倍大的格子表示了一次；法线不能在不移动顶点的前提下去掉一个折叠，而 watertight 的契约禁止移动顶点。焊接*理论上*还能去掉的那部分在 `attribution` 列的 `flat geometry with normals >= 15 deg apart` 里：LOD0 上 30 条、LOD1 上 362 条、LOD2 上 1 053 条，共 112 057 条跨区块边——两个同 LOD 区块各自只把共用边界顶点周围圆环里自己那一侧的三角形平均了。要关掉它需要一个单一归属规则（一侧从*两边*的入射三角形算出接缝顶点法线，另一侧采用同一个数字），而那就意味着在一个并不拥有那个邻居的区块里生成一层只投票不建几何的邻居边界壳——这本身就是一个网格化开销上的决定，不在本构建里。模式 3 修的是那个本来就没有几何成因的不连续：区块内部的、它的规则壳与它自己的过渡 slab 之间的那一处，也就是上报的过渡带硬边所在的位置。
 
 ---
 

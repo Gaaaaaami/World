@@ -131,6 +131,93 @@ tick` line per LOD, the per-stage worker costs, and the fps + chunks-completed l
 when a check reports overlaps or a warm-up looks too slow.
 If chunks flicker while a pawn moves back and forth across a chunk boundary, increase `UnloadDelay`.
 
+A `StreamDiag coverage gaps` line measures what this section is about: how long a region the windows want
+covered had nothing drawn in it, split by cause.
+
+```
+StreamDiag coverage gaps: 170 chunk(s) demanded before they existed (mean 266 ms, max 5 602 ms)
+  | 70 chunk(s) had no geometry during a re-mesh (mean 222 ms, max 382 ms)
+  | 0 chunk(s) re-meshed with the old mesh kept
+  | open now: 16 demanded cell(s) without geometry of their own, 4 of them still covered by a
+    coarser resident chunk, oldest 0.49 s
+```
+
+The first column is generation latency for a chunk that never existed (worker and queue cost, which the
+plugin cannot make smaller than the work itself). The second is the part streaming controls: a chunk that
+already had geometry and lost it while its replacement was being generated. The fourth column separates a
+hole in the world from a region that is merely waiting to be refined — a demanded cell that a coarser
+resident chunk still covers shows terrain.
+
+### The re-mesh hole, and why the fix for it is shipped off
+
+Re-meshing a chunk is a teardown. `RequeueChunk` releases the CPU mesh, the voxel cache, the transition mask,
+the collision proxy and the render-thread chunk, and only then dispatches the replacement. For the duration of
+that task the chunk is gone from the screen, and streaming has nothing to do about it: the chunk is wanted, it
+was resident a moment ago, and it is empty. Measured while the view travelled one chunk every 5 s
+(`VoxelTerrain.AutoMoveView 3200 0 0 20 14 5`, `Saved/Logs/watertight_inplace0.log`), every movement window tore
+down 24–72 coarse chunks whose transition mask had just changed, and the census reported `24 chunk(s) had no
+geometry during a re-mesh (mean 206 ms, max 248 ms)` and `70 chunk(s) … (mean 222 ms, max 382 ms)` — a quarter of
+a second of hole per chunk, dozens of chunks per window, which is what a player sees as a chunk "going empty and
+then being created".
+
+`bReplaceChunkMeshInPlace` (`VoxelTerrain.RemeshInPlace [0|1]`) is the obvious answer and it does remove that
+column: `RemeshResidentChunkInPlace` dispatches the replacement, records the key in `RemeshingChunks`, and
+`OnChunkGenerated` swaps the mesh, the render entry and the collision bookkeeping in one step when the result
+lands. The same movement run reports `0 chunk(s) had no geometry during a re-mesh` while `24`, `27`, `45 chunk(s)
+re-meshed with the old mesh kept` shows the work still happening.
+
+**It is shipped off, because in that same scenario it breaks watertightness instead.** With `NormalSource 3` and
+12 movements (`Saved/Logs/diag_gate_mode1.log`, `VoxelTerrain.RemeshInPlace 1, VoxelTerrain.AutoMoveView 3200 0 0
+20 12 5 0 1, VoxelTerrain.AutoSelfTest 95 1 2 10 64`): LOD≤1 `cracks=7835 overlaps=15`, LOD≤2 `cracks=15996
+overlaps=34`, concentrated in 40 chunks — 33 of them with more than 100 problem edges, all LOD1 chunks carrying
+`mask=0`, `mask=1` or `mask=2` — while `VoxelTerrain.RemeshInPlace 0` in the identical run is `RESULT WATERTIGHT`
+at LOD0, LOD≤1 and LOD≤2 (`Saved/Logs/diag_gate_mode0.log`).
+
+Three new censuses say what it is **not**, which is the useful part of this finding:
+
+* **Not a stale transition mask.** `SelfTest mask agreement` compares every resident coarse mesh's stored mask
+  with what its neighbours now require: `1590 coarse resident meshes all match their neighbours' mask` in the
+  failing run. Nothing is waiting for a re-mesh the mask-change scan forgot to schedule.
+* **Not stale voxel data.** Every accepted in-place re-mesh compares the freshly generated lattice with the one
+  it replaced: across 500+ in-place re-meshes of that run the coverage line reads `0 of them changed the lattice
+  a coarser chunk is meshed against` — regeneration is bitwise reproducible, so a coarse band above a re-meshed
+  chunk is not reading samples that changed under it.
+* **Not an unsettled streaming state.** The check reported `requested=0`, `unfilled window cells=0`,
+  `pending-unload resident=0`, `resident outside its window=0`, and the preceding `StreamDiag churn` windows had
+  `0 coarse chunk(s) re-meshed by a mask change`.
+
+What is left is the uncomfortable one: with the old mesh kept, some coarse chunk ends up tessellated against a
+finer neighbour it was not meshed against, and neither the mask nor the voxel data can see it. The teardown path
+avoids it by construction — a chunk with a stale seam is not on screen while it is being fixed. So the shipped
+default is the teardown path, and the watertight gate is what enforces that:
+
+| | `RemeshInPlace 0` (shipped) | `RemeshInPlace 1` |
+|---|---|---|
+| Hole during a re-mesh | 24–72 chunks per 5 s window, 206–382 ms each | 0 |
+| Watertight while the view moves | `RESULT WATERTIGHT` ×3 | `cracks=7835` (LOD≤1), `cracks=15996` (LOD≤2) |
+| Volume overlap | `RESULT CLEAN` | `RESULT CLEAN` |
+
+Whoever picks this up starts from those three censuses, not from the crack list: the seam that opens is one the
+existing bookkeeping describes as correct, so the next question is what a kept mesh remembers that a mask and a
+lattice do not.
+
+What the teardown path cannot fix either is the first column. Filling a window that has nothing in it yet is
+worker throughput: at the shipped windows a cold load takes `voxels 24–25 ms` plus `regular mesh 4–5 ms` per
+chunk, so 1 850 chunks need ~5 s at LOD0/LOD1 and ~10 s at LOD2 (`window fully resident` 5.1 / 5.1 / 10.1 s), and
+the census peaks at 250–260 demanded cells with nothing of their own drawn there. Making that faster means making
+`UVoxelGenerator::GenerateChunk` cheaper, not re-ordering streaming.
+
+One re-ordering was tried and measured, and is also shipped off: `bCoarseCoverFirst` (`VoxelTerrain.CoarseCoverFirst`)
+lets a coarse chunk generate and mesh at once, band-less where its finer neighbours do not exist yet, instead
+of waiting for the neighbour its transition band would be built against. On a cold load
+(`Saved/Logs/coverfirst_0.log` / `coverfirst_1.log`) the peak of simultaneously empty demanded cells fell
+from 252 to 174, but the warm-up did not get faster at all — `window fully resident` stayed 5.1 / 5.1 /
+10.1 s, because the work simply moved into the queue (`queue` at LOD2 went 66.7 ms → 104.4 ms per chunk) —
+while 198 coarse chunks had to be re-meshed that the wait avoids, and the `regular mesh` cost of the LOD2
+window rose from 700 chunk-meshes to 713+117. Watertight and volume overlap stayed clean in both settings.
+Coarse-first is therefore a coverage preference, not a speed win: it trades meshing that is thrown away for a
+far region that is covered earlier.
+
 ### The streaming memory guard (`UpdateStreamingMemoryGuard`)
 
 Streaming is the only part of the plugin whose footprint grows with the world, so it is the part that can
@@ -284,6 +371,68 @@ Note on the old numbers: this measurement used to compute `Cross(P1 - P0, P2 - P
 *into* the solid, so every stored normal read as roughly 180° off — the gradient pass reported 139.83 /
 143.46 / 147.23 deg for LOD0 / LOD1 / LOD2 while the surface itself looked merely flat. With the
 winding fixed to `Cross(P2 - P0, P1 - P0)` the same meshes read the values in the table above.
+
+### Welded face normals (`3`): the seam one chunk cannot close by itself
+
+`0` averages the triangles that use a vertex. Inside one chunk mesh a boundary position is used twice:
+the regular boundary layer writes it, and the chunk's own transition slab writes the same position
+again — bitwise the same float, which is exactly what makes `VoxelTerrain.SelfTest` pass — and the two
+sides then average two different fans of triangles. The geometry across a transition band is continuous
+and the shading is not, which is the hard edge that band shows. `VoxelTerrain.NormalSource 3`
+(`ApplyFaceNormalsWelded`) keeps the votes of `0` — the same accumulation helper, the same area weight,
+the same `(0,0,1)` fallback for a vertex whose triangles are all degenerate — and afterwards gives
+every slot of a position the sum of all of them.
+
+What counts as the same position is the bit pattern of its three floats (`FVertexPosKey`,
+`Source/VoxelTerrain/Public/VoxelVertexKey.h`, shared by the mesher, `SeamCheck` and `NormalCheck` so
+all three mean the same thing). Two slots weld when their positions are equal in every bit. A position
+that differs by one ulp is deliberately **not** welded: that is a crack, watertightness is measured in
+exactly those bits, and a shading rule that quietly merged it would hide a geometry bug under smooth
+lighting. `VoxelTerrain.NormalWeld` chooses how the groups are found (hash, or sort and scan the runs);
+both accumulate in ascending vertex index because floating point addition is not associative and the
+result must not depend on which method ran.
+
+The pass runs once per chunk, after the last transition slab has been appended to the same vertex pool,
+and over the surviving buffer in `GenerateRegularPartial` (an edit deletes triangles, so the normals the
+generation passes stored are stale by then). It does not run per face: shading a face as it is generated
+is what produced the disagreement in the first place. `GenerateRegular` therefore leaves the normals
+alone in mode 3 rather than computing a set that the chunk-wide pass is about to replace.
+
+Measured with the two settings alternating inside one session on the same resident chunk set
+(`8 2 2` radii, `-ExecCmds="VoxelTerrain.AutoRebuildChunks 60 0 0, … 130 3 0, … 200 0 0, … 270 3 0,
+… 340 0 0, … 410 3 0, VoxelTerrain.AutoSelfTest 470 1 2 10 64, VoxelTerrain.AutoSeamCheck 2 8,
+VoxelTerrain.AutoQuit 520"`, `Saved/Logs/gate_final.log`):
+
+| | `0` face normals (default) | `3` welded face normals |
+|---|---|---|
+| intra-chunk shared positions (LOD1 + LOD2) | 6 060, **0** bitwise identical, mean step 29.24°, max 129.15° | 7 214, **7 214** identical, mean 0.0000°, max 0.0000° |
+| watertight internal edges, LOD0 / LOD≤1 / LOD≤2 | 2 158 256 / 5 069 949 / 10 656 151 | 2 158 256 / 5 069 949 / 10 656 151 (`Saved/Logs/seam_src3_hash.log`, same settled resident set) |
+| meshing cost | 5.038 ms per chunk (regular + transition + uv) | 5.587 ms per chunk, **+10.90 %** |
+| frame rate, settled windows | 144.8 fps | 144.2 fps, **−0.41 %** |
+| terrain memory | CPU mesh 0.45 GiB, terrain total 1.00 GiB | CPU mesh 0.45 GiB, terrain total 1.00 GiB |
+| cross-chunk shared vertices | mean 9.02°, 15.88 % ≥ 15° | mean 9.18°, 16.18 % ≥ 15° — unchanged, and that is a statement about the geometry |
+
+The geometry column is the point of the exercise: the vertex counts, the index counts and the internal
+edge counts of a chunk are not touched by mode 3, only `Normals`, and the watertight census comes out
+with the same numbers it had before. The weld scratch is `static thread_local` per meshing thread
+(a position→sum table sized by the largest chunk that thread has meshed, a few megabytes), so no state
+is shared between chunks and the streaming path stays thread safe.
+
+Why the cross-chunk column does not move, and why that is the honest result: `SeamCheck` reports the
+dihedral angle of the two faces on a shared edge next to the normal step, and at an LOD interface the
+two track each other almost exactly — at LOD2, slab against finer chunk, mean dihedral 24.10° against
+mean normal step 25.86°, with 4 498 of 7 598 edges folded by ≥ 15°. Those are real creases in the
+surface, caused by representing it once at 4× the cell size; a normal cannot remove a fold without
+moving a vertex, which the watertight contract forbids. The population welding *could* still remove is
+the `attribution` column `flat geometry with normals >= 15 deg apart`: 30 edges at LOD0, 362 at LOD1,
+1 053 at LOD2 out of 112 057 cross-mesh edges — two same-LOD chunks each averaging only its own side of
+the ring around a shared boundary vertex. Closing that needs a single-owner rule (one side computes the
+seam vertex normal from the incident triangles of *both* sides and the other adopts the same number),
+which means generating a vote-only shell of the neighbour's boundary cells inside a chunk that is not
+the neighbour's owner; that is a meshing-cost decision on its own and is not part of this build. What
+mode 3 fixes is the discontinuity that had no geometric cause: the one inside a chunk, between its
+regular shell and its own transition slab, which is where the reported hard edge at the transition band
+lives.
 
 ---
 

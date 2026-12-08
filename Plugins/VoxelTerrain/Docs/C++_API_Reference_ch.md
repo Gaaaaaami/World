@@ -20,6 +20,7 @@ PublicDependencyModuleNames.AddRange(new string[] { "VoxelTerrain" });
 | `VoxelGenerator.h` | `FVoxelGeneratorSettings`、`UVoxelGenerator`、`VOXEL_USE_NOISE_TEXTURE` |
 | `VoxelSceneProxy.h` | `FVoxelSceneProxy` |
 | `VoxelMeshData.h` | `FVoxelMeshData` |
+| `VoxelVertexKey.h` | `FVertexPosKey`、`FEdgePosKey` ——网格器焊接时用的、也是各项检查度量时用的那个“位置位模式”同一把尺 |
 | `VoxelChunkData.h` | `FVoxelChunkData` |
 | `VoxelTypes.h` | `VoxelConfig`、`FChunkKey`、`FVoxel`、`FVoxelWeight`、`FVoxelEditTask`、`FVegetationInstanceData`、`FVoxelModificationMap` |
 | `TransvoxelMesher.h` | `FTransvoxelMesher` |
@@ -70,7 +71,7 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `void ApplyEdit(const FVector& WorldPos, float Radius, bool bIsAdd)` | 游戏 | 球形笔刷。`BlueprintCallable`。把由 SDF 得到的权重写入所有重叠区块的体素缓存，**并对 26 个邻居区块写入 1 体素厚的 halo**，递增它们的版本号，同步重新生成网格（`FTransvoxelMesher::GenerateRegularPartial`），推送到场景代理，并刷新它们的碰撞分段。未加载的区块会被跳过。 |
 | `void StreamTick()` | 游戏 | `UFUNCTION(BlueprintNativeEvent)`。流送心跳，由重复的 `FTSTicker` 每 **0.16 秒**调用一次（`TickHandle`）。支持在 Blueprint 里覆写（*Call Parent Function*）。 |
 | `FIntVector WorldToBaseChunk(const FVector& WorldPos) const` | 任意 | 每轴执行 `FMath::FloorToInt(WorldPos.轴 / (ChunkSize · VoxelSize))`（即 `/ 6400`）；负坐标也正确。 |
-| `void OnChunkGenerated(FChunkKey Key, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe> Mesh, TSharedPtr<FVoxelChunkData> VoxelData, int32 Version)` | 游戏 | 完成回调。丢弃过期版本，保存网格/体素，扩展 `LocalBounds`，转发给场景代理。 |
+| `void OnChunkGenerated(FChunkKey Key, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe> Mesh, TSharedPtr<FVoxelChunkData> VoxelData, int32 Version)` | 游戏 | 完成回调。丢弃过期版本，保存网格/体素，扩展 `LocalBounds`，转发给场景代理。`OnChunkGenerated` 还带着 in-place 重网格分支：当这个 key 在 `RemeshingChunks` 里时，它把新生成的体素格子与被它替换的那份逐采样对比（`StreamDiag coverage gaps` 报告其中有多少不同），并从新网格重新 cook 碰撞。为什么这条路径发布是关的，见 `Architecture_and_Performance_ch` §2。 |
 | `void SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion)` | 游戏 | 把「生成 → 网格化 → 世界偏移/UV/包围盒」派发到线程池。 |
 | `void PrewarmCollisionPool(int32 PoolSize)` | 游戏 | 预创建 N 个隐藏 `UProceduralMeshComponent`（`BeginPlay` 默认 256）。 |
 | `UProceduralMeshComponent* AcquireCollisionComponent()` | 游戏 | 从池中取一个，启用 `COLLISION_QUERY \| COLLISION_PHYSICS`。池空时返回 `nullptr`。 |
@@ -90,11 +91,14 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | 签名 | 线程 | 说明 |
 |---|---|---|
 | `int32 SelfTestWatertight() const` | 游戏 | `UFUNCTION(BlueprintCallable, Category = "Voxel\|Debug")`。对全部常驻区块网格做流形 / 水密检查 —— 与 `Tools/tv_lod3.py` 离线跑的是同一个测试，返回问题边数（0 = 水密）。控制台：`VoxelTerrain.SelfTest`。 |
-| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 同一检查，只限 `LOD <= MaxLODToCheck` 的区块。边键是 32 位、区域相对的；边数由估算（`1.5 × 三角形`）加上 25 % 预留得出，与预算比较的是这个预留量，而预算是 `commit 余量 − max(256 MiB, MemoryGuardReserveMB)`；装不下时检查收窄到更低的 LOD，并说明它的结论覆盖了哪几层、哪几层没覆盖。填完之后这张表会报告自己真正的成本（预留/已用条目、数组字节、进程 commit 与物理工作集的增量、每条目实测成本对比 48 B/条目的模型）。当未稳定数量能解释时，`BROKEN` 会被标成 `(STREAMING NOT SETTLED)`；问题边会按区块归因，并给出分布直方图与最差的十个区块。顶点是否算同一个点由 `SelfTestQuantumPerVoxel` 决定（每个 LOD0 体素的量化步数：`64` ≈ 0.78 cm 是出厂容差，`1024` ≈ 0.049 cm 是严格探针，`-1` 是本检查能表达的最严探针 —— 由区域推导以保证 32 位键仍装得下，并与那些坐标上的 float32 间距一起打印）。 |
+| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 同一检查，只限 `LOD <= MaxLODToCheck` 的区块。边键是 32 位、区域相对的；边数由估算（`1.5 × 三角形`）加上 25 % 预留得出，与预算比较的是这个预留量，而预算是 `commit 余量 − max(256 MiB, MemoryGuardReserveMB)`；装不下时检查收窄到更低的 LOD，并说明它的结论覆盖了哪几层、哪几层没覆盖。填完之后这张表会报告自己真正的成本（预留/已用条目、数组字节、进程 commit 与物理工作集的增量、每条目实测成本对比 48 B/条目的模型）。当未稳定数量能解释时，`BROKEN` 会被标成 `(STREAMING NOT SETTLED)`；问题边会按区块归因，并给出分布直方图与最差的十个区块，每个都带着它的网格是在哪个过渡 mask 下建的。在结论之前它还会跑一次 `SelfTest mask agreement` 普查：把每个常驻 `LOD > 0` 区块存的过渡 mask 与 `TransitionMaskFor(Key)` 相比，不一致时报出区块 key、两个 mask、以及这个 key 是否有任务在飞——这个普查的作用是证明一道坏接缝**不是**一次被忘记的重新 mesh。顶点是否算同一个点由 `SelfTestQuantumPerVoxel` 决定（每个 LOD0 体素的量化步数：`64` ≈ 0.78 cm 是出厂容差，`1024` ≈ 0.049 cm 是严格探针，`-1` 是本检查能表达的最严探针 —— 由区域推导以保证 32 位键仍装得下，并与那些坐标上的 float32 间距一起打印）。 |
 | `int64 CountUnsettledChunks(int32 MaxLODToCheck, int64 OutMissing[VoxelLOD::MaxLOD + 1] = nullptr, int64 OutPendingUnload[VoxelLOD::MaxLOD + 1] = nullptr) const` | 游戏 | 以区块数衡量常驻集离“已稳定”还差多少：`Missing` 窗口格（未常驻、未请求、未被更细窗口覆盖）与 `PendingUnload` 常驻（在自己窗口之外再加卸载规则允许的那 1 格 slack，或已被更细窗口覆盖）。两者都按 `UnloadDelay` 保留若干秒。 |
 | `int32 RunVolumeOverlapCheck() const` | 游戏 | 结构性重叠检查：常驻区块与更细的常驻区块共享体积。健康结论是 `none`；违规项会带出它的 LOD、是否在自己的窗口内、以及是否只靠卸载 slack 活着。 |
 | `void RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | 游戏 | 着色质量测量，两列互相独立。存储的顶点法线 vs 真正使用它的几何的面积加权法线（绕序为 `Cross(P2 - P0, P1 - P0)`，即指向实体**外侧**的那个顺序），加上共用该顶点的网格边上的二面角跳变；格点对齐法线计数；`slope census`（存储法线的 `Z<=0.5 / Z<=0.25 / Z<=0`）；以及一行 `NormalCheck memory`。因为 `NormalSource 1` 给每个三角形自己的三个顶点，共用顶点那几列在那里按构造就是 0，所以这次检查还会跑一份几何普查：它按端点的**位置位模式**（`FVertexPosKey` / `FEdgePosKey`）配对三角形边，并按二面角分档（`<5 / 5-15 / >=15 deg`、均值），这对任何法线来源都有意义。slope census 只是测量植被过滤器*将来*会剔除多少，植被管线仍未接线。 |
-| `int32 RebuildResidentChunks()` | 游戏 | 丢弃并重请求全部常驻区块网格 —— 用于那些只影响“之后才网格化”的区块的改动（`VoxelTerrain.NormalSource` 就是唯一一个）。 |
+| `void RunSeamCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 8) const` | 游戏 | 接缝普查，回答“两块表面相遇的地方着色连不连续”的那一项。两遍普查，都用位置位模式作键：**顶点**普查（每一个被用不止一次的位置，分为区块内规则层对 slab、同 LOD 区块边界、以及 LOD 交界的 slab 对更细区块；区块内那一类还会按它落在哪个格点平面上再分类——`pulled` 交叉位置还是 `primary`/pinch 位置，容差 1/64 个 LOD0 体素）与**跨网格边**普查，后者把两个面的二面角折角与法线跳变并排报出，因此真正的几何折叠不会被当成着色 bug。每个类别：跳变直方图（`<1 / 1-5 / 5-15 / >=15 deg`、均值、p50/p90/p99、最大值）、位级完全相同的对数，以及 `attribution` 行（`flat geometry`、`crease`、`flat geometry with normals >=15 deg apart`）。位级完全相同的一对被记为恰好 0.0 度，这让 `max` 是一项严格的相等件测试而不是 `acos` 的噪声地板。它还会按 `FVoxelMeshData::NormalSourceUsed` 给常驻网格分类计数，因为混了法线来源的常驻集量的是迁移过程而不是网格器。结论行：`SEAM NORMALS CONTINUOUS` 或 `SEAM NORMALS STEP` 并列出四项验收读数。两遍普查都在进入下一遍之前作用域结束并释放：这项跑在已经把网格持在内存里的已静止世界上，顶点普查、边普查与每类别 601 个桶的直方图是它唯一增加的内存。 |
+| `void QueueSeamCheckAfterSelfTest(int32 MaxLODToCheck, int32 DetailReports)` | 游戏 | 排一次接缝普查，在最后一次调度的自检之后跑，与 watertight 结论量的是同一套已稳定的区块。 |
+| `int32 RebuildResidentChunks()` | 游戏 | 丢弃并重请求全部常驻区块网格 —— 用于那些只影响“之后才网格化”的区块的改动（`VoxelTerrain.NormalSource` 就是唯一一个）。不能重新请求的区块被留在 `RebuildPendingKeys` 里，由 `ContinueResidentRebuild` 重试。 |
+| `int32 ContinueResidentRebuild()` | 游戏 | 对 `RebuildPendingKeys` 跑一遍——那些重建时不能重请求的区块（正在生成中，或粗区块的细体素源尚未常驻）——并在还有区块在等时为它自己调度后续轮（间隔 2 秒，最多 `RebuildRetriesMax` 轮）。故意只动这些待处理的键：重跑整个常驻集会把粗区块赖以建立的细体素数据又请求一遍，于是每一轮都会让它们再次被推迟。 |
 | `void ScheduleSelfTest(float DelaySeconds, int32 Runs, int32 MaxLodToCheck, int32 DetailReports = 0)` | 游戏 | `UFUNCTION(BlueprintCallable)`。让自检延迟到 `StreamTick` 里跑，从而落在一个真正已流送好的世界上。`bAutoSelfTest` / `AutoSelfTestDelay` / `AutoSelfTestRuns` 是属性驱动的等价物。 |
 | `void QueueNormalCheckAfterSelfTest(int32 MaxLodToCheck, int32 DetailReports)` | 游戏 | 排队一次着色质量测量，在最后一次排定的自检之后跑。 |
 | `void QueueDumpAfterSelfTest(const FDumpRequest& Request)` | 游戏 | 排队一次单元 / patch dump，与排定的自检一起跑，即对着自检刚判定过的同一常驻集。 |
@@ -235,13 +239,35 @@ struct FVoxelMeshData
     TArray<FColor>    Colors;      // vertex colours written by the mesher (biome / depth blend)
     TArray<uint32>    Indices;     // triangles, 3 indices each
     FBox              Bounds;      // computed on the worker thread
+    uint8             NormalSourceUsed; // which NormalSource meshed this chunk, recorded at mesh time
     void Reset();
     int32 NumTriangles() const;    // Indices.Num() / 3
 };
 ```
 
 字段含义：`Positions` 已经是世界空间坐标；`UVs` 是平面 UV（世界 XY / 400）；`Colors` 是网格化器写入的
-顶点色（生态 / 深度混合）；`Bounds` 在工作线程上计算。
+顶点色（生态 / 深度混合）；`Bounds` 在工作线程上计算。`NormalSourceUsed` 由当时网格化这个区块的那一方写入，因此一份报告能说出一个常驻集实际上是按哪些设置建的，而不是从变量的当前值去猜。
+
+### `VoxelVertexKey.h` —— 所有基于位置的 pass 共用的同一把“同一个顶点”的尺
+
+```cpp
+struct FVertexPosKey   // bit pattern of a stored vertex position: uint32 X, Y, Z = AsUInt(float)
+{
+    static FVertexPosKey From(const FVector3f& P);
+    bool operator==(const FVertexPosKey&) const;
+    bool operator<(const FVertexPosKey&) const;   // canonical order, also the weld grouping order
+    friend uint32 GetTypeHash(const FVertexPosKey&);  // each component scrambled before HashCombine
+};
+
+struct FEdgePosKey     // an undirected triangle edge: its two endpoint positions, canonically ordered
+{
+    FVertexPosKey A, B;
+    bool operator==(const FEdgePosKey&) const;
+    friend uint32 GetTypeHash(const FEdgePosKey&);
+};
+```
+
+三个 pass 需要同一个“同一个顶点”的定义，它们现在共用它：`ApplyFaceNormalsWelded`（把要焊接的槽分组）、`RunSeamCheck`（普查常驻集里用不止一次的位置，并跨网格配对三角形的边）以及 `RunWatertightCheck` / `RunNormalCheck` 的几何普查。同一性用的是位置的**位模式**，而不是带容差的比较：一个区块与它的邻居各自把同一个 double 的一次舍入写进自己的顶点池，因此在这里“位相等”就是 watertight 的意思，而差一个 float ulp 的两个位置是两个 key——那就是裂缝的定义。`GetTypeHash` 先每个分量各自扰动再过 `HashCombine`，因为位级相同的格点位置差异在高位尾数、低位常常是零，而 `HashCombine` 主要混合低位。这些 key 原本待在 `VoxelTerrainComponent.cpp` 的匿名命名空间里（`RunWatertightCheck` 的），直到网格化器需要同一个同一性才移出来；它们是文件作用域而不是嵌套类，因为 MSVC 不允许从一个局部类解析另一个局部类里声明的 `friend GetTypeHash`（C4813 / C2689）。
 
 ### `FVoxelChunkData`
 
@@ -288,9 +314,12 @@ class VOXELTERRAIN_API FTransvoxelMesher
 {
 public:
     // Normal source used by every following meshing call; the value is the console variable
-    // VoxelTerrain.NormalSource (0 face / 1 flat face / 2 density gradient).
+    // VoxelTerrain.NormalSource (0 face / 1 flat face / 2 density gradient / 3 welded face).
     static EVoxelNormalSource GetNormalSource();
     static void SetNormalSource(EVoxelNormalSource InSource);
+
+    // How mode 3 finds the duplicate positions (VoxelTerrain.NormalWeld: 0 hash / 1 sort / 2 auto).
+    static EVoxelNormalWeldMethod GetNormalWeldMethod();
 
     // Full chunk (sweep over every regular cell of the padded grid) - used by streaming.
     // TransitionMask: one bit per face that has a finer resident neighbour; FineFaces: the
@@ -322,6 +351,15 @@ public:
     // an appended transition slab, or only the triangles a partial rebuild appended.
     static void ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex);
     static void ApplyFlatFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex);
+
+    // Mode 3. Same votes as ApplyFaceNormals - the accumulation helper is shared, so the two passes
+    // start from bitwise the same numbers - but every vertex slot whose position is bitwise equal to
+    // another's gets the sum of all of them, written to each slot. Positions are grouped by
+    // FVertexPosKey (VoxelVertexKey.h); the scratch is static thread_local because meshing runs on the
+    // thread pool. FirstVertex / FirstIndex bound the range, so a caller can weld a whole chunk after
+    // its slabs were appended rather than welding one face at a time.
+    static void ApplyFaceNormalsWelded(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex,
+                                       EVoxelNormalWeldMethod Method = EVoxelNormalWeldMethod::Auto);
 
     // Cost counters for the editing path, summed over every GenerateRegularPartial call since the
     // last reset. Edits run on the game thread, so these are plain fields, not atomics.

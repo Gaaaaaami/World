@@ -58,6 +58,24 @@ begins - and the checks issued mid-travel report `Volume overlap: none → RESUL
 3 200-cell LOD0 window 264 cells short and every check carried `RESULT BROKEN (STREAMING NOT SETTLED)`
 with `overlaps=0`: the streaming could not outrun the camera, it was not a seam defect.
 
+**A second kind of "empty then created" is a teardown, and it is only half addressed.** A resident chunk whose
+transition mask changed (a finer neighbour arrived next to it, or one was unloaded) has its geometry *removed*
+before its replacement is generated, so it sits empty for the whole worker task. Measured while the view
+travelled one chunk every 5 s, that hole is 206–382 ms per chunk and 24–72 chunks are in it at any moment
+(`StreamDiag coverage gaps: … 70 chunk(s) had no geometry during a re-mesh (mean 222 ms, max 382 ms)`).
+`Replace Chunk Mesh In Place` removes that column — and opens a worse one: in the same moving-view run the
+resident set stops being watertight (`cracks=7835` at LOD≤1, `cracks=15996` at LOD≤2, over 40 LOD1 chunks) where
+the teardown path is `RESULT WATERTIGHT` three times. It is therefore shipped off, and the holes remain the
+lesser of the two faults. `VoxelTerrain.RemeshInPlace 1` turns it on if you want to look at that seam fault; the
+censuses that narrow it are in Architecture_and_Performance §2.
+
+`StreamDiag coverage gaps` is the line that tells the two causes apart, and it also separates a hole from a
+region that is merely not refined yet: `open now: 16 demanded cell(s) without geometry of their own, 4 of
+them still covered by a coarser resident chunk` means 4 of those 16 cells are drawing terrain from a coarser
+chunk and 12 are genuinely empty. What the streaming side cannot make smaller is worker throughput — at the
+shipped windows a cold load still needs ~5 s for the LOD0/LOD1 rings and ~10 s for the LOD2 ring, because each
+chunk costs `voxels 24-25 ms` plus `regular mesh 4-5 ms`.
+
 ### "I fall through the terrain I just dug / there is no collision at all"
 
 * `bGenerateCollision` must be `true` (it is by default).
@@ -188,6 +206,32 @@ material inside the plugin content (or another cooked asset) so the Cooker sees 
   staircase and neighbouring vertices genuinely have different triangle fans. If the terrain must look
   perfectly smooth, that residual is a reason to use a coarser mesh or a smoothing material, not a
   reason to change the normal source.
+
+---
+
+### "There is a hard edge where a transition band meets the regular surface"
+
+* That edge has two causes and only one of them is shading. `VoxelTerrain.SeamCheck 2` separates them:
+  it censuses every position a resident mesh uses more than once and splits them into *intra-chunk*
+  (a chunk's regular boundary layer and its own transition slab, which write the same position twice)
+  and *cross-chunk* (a same-LOD neighbour, or a coarse slab meeting the finer chunk), and on shared
+  edges it prints the dihedral fold of the two faces next to the normal step.
+* When the intra-chunk line reads `bitwise-identical=0` with a max step over 15°, the shading is
+  discontinuous across geometry that is continuous. `VoxelTerrain.NormalSource 3` welds it: the same
+  run then reads `intra-chunk regular<->slab shared verts=7214 bitwise-identical=7214 mean=0.0000 deg
+  max=0.0000 deg` (`Saved/Logs/gate_final.log`), on the same watertight edge counts, for +10.9 % of
+  meshing time and −0.41 % of the settled frame rate. Mode 3 only affects chunks meshed **after** the
+  switch, so `VoxelTerrain.RebuildChunks` is part of the fix, and the line to wait for is
+  `RebuildChunks: every resident chunk is now meshed under normal source 3` — a coarse chunk keeps its
+  mesh while its finer voxel sources are still in flight, and `SeamCheck` marks a set that is still
+  half migrated `MIXED` instead of reporting numbers that look like a mesher result.
+* What mode 3 does not change, and why that is not a defect: at an LOD interface the normal step and
+  the geometric fold are the same reading — at LOD2, slab against finer chunk, 25.86° of step against
+  24.10° of fold, 4 498 of 7 598 shared edges folded by ≥ 15°. Those are real creases, produced by
+  representing one surface at 4× the cell size, and no choice of normal removes a crease without
+  moving a vertex, which the watertight contract forbids (see §2.9). The shading-only population that
+  is left is the `attribution` line `flat geometry with normals >= 15 deg apart`: 30 / 362 / 1 053 edges
+  at LOD0 / LOD1 / LOD2 out of 112 057 cross-mesh edges.
 
 ---
 
@@ -506,6 +550,34 @@ The re-upload belongs in `FVoxelSceneProxy::CreateRenderThreadResources` - the r
 `GetScene()` is valid, which is where `AddChunk_RenderThread` reads the feature level - and not in
 `CreateSceneProxy`, which runs on the game thread before the proxy is in the scene and would need the resident meshes
 copied into the proxy first.
+
+### 2.9 Normals across a chunk boundary are each side's own average
+
+`VoxelTerrain.NormalSource 3` welds the duplicate positions **inside** one chunk mesh, which is the
+population that had no geometric cause (a chunk's regular boundary layer against its own transition
+slab). It does not weld across chunk boundaries, and it cannot, with no cost and no risk, for two
+reasons that are properties of this mesher rather than unfinished work:
+
+* At an **LOD interface** the normal step equals the geometric fold (LOD2 slab-vs-finer: 25.86° step,
+  24.10° dihedral, 4 498 of 7 598 edges folded ≥ 15°). The coarse side represents the surface at 4× the
+  cell size; making its shading agree with the fine side's would mean moving or re-splitting vertices,
+  which the watertight contract forbids (`Positions` and `Indices` are regression-locked).
+* At a **same-LOD boundary** both sides meet at a genuinely flat place yet still disagree, because each
+  chunk averages only the triangles it owns: the ring of faces around a shared boundary vertex is split
+  between two chunks and neither sees the other's half. The population is small — `flat geometry with
+  normals >= 15 deg apart`: 30 / 362 / 1 053 edges at LOD0 / LOD1 / LOD2, out of 112 057 cross-mesh
+  edges — and the mean step there (4.85° / 6.10° / 9.14°) is mostly the voxel staircase, which stays in
+  any build.
+
+What closing it would take is a single-owner rule: for a position that lies on an LOD interface or a
+chunk boundary, one side computes the normal from the triangles incident on **both** sides and the other
+adopts the same number. Both variants of that are a meshing-cost decision rather than a shading option
+— generating a vote-only shell of the neighbour's boundary cells inside a chunk that does not own them,
+or handing a chunk its neighbour's seam normals, which needs an ordering guarantee (a value read from a
+neighbour meshed under the previous settings is one iteration stale and the two sides then disagree
+again) and a shared cache, which the streaming design deliberately does not have. `SeamCheck` is written
+so that decision can be measured: it reports the fixable population separately from the geometric one,
+and it re-runs unchanged on a build that implements either variant.
 
 ---
 

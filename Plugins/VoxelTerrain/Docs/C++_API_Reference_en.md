@@ -18,6 +18,7 @@ Headers (all in `Source/VoxelTerrain/Public/`):
 | `VoxelGenerator.h` | `FVoxelGeneratorSettings`, `UVoxelGenerator`, `VOXEL_USE_NOISE_TEXTURE` |
 | `VoxelSceneProxy.h` | `FVoxelSceneProxy` |
 | `VoxelMeshData.h` | `FVoxelMeshData` |
+| `VoxelVertexKey.h` | `FVertexPosKey`, `FEdgePosKey` — the position-bit identity the mesher welds on and the checks measure on |
 | `VoxelChunkData.h` | `FVoxelChunkData` |
 | `VoxelTypes.h` | `VoxelConfig`, `FChunkKey`, `FVoxel`, `FVoxelWeight`, `FVoxelEditTask`, `FVegetationInstanceData`, `FVoxelModificationMap` |
 | `TransvoxelMesher.h` | `FTransvoxelMesher` |
@@ -70,7 +71,7 @@ class VOXELTERRAIN_API UVoxelTerrainComponent : public UPrimitiveComponent
 | `void ApplyEdit(const FVector& WorldPos, float Radius, bool bIsAdd)` | game | Sphere brush. `BlueprintCallable`. Writes the SDF-derived weights into the voxel cache of every overlapped chunk **and a 1-voxel-thick halo into the 26 neighbour chunks**, increments their version numbers, re-meshes synchronously (`FTransvoxelMesher::GenerateRegularPartial`), pushes to the scene proxy and refreshes their collision sections. Unloaded chunks are skipped. |
 | `void StreamTick()` | game | `UFUNCTION(BlueprintNativeEvent)`. Streaming heartbeat, called every **0.16 s** by a repeating `FTSTicker` (`TickHandle`). Overridable from Blueprint (*Call Parent Function*). |
 | `FIntVector WorldToBaseChunk(const FVector& WorldPos) const` | any | `FMath::FloorToInt(WorldPos.Axis / (ChunkSize · VoxelSize))` per axis (i.e. `/ 6400`); correct for negative coordinates. |
-| `void OnChunkGenerated(FChunkKey Key, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe> Mesh, TSharedPtr<FVoxelChunkData> VoxelData, int32 Version)` | game | Completion callback. Drops outdated versions, stores mesh/voxel data, expands `LocalBounds`, forwards to the scene proxy. |
+| `void OnChunkGenerated(FChunkKey Key, TSharedPtr<FVoxelMeshData, ESPMode::ThreadSafe> Mesh, TSharedPtr<FVoxelChunkData> VoxelData, int32 Version)` | game | `OnChunkGenerated` also carries the in-place re-mesh branch: when the key was in `RemeshingChunks` it compares the freshly generated voxel lattice with the one it replaces (sample-for-sample, `StreamDiag coverage gaps` reports how many of them differ) and re-cooks collision from the new mesh. See `Architecture_and_Performance` §2 for why this path is shipped off. |
 | `void SpawnChunkAsyncTask(const FChunkKey& Key, int32 CurrentVersion)` | game | Dispatches "generate → mesh → world offset/UVs/bounds" to the thread pool. |
 | `void PrewarmCollisionPool(int32 PoolSize)` | game | Pre-creates N hidden `UProceduralMeshComponent`s (256 by default in `BeginPlay`). |
 | `UProceduralMeshComponent* AcquireCollisionComponent()` | game | Takes one from the pool, enables `COLLISION_QUERY \| COLLISION_PHYSICS`. Returns `nullptr` when the pool is empty. |
@@ -91,11 +92,14 @@ Nothing in this block changes gameplay behaviour: it is the surface the console 
 | Signature | Thread | Notes |
 |---|---|---|
 | `int32 SelfTestWatertight() const` | game | `UFUNCTION(BlueprintCallable, Category = "Voxel\|Debug")`. Manifold / watertight pass over every resident chunk mesh — the same test `Tools/tv_lod3.py` runs offline. Returns the number of problem edges (0 = watertight). Console: `VoxelTerrain.SelfTest`. |
-| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | game | Same check restricted to chunks with `LOD <= MaxLODToCheck`. Edge keys are 32-bit and region-relative; the edge count is estimated (`1.5 × triangles`) plus a 25 % reserve, the reserve is what is compared against the budget (`commit headroom − max(256 MiB, MemoryGuardReserveMB)`), and a pass that cannot fit narrows to a lower LOD and states which levels its verdict does not cover. After the fill the table reports its own measured cost (reserved / used entries, array bytes, process commit and physical working-set deltas, bytes per entry against the 48 B/entry model). A `BROKEN` verdict is labelled `(STREAMING NOT SETTLED)` when the unsettled count accounts for it, and problem edges are attributed per chunk with a histogram plus the ten worst chunks. Vertex identity is decided by `SelfTestQuantumPerVoxel` (quantisation steps per LOD0 voxel: `64` ≈ 0.78 cm is the shipped tolerance, `1024` ≈ 0.049 cm the strict probe, `-1` the finest this check can express — derived from the region so the 32-bit keys still fit, and logged against the float32 spacing at those coordinates). |
+| `int32 RunWatertightCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | game | Same check restricted to chunks with `LOD <= MaxLODToCheck`. Edge keys are 32-bit and region-relative; the edge count is estimated (`1.5 × triangles`) plus a 25 % reserve, the reserve is what is compared against the budget (`commit headroom − max(256 MiB, MemoryGuardReserveMB)`), and a pass that cannot fit narrows to a lower LOD and states which levels its verdict does not cover. After the fill the table reports its own measured cost (reserved / used entries, array bytes, process commit and physical working-set deltas, bytes per entry against the 48 B/entry model). A `BROKEN` verdict is labelled `(STREAMING NOT SETTLED)` when the unsettled count accounts for it, and problem edges are attributed per chunk with a histogram plus the ten worst chunks, each carrying the transition mask its mesh was built with. Before the verdict it also runs a `SelfTest mask agreement` census: every resident `LOD > 0` chunk's stored transition mask is compared with `TransitionMaskFor(Key)`, and a disagreement is reported with the chunk key, both masks and whether a task is in flight for it — the census that shows a broken seam is **not** a forgotten re-mesh. Vertex identity is decided by `SelfTestQuantumPerVoxel` (quantisation steps per LOD0 voxel: `64` ≈ 0.78 cm is the shipped tolerance, `1024` ≈ 0.049 cm the strict probe, `-1` the finest this check can express — derived from the region so the 32-bit keys still fit, and logged against the float32 spacing at those coordinates). |
 | `int64 CountUnsettledChunks(int32 MaxLODToCheck, int64 OutMissing[VoxelLOD::MaxLOD + 1] = nullptr, int64 OutPendingUnload[VoxelLOD::MaxLOD + 1] = nullptr) const` | game | How far the resident set is from a settled one, in chunks: `Missing` window cells (not resident, not requested, not covered by a finer window) and `PendingUnload` residents (outside their own window plus the one chunk of slack the unload rule allows, or covered by a finer window). Both are kept for `UnloadDelay` seconds. |
 | `int32 RunVolumeOverlapCheck() const` | game | Structural duplicate test: resident chunks sharing volume with finer resident chunks. `none` is the healthy verdict; offenders print with their LOD, whether they are inside their own window, and whether they survive only on unload slack. |
 | `void RunNormalCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 0) const` | game | Shading-quality pass, two independent columns. Stored vertex normal vs the area-weighted normal of the geometry that actually uses it (wound `Cross(P2 - P0, P1 - P0)`, the operand order that points *out* of the solid), plus the dihedral step over the mesh edges that share it; count of lattice-aligned normals; the `slope census` (`Z<=0.5 / Z<=0.25 / Z<=0` of the stored normals); and a `NormalCheck memory` line. Because `NormalSource 1` gives every triangle its own three vertices, the shared-vertex columns are zero there by construction, so the pass also runs a geometric census that pairs triangle edges by bit-exact endpoint position keys (`FVertexPosKey` / `FEdgePosKey`) and buckets them by dihedral angle (`<5 / 5-15 / >=15 deg`, mean), which is meaningful for every normal source. The census is a measurement of what the vegetation filter *would* reject — the vegetation pipeline is still not wired. |
-| `int32 RebuildResidentChunks()` | game | Drops and re-requests every resident chunk mesh — the debug entry for a change that only affects chunks meshed after it (`VoxelTerrain.NormalSource` being the one). |
+| `void RunSeamCheck(int32 MaxLODToCheck, int32 MaxDetailReports = 8) const` | game | The seam pass, the one that answers “is the shading continuous where two pieces of the surface meet”. Two censuses, both keyed on position bits: a **vertex** census (every position used more than once, categorised as intra-chunk regular-vs-slab, same-LOD chunk boundary, or LOD interface slab-vs-finer, with the intra-chunk one further tagged by which lattice plane it sits on — `pulled` crossing position vs `primary`/pinch position, tolerance 1/64 of an LOD0 voxel) and a **cross-mesh edge** census that reports the dihedral fold of the two faces next to the normal step, so a genuine geometric crease is not counted as a shading bug. Per category: step histogram (`<1 / 1-5 / 5-15 / >=15 deg`, mean, p50/p90/p99, max), bitwise-identical count, and the `attribution` line (`flat geometry`, `crease`, `flat geometry with normals >=15 deg apart`). A bitwise-identical pair is recorded as exactly 0.0 deg, which keeps `max` a strict identity test instead of an `acos` noise floor. It also tallies the resident meshes by `FVoxelMeshData::NormalSourceUsed`, because a resident set that mixes normal sources measures the migration and not the mesher. Verdict line: `SEAM NORMALS CONTINUOUS` or `SEAM NORMALS STEP` with the four acceptance readings. Both censuses are scoped and released before the next one starts: this runs on a settled world that is already holding its meshes, and the vertex census, the edge census and the 601-bucket-per-category histograms are the only memory it adds. |
+| `void QueueSeamCheckAfterSelfTest(int32 MaxLODToCheck, int32 DetailReports)` | game | Queues one seam pass to run after the last scheduled self-test, on the same settled chunk set the watertight verdict was measured on. |
+| `int32 RebuildResidentChunks()` | game | Drops and re-requests every resident chunk mesh — the debug entry for a change that only affects chunks meshed after it (`VoxelTerrain.NormalSource` being the one). Chunks it could not re-request are left in `RebuildPendingKeys` and retried by `ContinueResidentRebuild`. |
+| `int32 ContinueResidentRebuild()` | game | One pass over `RebuildPendingKeys` — the chunks a rebuild could not re-request because they were being generated, or because a coarse chunk's finer voxel sources are not resident yet — and the follow-up passes it schedules (2 s apart, at most `RebuildRetriesMax`) while any of them is still waiting. Only the pending keys are touched on purpose: re-running the whole resident set would re-request the finer voxel data the coarse chunks are built from, so every pass would leave them deferred again. |
 | `void ScheduleSelfTest(float DelaySeconds, int32 Runs, int32 MaxLodToCheck, int32 DetailReports = 0)` | game | `UFUNCTION(BlueprintCallable)`. Runs the self-test from `StreamTick` after a delay, so it lands on a world that has actually streamed in. `bAutoSelfTest` / `AutoSelfTestDelay` / `AutoSelfTestRuns` are the property-driven equivalent. |
 | `void QueueNormalCheckAfterSelfTest(int32 MaxLodToCheck, int32 DetailReports)` | game | Queues one shading pass to run after the last scheduled self-test. |
 | `void QueueDumpAfterSelfTest(const FDumpRequest& Request)` | game | Queues one cell / patch dump to run together with the scheduled self-test, i.e. against the same resident set the check just judged. |
@@ -236,6 +240,7 @@ struct FVoxelMeshData
     TArray<FColor>    Colors;      // vertex colours written by the mesher (biome / depth blend)
     TArray<uint32>    Indices;     // triangles, 3 indices each
     FBox              Bounds;      // computed on the worker thread
+    uint8             NormalSourceUsed; // which NormalSource meshed this chunk, recorded at mesh time
     void Reset();
     int32 NumTriangles() const;    // Indices.Num() / 3
 };
@@ -243,7 +248,39 @@ struct FVoxelMeshData
 
 Field meaning: `Positions` are already world-space coordinates; `UVs` are planar UVs (world XY / 400);
 `Colors` are the vertex colours written by the mesher (biome / depth blend); `Bounds` is computed on
-the worker thread.
+the worker thread. `NormalSourceUsed` is written by whoever meshed the chunk, so a report can say what
+settings a resident set was actually built under instead of guessing from the cvar's current value.
+
+### `VoxelVertexKey.h` — the identity every position-based pass shares
+
+```cpp
+struct FVertexPosKey   // bit pattern of a stored vertex position: uint32 X, Y, Z = AsUInt(float)
+{
+    static FVertexPosKey From(const FVector3f& P);
+    bool operator==(const FVertexPosKey&) const;
+    bool operator<(const FVertexPosKey&) const;   // canonical order, also the weld grouping order
+    friend uint32 GetTypeHash(const FVertexPosKey&);  // each component scrambled before HashCombine
+};
+
+struct FEdgePosKey     // an undirected triangle edge: its two endpoint positions, canonically ordered
+{
+    FVertexPosKey A, B;
+    bool operator==(const FEdgePosKey&) const;
+    friend uint32 GetTypeHash(const FEdgePosKey&);
+};
+```
+
+Three passes needed one definition of “the same vertex”, and they now share it: `ApplyFaceNormalsWelded`
+(grouping the slots to weld), `RunSeamCheck` (censusing the positions a resident set uses more than
+once, and pairing triangle edges across meshes) and `RunWatertightCheck` / `RunNormalCheck`'s geometric
+census. Identity is the **bit pattern** of the position, not a comparison with a tolerance: a chunk and
+its neighbour write one rounding of one double into their own vertex pools, so equal bits is what
+watertightness means here, and two positions one float ulp apart are two keys — which is what a crack
+is. `GetTypeHash` scrambles each component first because bit-exact lattice positions differ in the high
+mantissa bits and are often zero in the low ones, while `HashCombine` mixes mostly the low ones. These
+were the keys `RunWatertightCheck` kept in the anonymous namespace of `VoxelTerrainComponent.cpp` until
+the mesher needed the same identity; they are file-scope rather than nested because MSVC will not resolve
+a `friend GetTypeHash` declared inside a local class from another local class (C4813 / C2689).
 
 ### `FVoxelChunkData`
 
@@ -290,9 +327,12 @@ class VOXELTERRAIN_API FTransvoxelMesher
 {
 public:
     // Normal source used by every following meshing call; the value is the console variable
-    // VoxelTerrain.NormalSource (0 face / 1 flat face / 2 density gradient).
+    // VoxelTerrain.NormalSource (0 face / 1 flat face / 2 density gradient / 3 welded face).
     static EVoxelNormalSource GetNormalSource();
     static void SetNormalSource(EVoxelNormalSource InSource);
+
+    // How mode 3 finds the duplicate positions (VoxelTerrain.NormalWeld: 0 hash / 1 sort / 2 auto).
+    static EVoxelNormalWeldMethod GetNormalWeldMethod();
 
     // Full chunk (sweep over every regular cell of the padded grid) - used by streaming.
     // TransitionMask: one bit per face that has a finer resident neighbour; FineFaces: the
@@ -324,6 +364,15 @@ public:
     // an appended transition slab, or only the triangles a partial rebuild appended.
     static void ApplyFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex);
     static void ApplyFlatFaceNormals(FVoxelMeshData& Mesh, int32 FirstIndex);
+
+    // Mode 3. Same votes as ApplyFaceNormals - the accumulation helper is shared, so the two passes
+    // start from bitwise the same numbers - but every vertex slot whose position is bitwise equal to
+    // another's gets the sum of all of them, written to each slot. Positions are grouped by
+    // FVertexPosKey (VoxelVertexKey.h); the scratch is static thread_local because meshing runs on the
+    // thread pool. FirstVertex / FirstIndex bound the range, so a caller can weld a whole chunk after
+    // its slabs were appended rather than welding one face at a time.
+    static void ApplyFaceNormalsWelded(FVoxelMeshData& Mesh, int32 FirstIndex, int32 FirstVertex,
+                                       EVoxelNormalWeldMethod Method = EVoxelNormalWeldMethod::Auto);
 
     // Cost counters for the editing path, summed over every GenerateRegularPartial call since the
     // last reset. Edits run on the game thread, so these are plain fields, not atomics.

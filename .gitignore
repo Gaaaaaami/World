@@ -27,6 +27,10 @@
 # one-off build/run captures and patch scripts
 /Tools/_scratch/*
 
+# agent session handoff notes - the durable findings live in Plugins/VoxelTerrain/Docs/
+/Continue.md
+/NextSession_*.md
+
 # python caches
 __pycache__/*
 

@@ -52,6 +52,21 @@ LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同�
 264 格，每项检查都带 `RESULT BROKEN (STREAMING NOT SETTLED)` 且 `overlaps=0`：那时是流送跑不过相机，
 不是接缝缺陷。
 
+**第二类“先空一段时间再创建”是拆除造成的，它只解决了一半。** 一个过渡 mask 变了的常驻区块（它旁边到达了一个
+更细的邻居，或者某个邻居被卸载）原本会在替代品生成的整个期间被*移除*几何，因此它整个工作任务期间都是空的。
+在视角每 5 秒走一个区块时实测，这个洞是每个区块 206–382 ms，任何时刻有 24–72 个区块处于其中
+（`StreamDiag coverage gaps: … 70 chunk(s) had no geometry during a re-mesh (mean 222 ms, max 382 ms)`）。
+`Replace Chunk Mesh In Place` 把这一列提掉了——但开了一个更坏的一列：同一个移动视角的运行里常驻集不再
+watertight（LOD≤1 `cracks=7835`、LOD≤2 `cracks=15996`，集中在 40 个 LOD1 区块），而拆除路径三次都是
+`RESULT WATERTIGHT`。因此它发布是关的，这些洞仍是两个毛病里较轻的那个。`VoxelTerrain.RemeshInPlace 1`
+可以把它打开以便去看那道缝；缩小问题范围的量具在 Architecture_and_Performance_ch §2。
+
+`StreamDiag coverage gaps` 就是区分这两种原因的那一行，它同时也把洞与“只是还没被细化”的区域分开：
+`open now: 16 demanded cell(s) without geometry of their own, 4 of them still covered by a coarser resident
+chunk` 意思是这 16 格里有 4 格仍靠一个更粗的区块画着地形，12 格是真的空着。流送这一侧无法变小的是工作
+线程吞吐：出厂窗口下冷加载仍需约 5 秒填 LOD0/LOD1 环、约 10 秒填 LOD2 环，因为每个区块要花
+`voxels 24–25 ms` 加 `regular mesh 4–5 ms`。
+
 ### “我会从刚挖开的地形里掉下去 / 完全没有碰撞”
 
 * `bGenerateCollision` 必须为 `true`（默认如此）。
@@ -164,6 +179,14 @@ LOD≤2 都是 `RESULT WATERTIGHT`。在改成基于队列的派发之前，同�
   边占比。正确的构建应该读出 `mean=0.00 deg` 和 `RESULT NORMALS ARE GEOMETRY-TRUE`。
 * 这类共面边在任何构建里都会剩下几个百分点：在体素尺度下表面是楼梯，相邻顶点周围的三角形扇本来就
   不同。如果地形必须看起来完全平滑，那是“用更粗的网格或平滑材质”的理由，而不是“换一个法线来源”的理由。
+
+---
+
+### “过渡带与规则表面相接的地方有一道硬边”
+
+* 那道硬边有两个成因，其中只有一个与着色有关。`VoxelTerrain.SeamCheck 2` 把两者分开：它普查每一个被常驻网格用不止一次的位置，分成*区块内*（一个区块的规则边层与它自己的过渡 slab，同一个位置被写了两次）与*跳区块*（同 LOD 的邻居，或粗 slab 遇到更细的区块），并在共用的边上把两个面的二面角折角与法线跳变并排打印。
+* 当区块内那一行读到 `bitwise-identical=0` 且最大跳超过 15°，那就是几何连续而着色不连续。`VoxelTerrain.NormalSource 3` 会把它焊接：同一次运行之后读作 `intra-chunk regular<->slab shared verts=7214 bitwise-identical=7214 mean=0.0000 deg max=0.0000 deg`（`Saved/Logs/gate_final.log`），watertight 边计数不变，代价是网格化时间 +10.9 %、已静止帧率 −0.41 %。模式 3 只影响切换**之后**才网格化的区块，因此 `VoxelTerrain.RebuildChunks` 是修复的一部分，要等的行是 `RebuildChunks: every resident chunk is now meshed under normal source 3`——细体素源还在飞的时候粗区块会保留自己的网格，而 `SeamCheck` 会把还迁移了一半的常驻集标成 `MIXED`，而不是报出一堆看起来像网格器结论的数字。
+* 模式 3 不改变什么，以及为什么这不是缺陷：在 LOD 交界处，法线跳变与几何折角是同一个读数——LOD2 上 slab 对更细区块，跳变 25.86° 对着折角 24.10°，7 598 条共用边里 4 498 条折了 ≥ 15°。那是真实的折叠，成因是用 4 倍大的格子表示同一个表面；任何法线都不能在不移动顶点的前提下去掉一个折叠，而 watertight 契约禁止移动顶点（见 §2.9）。剩下的纯着色部分是 `attribution` 行 `flat geometry with normals >= 15 deg apart`：LOD0 / LOD1 / LOD2 上 30 / 362 / 1 053 条，共 112 057 条跳区块边。
 
 ---
 
@@ -426,6 +449,15 @@ map 和 `LocalBounds`、碰撞池 API、以及运行时替换噪声 / 生态贴�
 重新上传属于 `FVoxelSceneProxy::CreateRenderThreadResources` —— 渲染线程上 `GetScene()` 有效的那个点，也是
 `AddChunk_RenderThread` 读 feature level 的地方——而不是 `CreateSceneProxy`，后者在游戏线程上跑、在 proxy 进入场景
 之前，而且需要先把常驻 mesh 拷到 proxy 里。
+
+### 2.9 区块边界两侧的法线各自只平均了自己那一侧
+
+`VoxelTerrain.NormalSource 3` 焊接的是**一个区块网格内部**的重复位置，也就是那一部分没有几何成因的群体（一个区块的规则边层对着它自己的过渡 slab）。它不焊接区块边界，而且无法在不高成本、不担风险的前提下做到，有两个原因，它们是这个网格器的属性而不是未完成的活：
+
+* 在 **LOD 交界**处，法线跳变等于几何折角（LOD2 slab 对更细区块：跳变 25.86°、二面角 24.10°、7 598 条边里 4 498 条折了 ≥ 15°）。粗的一侧用 4 倍大的格子表示这个表面；让它的着色与细的一侧一致，意味着移动或重新切分顶点，而 watertight 契约禁止（`Positions` 与 `Indices` 是回归锁定的）。
+* 在**同 LOD 边界**处，两侧在一个确实平坦的地方相遇，却仍然不一致，因为每个区块只平均它自己的三角形：共用边界顶点周围的那一圈面被两个区块分到各自一半，谁也看不到对方的那一半。这个群体很小——`flat geometry with normals >= 15 deg apart`：LOD0 / LOD1 / LOD2 上 30 / 362 / 1 053 条，共 112 057 条跳区块边——而且那里的平均跳变（4.85° / 6.10° / 9.14°）主体就是体素楼梯，它在任何构建里都会剩下。
+
+要关掉它需要一条单一归属规则：对一个落在 LOD 交界或区块边界上的位置，由一侧从**两边**的入射三角形算出法线，另一侧采用同一个数字。这个规则的两种实现都是网格化开销上的决定而不是着色选项——要么在一个并不拥有那些格子的区块里生成一层只投票不建几何的邻居边界壳，要么把一个区块邻居的接缝法线交给它，而后者需要一个次序保证（从“用上一个设置网格化的邻居”读到的值是一轮之前的，两边又会不一致）以及一份共享缓存，而流送设计故意没有这种东西。`SeamCheck` 就是为了让这个决定可以被度量而写的：它把可修的那部分群体与几何成因的那部分分开报，而在一个实现了其中任何一种变体的构建上，它不用改动就能重跑。
 
 ---
 
