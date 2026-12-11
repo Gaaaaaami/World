@@ -246,6 +246,30 @@ struct PROCEDURALVINE_API FVineGrowthSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.0"))
 	float LeafSurfaceOffsetCm = 1.f;
 
+	/** 叶片贴面修正：把叶片射线吸附到真实宿主表面，并在超出轮廓/拐角悬空时缩小或剔除 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf")
+	bool bConformLeavesToSurface = true;
+
+	/** 贴面射线起点沿叶面法线抬起的距离，避免打到叶片自身或枝干 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.0"))
+	float LeafConformProbeLift = 12.f;
+
+	/** 贴面射线向下探测的最大距离；超过则视为悬空（拐角/轮廓外） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "1.0"))
+	float LeafConformMaxDrop = 28.f;
+
+	/** 叶片边缘贴合容差：采样点命中表面到叶片平面的最大偏离，超出则判定离开宿主 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.5"))
+	float LeafConformEdgeTolerance = 5.f;
+
+	/** 超出轮廓时叶片逐级缩小的比例（如 0.75 = 每级缩到 75%） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.1", ClampMax = "0.99"))
+	float LeafConformShrinkStep = 0.75f;
+
+	/** 缩小到此比例仍不贴合则直接剔除该叶片 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float LeafConformMinScale = 0.4f;
+
 	// ---- 藤蔓密度 / 多根并发 -------------------------------------------
 	/**
 	 * 藤蔓密度（0-1）：越高，同时生长的藤蔓根数越多、吸引点越密、覆盖越茂盛。

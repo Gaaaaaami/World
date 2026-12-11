@@ -123,4 +123,12 @@ private:
 	void ClearGrowthTicker();
 	void RequestMeshBuild();
 	void ApplyMeshData(const FVineMeshData& Data);
+
+	/**
+	 * 叶片贴面后处理（游戏线程，需要 World 做射线）：
+	 * 把每片叶子射线吸附到真实宿主表面并按命中法线重新对齐；
+	 * 对叶面四角采样，若在拐角/轮廓处悬空则逐级缩小、仍不贴合则剔除。
+	 * 修正后的世界变换直接写入 HISM，因此烘焙读取到的是同一份贴合数据。
+	 */
+	TArray<FTransform> ConformLeavesToSurface(const TArray<FTransform>& InWorldLeaves) const;
 };

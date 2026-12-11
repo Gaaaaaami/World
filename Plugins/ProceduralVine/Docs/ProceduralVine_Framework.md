@@ -1148,3 +1148,41 @@ Editor-only 依赖 `AssetRegistry` / `EditorScriptingUtilities` / `UnrealEd`（�
 ### 22.6 与 Transient 的关系
 生成数据（GeneratedNodes / VineMesh / LeafHISM）仍是 Transient、不写入关卡；烘焙是把它们的
 "快照"写入独立 StaticMesh 资产，二者互不冲突：关卡保持 79KB 轻量，烘焙资产按需生成。
+
+---
+
+## 23. 叶片贴面修正：拐角/轮廓处紧贴宿主
+
+### 23.1 问题
+叶片在藤蔓节点上按「藤蔓中心 + 法线抬起 + 随机抖动」放置，叶面几乎平行于宿主表面。
+但叶片 mesh 自身有尺寸（写实常春藤是一簇叶子，scale 1.3~1.9 后更大）。
+在 cube 的棱边/凸角处，叶片平面会跨越两个面，一部分伸出模型轮廓悬空，视觉上"叶片超过模型、不贴"。
+
+### 23.2 实现（`UVineGrowthComponent::ConformLeavesToSurface`，游戏线程）
+网格构建器在线程池、无 World 不能射线；贴面后处理放在游戏线程的 `ApplyMeshData`，
+写入 HISM 之前对每片叶子的世界变换做修正。烘焙读取的正是 HISM 实例变换，因此烘焙自动得到同一份贴合数据。
+
+每片叶子：
+1. **中心吸附**：从叶片几何中心沿 -叶面法线做球扫，命中宿主表面则用命中法线重新对齐叶片 Z 轴
+   （切向尽量保留原 X），把叶片放到命中表面上方 `LeafSurfaceOffsetCm`。
+2. **边缘收缩（不剔除）**：用叶片包围盒 0.65 倍有效半径取四角采样点，从各点下扫验证是否仍在同一面上、
+   距表面是否在容差内；越过轮廓/拐角就逐级缩小叶片。缩到 `LeafConformMinScale`（下限 0.55）即止，
+   **不再删除叶片**——高密度场景必须保住覆盖率（早期版本因四角不合格直接剔除，导致叶片大幅稀疏，已废弃）。
+3. **容错**：中心下方无表面（跨 cube 的桥接藤蔓、叶片贴在藤蔓上而非宿主上）时保留原变换，不做处理。
+
+### 23.3 设置项（Vine|Leaf 分类）
+| 设置 | 默认 | 说明 |
+|---|---|---|
+| `bConformLeavesToSurface` | true | 是否启用贴面修正 |
+| `LeafConformProbeLift` | 12 | 射线起点沿法线抬起，避免打到枝干自身 |
+| `LeafConformMaxDrop` | 28 | 向下探测最大距离，超出视为悬空 |
+| `LeafConformEdgeTolerance` | 5 | 边缘点到表面的贴合容差（实际判定放宽 3 倍） |
+| `LeafConformShrinkStep` | 0.75 | 超出轮廓时每级缩小比例 |
+| `LeafConformMinScale` | 0.4 | 缩小下限（代码强制 ≥0.55，保证密度） |
+
+### 23.4 验证
+- 编译：UBT + 手动 cl/link，DLL 429KB。
+- 场景：DIM-2，9061 节点，生成正常，无断言/错误。
+- 视觉：`Vine_LeafConform_Top.png`（俯视）、`Vine_LeafConform_CornerCloseup.png`（顶角特写）确认——
+  叶片紧贴 cube 顶面与侧面、沿棱边转折自然，顶角处无大片伸出轮廓悬空；顶面/侧面绿色覆盖茂密，
+  高密度包裹效果未被破坏。

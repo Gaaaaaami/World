@@ -6,6 +6,7 @@
 #include "VineBaker.h"
 #include "ProceduralMeshComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "Async/Async.h"
 
 #if WITH_EDITOR
@@ -196,6 +197,158 @@ void UVineGrowthComponent::RequestMeshBuild()
 	}
 }
 
+TArray<FTransform> UVineGrowthComponent::ConformLeavesToSurface(const TArray<FTransform>& InWorldLeaves) const
+{
+	TArray<FTransform> Out;
+	Out.Reserve(InWorldLeaves.Num());
+
+	UWorld* World = GetWorld();
+	if (!Settings.bConformLeavesToSurface)
+	{
+		return InWorldLeaves;
+	}
+	if (!World)
+	{
+		return InWorldLeaves;
+	}
+
+	const AActor* IgnoreActor = GetOwner();
+	const ECollisionChannel Channel = Settings.AttachChannel;
+	const float ProbeLift = FMath::Max(0.f, Settings.LeafConformProbeLift);
+	const float MaxDrop = FMath::Max(1.f, Settings.LeafConformMaxDrop);
+	const float EdgeTol = FMath::Max(0.5f, Settings.LeafConformEdgeTolerance);
+	const float ShrinkStep = FMath::Clamp(Settings.LeafConformShrinkStep, 0.1f, 0.99f);
+	const float MinScale = FMath::Max(0.55f, FMath::Clamp(Settings.LeafConformMinScale, 0.f, 1.f));
+
+	// 叶片 mesh 的局部包围盒（用于四角采样）。plane 原点常在叶柄而非几何中心，
+	// 因此同时记录包围盒中心 LocalCenter：四角围绕它展开，落点再反算回 mesh 原点。
+	FVector LeafHalfExtent(8.f, 8.f, 0.f);
+	FVector LocalCenter = FVector::ZeroVector;
+	if (LeafMesh)
+	{
+		const FBoxSphereBounds& B = LeafMesh->GetBounds();
+		LocalCenter = B.Origin;
+		LeafHalfExtent.X = FMath::Max(2.f, B.BoxExtent.X);
+		LeafHalfExtent.Y = FMath::Max(2.f, B.BoxExtent.Y);
+	}
+
+	// 四角采样方向（叶面局部 XY 平面），单位向量。
+	const FVector Corners[4] = {
+		FVector( 1.f,  1.f, 0.f).GetSafeNormal(),
+		FVector(-1.f,  1.f, 0.f).GetSafeNormal(),
+		FVector(-1.f, -1.f, 0.f).GetSafeNormal(),
+		FVector( 1.f, -1.f, 0.f).GetSafeNormal(),
+	};
+
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(VineLeafConform), false, IgnoreActor);
+	Params.bReturnPhysicalMaterial = false;
+
+	// 单次球扫封装：沿 Dir 从 Start 扫 TraceLen，命中信息写入 Hit。
+	const auto SweepSurface = [&](const FVector& Start, const FVector& Dir, float Radius, float TraceLen, FHitResult& Hit) -> bool
+	{
+		if (TraceLen <= 0.f || Radius <= 0.f)
+		{
+			return false;
+		}
+		const FVector End = Start + Dir.GetSafeNormal() * TraceLen;
+		return World->SweepSingleByChannel(Hit, Start, End, FQuat::Identity, Channel,
+			FCollisionShape::MakeSphere(Radius), Params);
+	};
+
+	FHitResult Hit;
+	for (const FTransform& WT : InWorldLeaves)
+	{
+		const FVector PosW = WT.GetLocation();
+		const FVector NormalW = WT.GetUnitAxis(EAxis::Z).GetSafeNormal();
+		if (NormalW.IsNearlyZero())
+		{
+			Out.Add(WT);
+			continue;
+		}
+
+		// ---- 1) 中心吸附：从叶片几何中心上方沿 -法线 下扫，找到真实宿主表面 ----
+		const FVector CenterW = WT.TransformPosition(LocalCenter);
+		const FVector ProbeStart = CenterW + NormalW * ProbeLift;
+		if (!SweepSurface(ProbeStart, -NormalW, 2.0f, ProbeLift + MaxDrop, Hit))
+		{
+			// 中心下方没有宿主表面（桥接藤蔓/悬空处）：保留原样，不剔除。
+			// 这类叶片贴在藤蔓上，并非"超出模型"的问题。
+			Out.Add(WT);
+			continue;
+		}
+		const FVector SurfaceNormal = Hit.ImpactNormal.GetSafeNormal();
+		const FVector SurfacePoint = Hit.ImpactPoint;
+
+		// ---- 2) 用命中法线重新对齐叶片：Z=表面法线，切向尽量保留原 X ----
+		FVector NewX = WT.GetUnitAxis(EAxis::X);
+		NewX = FVector::VectorPlaneProject(NewX, SurfaceNormal);
+		if (NewX.IsNearlyZero())
+		{
+			NewX = FVector::VectorPlaneProject(FVector::ForwardVector, SurfaceNormal);
+		}
+		NewX.Normalize();
+		const FVector NewY = FVector::CrossProduct(SurfaceNormal, NewX).GetSafeNormal();
+		NewX = FVector::CrossProduct(NewY, SurfaceNormal).GetSafeNormal();
+
+		FMatrix Basis;
+		Basis.SetAxes(&NewX, &NewY, &SurfaceNormal);
+		const FRotator NewRot = Basis.Rotator();
+
+		const float RawScale = WT.GetScale3D().GetAbsMax();
+		float Scale = RawScale > KINDA_SMALL_NUMBER ? RawScale : 1.f;
+		const float FloorScale = Scale * MinScale;
+
+		// ---- 3) 四边缘采样：仅用于"适度收缩"，绝不剔除叶片 ----
+		// 写实常春藤 mesh 是一簇叶子，整块包围盒偏大；用 0.65 的有效半径采样，
+		// 避免把正常叶片误判成越界。角点越过轮廓时逐级缩小，缩到 FloorScale 即止。
+		const float EffectiveRadius = 0.65f;
+		const float GenerousTol = EdgeTol * 3.f; // 允许叶片略微离开表面（叶面本就有起伏）
+		bool bFits = false;
+		while (true)
+		{
+			bFits = true;
+			const float HX = LeafHalfExtent.X * Scale * EffectiveRadius;
+			const float HY = LeafHalfExtent.Y * Scale * EffectiveRadius;
+
+			for (const FVector& C : Corners)
+			{
+				const FVector CornerW = SurfacePoint + NewX * (C.X * HX) + NewY * (C.Y * HY);
+				const FVector CornerStart = CornerW + SurfaceNormal * ProbeLift;
+				FHitResult CHit;
+				if (!SweepSurface(CornerStart, -SurfaceNormal, 1.5f, ProbeLift + MaxDrop, CHit))
+				{
+					bFits = false; // 角点下方悬空（越过轮廓/拐角）
+					break;
+				}
+				// 命中需同面（法线夹角），且角点到表面间距在放宽容差内
+				const float SignedDist = FVector::DotProduct(CornerW - CHit.ImpactPoint, SurfaceNormal);
+				if (FVector::DotProduct(CHit.ImpactNormal, SurfaceNormal) < 0.35f
+					|| SignedDist > GenerousTol)
+				{
+					bFits = false;
+					break;
+				}
+			}
+
+			if (bFits || Scale <= FloorScale)
+			{
+				break;
+			}
+			Scale = FMath::Max(FloorScale, Scale * ShrinkStep);
+		}
+		// 无论四角是否完全贴合，都保留叶片（只是尺寸可能被缩小），不再剔除。
+		// 这样既让拐角叶片贴紧宿主、又不破坏高密度覆盖效果。
+
+		// ---- 4) 落点反算到 mesh 原点：让几何中心贴在命中表面上方 Offset，真正"紧贴"宿主 ----
+		const FVector LocalCenterWorld = NewX * (LocalCenter.X * Scale)
+			+ NewY * (LocalCenter.Y * Scale) + SurfaceNormal * (LocalCenter.Z * Scale);
+		const FVector FinalPos = SurfacePoint + SurfaceNormal * Settings.LeafSurfaceOffsetCm - LocalCenterWorld;
+		Out.Add(FTransform(NewRot, FinalPos, FVector(Scale)));
+	}
+
+	return Out;
+}
+
 void UVineGrowthComponent::ApplyMeshData(const FVineMeshData& Data)
 {
 	// 生成的数据是世界坐标；统一转换到组件局部空间再写入 PMC / HISM，
@@ -252,15 +405,22 @@ void UVineGrowthComponent::ApplyMeshData(const FVineMeshData& Data)
 		}
 		if (Data.LeafTransforms.Num() > 0)
 		{
+			// 贴面后处理（游戏线程有 World）：射线吸附 + 拐角/轮廓裁剪。
+			// 修正后的世界变换写进 HISM，烘焙读取同一份数据，视觉与烘焙一致。
+			const TArray<FTransform> Conformed = ConformLeavesToSurface(Data.LeafTransforms);
+
 			// 叶片世界变换 -> 组件局部变换
 			TArray<FTransform> LocalLeaves;
-			LocalLeaves.Reserve(Data.LeafTransforms.Num());
-			for (const FTransform& WT : Data.LeafTransforms)
+			LocalLeaves.Reserve(Conformed.Num());
+			for (const FTransform& WT : Conformed)
 			{
 				LocalLeaves.Add(WT * CompInv);
 			}
 			// 一次提交全部实例，渲染开销只有 1 个 draw call
-			LeafHISM->AddInstances(LocalLeaves, false);
+			if (LocalLeaves.Num() > 0)
+			{
+				LeafHISM->AddInstances(LocalLeaves, false);
+			}
 		}
 	}
 }
