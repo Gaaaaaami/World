@@ -1189,3 +1189,34 @@ Editor-only 依赖 `AssetRegistry` / `EditorScriptingUtilities` / `UnrealEd`（�
 - 视觉：`Vine_LeafConform_Top.png`（俯视）、`Vine_LeafConform_CornerCloseup.png`（顶角特写）确认——
   叶片紧贴 cube 顶面与侧面、沿棱边转折自然，顶角处无大片伸出轮廓悬空；顶面/侧面绿色覆盖茂密，
   高密度包裹效果未被破坏。
+
+## 24. 躯干密度与叶子密度分离、默认高密度（2026-12-12）
+
+### 24.1 需求与语义澄清
+用户指出叶子偏稀，并明确两个密度各自的含义：
+- **躯干密度** = 生成多少条藤蔓（藤蔓条数），与叶子多少无关。
+- **叶子密度** = 在这些藤蔓上生成多少叶子。
+两者相互独立、都可调，默认都取高密度。
+
+### 24.2 两条独立链路
+| 密度 | 设置项 | 作用链路 |
+|---|---|---|
+| 躯干密度 | `VineDensity`(默认 1.0) + `MaxVineRoots`(默认 12) | 根数 = `Lerp(1, MaxVineRoots, VineDensity)`；同时决定活跃尖端上限 `max(8, 根数*2)` |
+| 叶子密度 | `LeafDensity`(默认 0.9) | `VineMeshBuilder` 每节点出叶概率；末端靠 `SizeFalloff` 缩小收尾 |
+
+### 24.3 改动的三个根因
+1. **代码默认值偏低**：`VineDensity` 0→1.0、`MaxVineRoots` 8→12、`LeafDensity` 0.35→0.9。
+2. **出叶被二次压制**：旧逻辑 `FRand() > LeafDensity * Node.Energy`，末端 Energy 低导致叶片大片缺失。
+   改为 `LeafDensity * Lerp(0.85, 1.0, Energy)` —— 密度直接主导，只在末端极轻微渐稀。
+3. **场景 Actor 覆盖了默认值**：DIM-2 的 `VineGeneratorActor_0` 上显式存着 `leafDensity=0.52`，
+   改 C++ 默认值不影响已保存实例，必须通过 ObjectTools.set_properties 重设场景值为 0.95 并重建。
+
+### 24.4 场景最终参数
+- `vineDensity=1.0`、`maxVineRoots=20`、`leafDensity=0.95`
+- 其余沿用高密度包裹参数：maxNodes=9000、surfaceSampleSpacing=18、attractorCount=3200、leafScale 1.3~1.9。
+- 重建后 9067 节点，save_assets 持久化，重开复核值不丢失。
+
+### 24.5 验证
+- 编译：UBT 本次直接 Succeeded（DLL 430080B，00:22）。
+- 视觉：`Vine_LeafDense_Top.png` / `Corner.png` —— cube 顶面、侧面与地面绿色连续覆盖、
+  叶片成簇茂密附着、沿棱边转折自然、无大片悬空或压到躯干下方。较上一版明显更密。

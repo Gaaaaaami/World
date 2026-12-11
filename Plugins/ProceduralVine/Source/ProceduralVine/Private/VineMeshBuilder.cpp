@@ -476,7 +476,11 @@ void FVineMeshBuilder::BuildTubeMesh(
 	for (int32 i = 0; i < NodeCount; ++i)
 	{
 		const FVineNode& Node = Nodes[i];
-		if (LeafSeq[i] < 2 || Random.FRand() > Settings.LeafDensity * Node.Energy)
+		// 叶子密度直接控制每条藤蔓的出叶概率；不再乘以 Node.Energy 大幅压制
+		// （旧逻辑末端 Energy 低导致叶片稀疏）。仅在高密度时保留极轻微渐稀，
+		// 末端叶子主要靠下面的 SizeFalloff 缩小自然收尾。
+		const float LeafChance = Settings.LeafDensity * FMath::Lerp(0.85f, 1.f, FMath::Clamp(Node.Energy, 0.f, 1.f));
+		if (LeafSeq[i] < 2 || Random.FRand() > LeafChance)
 		{
 			continue;
 		}

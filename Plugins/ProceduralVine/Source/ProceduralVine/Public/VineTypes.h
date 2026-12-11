@@ -228,9 +228,13 @@ struct PROCEDURALVINE_API FVineGrowthSettings
 	bool bSmoothTaper = true;
 
 	// ---- 叶片实例化 -----------------------------------------------------
-	/** 每个节点生成叶子的概率 */
+	/**
+	 * 叶子密度（0-1）：直接决定每条藤蔓上长多少叶子（每节点出叶概率）。
+	 * 越高越茂密；默认高密度（0.9）。出叶判定不再被 Node.Energy 大幅压制，
+	 * 只在末端做轻微渐稀，末端叶靠尺寸缩小自然收尾。
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.0", ClampMax = "1.0"))
-	float LeafDensity = 0.35f;
+	float LeafDensity = 0.9f;
 
 	/** 叶序：相邻叶绕枝条的夹角（度），默认黄金角 137.5° */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.0", ClampMax = "180.0"))
@@ -272,15 +276,15 @@ struct PROCEDURALVINE_API FVineGrowthSettings
 
 	// ---- 藤蔓密度 / 多根并发 -------------------------------------------
 	/**
-	 * 藤蔓密度（0-1）：越高，同时生长的藤蔓根数越多、吸引点越密、覆盖越茂盛。
-	 * 实际根数 = Lerp(1, MaxVineRoots, VineDensity)。
+	 * 躯干密度（0-1）：控制生成多少条藤蔓（与叶子密度相互独立）。
+	 * 实际根数 = Lerp(1, MaxVineRoots, VineDensity)；默认高密度（1.0 = 满根数）。
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Density", meta = (ClampMin = "0.0", ClampMax = "1.0"))
-	float VineDensity = 0.f;
+	float VineDensity = 1.f;
 
-	/** 密度为 1 时的最大藤蔓根数 */
+	/** 躯干密度为 1 时的最大藤蔓条数 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Density", meta = (ClampMin = "1", ClampMax = "24"))
-	int32 MaxVineRoots = 8;
+	int32 MaxVineRoots = 12;
 
 	// ---- 多宿主 Mesh ---------------------------------------------------
 	/** 开启后自动把生长半径内所有可碰撞 Mesh 当作宿主，藤蔓可在多块 Mesh 间蔓延 */
