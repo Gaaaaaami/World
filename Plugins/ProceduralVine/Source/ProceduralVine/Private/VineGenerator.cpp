@@ -126,6 +126,13 @@ void UVineGenerator::GenerateVolumeAttractors(
 	struct FSample { FVector Pos; FVector Normal; };
 	TArray<FSample> Accepted;
 
+	// 性能：去重从 O(n²) 线性扫描改为空间哈希网格。
+	// cell 边长 = 去重半径(MinDist)，因此任何距离 < MinDist 的点必落在同格或相邻 26 格内，
+	// 只需查 27 个格子即可等价判定，采样点上万时提速一个数量级。
+	const float CellSize = FMath::Max(1.f, FMath::Sqrt(MinDistSq));
+	TMap<FIntVector, TArray<int32>> DedupGrid;
+	DedupGrid.Reserve(4096);
+
 	auto TryAddSample = [&](const FHitResult& Hit)
 	{
 		const FVector SurfacePoint = Hit.ImpactPoint;
@@ -140,14 +147,31 @@ void UVineGenerator::GenerateVolumeAttractors(
 		{
 			return;
 		}
-		for (const FSample& E : Accepted)
+		const FIntVector Cell(
+			FMath::FloorToInt(SurfacePoint.X / CellSize),
+			FMath::FloorToInt(SurfacePoint.Y / CellSize),
+			FMath::FloorToInt(SurfacePoint.Z / CellSize));
+		// 只检查 3×3×3 相邻格；逻辑与原来的全量扫描等价
+		for (int32 dx = -1; dx <= 1; ++dx)
+		for (int32 dy = -1; dy <= 1; ++dy)
+		for (int32 dz = -1; dz <= 1; ++dz)
 		{
-			if (FVector::DistSquared(E.Pos, SurfacePoint) < MinDistSq)
+			const TArray<int32>* Bucket = DedupGrid.Find(Cell + FIntVector(dx, dy, dz));
+			if (!Bucket)
 			{
-				return;
+				continue;
+			}
+			for (int32 Idx : *Bucket)
+			{
+				if (FVector::DistSquared(Accepted[Idx].Pos, SurfacePoint) < MinDistSq)
+				{
+					return;
+				}
 			}
 		}
+		const int32 NewIdx = Accepted.Num();
 		Accepted.Add({ SurfacePoint, SurfaceNormal });
+		DedupGrid.FindOrAdd(Cell).Add(NewIdx);
 	};
 
 	// 对每个宿主 Mesh 的包围盒做"顶面网格 + 四周侧面网格"扫描。
@@ -762,6 +786,12 @@ bool UVineGenerator::AdvanceGrowth(
 		return false;
 	}
 
+	// 性能：预计算阈值的平方，把热点循环里的 FVector::Dist(带 sqrt) 换成 DistSquared。
+	// 清理阶段每步 = 尖端数 × 吸引点数，3000+ 点 × 数十尖端 × 数千步 = 上亿次调用，
+	// 去掉 sqrt 是数量级收益（比较逻辑完全等价）。
+	const float InfluenceSq = FMath::Square(Settings.InfluenceRadius);
+	const float KillDistSq = FMath::Square(Settings.KillDistance);
+
 	// 距离衰减：按节点到生长球心的距离把半径从 1 衰减到 EdgeRadiusScale。
 	const float RadiusSpan = FMath::Max(50.f, Settings.GrowthRadius);
 	auto RadiusFalloff = [&](const FVector& P) -> float
@@ -804,7 +834,7 @@ bool UVineGenerator::AdvanceGrowth(
 		bool bHasTarget = false;
 		for (const FVector& A : InOutAttractors)
 		{
-			if (FVector::Dist(P, A) <= Settings.InfluenceRadius)
+			if (FVector::DistSquared(P, A) <= InfluenceSq)
 			{
 				bHasTarget = true;
 				break;
@@ -886,9 +916,10 @@ bool UVineGenerator::AdvanceGrowth(
 		const int32 BridgeIndex = InOutNodes.Num() - 1;
 
 		// 消耗桥终点附近被触及的吸引点，避免到达后又立即回头追它
+		const float BridgeKillSq = KillDistSq * 2.25f; // (1.5)²
 		for (int32 i = InOutAttractors.Num() - 1; i >= 0; --i)
 		{
-			if (FVector::Dist(BridgePos, InOutAttractors[i]) <= Settings.KillDistance * 1.5f)
+			if (FVector::DistSquared(BridgePos, InOutAttractors[i]) <= BridgeKillSq)
 			{
 				InOutAttractors.RemoveAtSwap(i);
 			}
@@ -921,17 +952,20 @@ bool UVineGenerator::AdvanceGrowth(
 	FVector DirectionSum = FVector::ZeroVector;
 	float WeightSum = 0.f;
 	TArray<FVector> NearbyDirections;
+	const float InvInfluence = 1.f / FMath::Max(1.f, Settings.InfluenceRadius);
 	for (const FVector& Attractor : InOutAttractors)
 	{
 		const FVector Offset = Attractor - Last.Position;
-		const float Distance = Offset.Size();
-		if (Distance > Settings.InfluenceRadius || Distance < KINDA_SMALL_NUMBER)
+		const float DistSq = Offset.SizeSquared();
+		// 先用平方距离剔除（无开方）；绝大多数吸引点在影响半径外，直接跳过
+		if (DistSq > InfluenceSq || DistSq < KINDA_SMALL_NUMBER)
 		{
 			continue;
 		}
+		const float Distance = FMath::Sqrt(DistSq);
 		const FVector Dir = Offset / Distance;
 		NearbyDirections.Add(Dir);
-		const float Weight = 1.f - Distance / Settings.InfluenceRadius;
+		const float Weight = 1.f - Distance * InvInfluence;
 		DirectionSum += Dir * Weight;
 		WeightSum += Weight;
 	}
@@ -1066,7 +1100,7 @@ bool UVineGenerator::AdvanceGrowth(
 	// 8) 移除被触及的吸引点（空间殖民的"养分消耗"）
 	for (int32 i = InOutAttractors.Num() - 1; i >= 0; --i)
 	{
-		if (FVector::Dist(NewNode.Position, InOutAttractors[i]) <= Settings.KillDistance)
+		if (FVector::DistSquared(NewNode.Position, InOutAttractors[i]) <= KillDistSq)
 		{
 			InOutAttractors.RemoveAtSwap(i);
 		}

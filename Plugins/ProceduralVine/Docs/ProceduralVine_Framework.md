@@ -1220,3 +1220,32 @@ Editor-only 依赖 `AssetRegistry` / `EditorScriptingUtilities` / `UnrealEd`（�
 - 编译：UBT 本次直接 Succeeded（DLL 430080B，00:22）。
 - 视觉：`Vine_LeafDense_Top.png` / `Corner.png` —— cube 顶面、侧面与地面绿色连续覆盖、
   叶片成簇茂密附着、沿棱边转折自然、无大片悬空或压到躯干下方。较上一版明显更密。
+
+## 25. 性能优化：热点循环去开方 + O(n²) 去重网格化（2026-12-12）
+
+### 25.1 背景
+高密度默认配置后场景约 9000 节点、3200 吸引点、数千叶片，生成耗时值得优化。定位到三个 CPU 热点。
+
+### 25.2 优化项
+1. **吸引点去重 O(n²) → 空间哈希网格**（`GenerateVolumeAttractors::TryAddSample`）：
+   原逻辑每接受一个采样点线性扫描整个 `Accepted` 数组判重（采样候选上万时是平方级）。
+   改为 `TMap<FIntVector, TArray<int32>>` 网格（cell = 去重半径），只查 3×3×3 相邻 27 格，
+   逻辑等价、复杂度降到近 O(n)。
+2. **生长热点循环消除开方**（`AdvanceGrowth`）：
+   - 清理阶段每步遍历「所有尖端 × 所有吸引点」判影响半径，原用 `FVector::Dist`（含 sqrt），
+     约 9000 步 × 数十尖端 × 3200 点 = 上亿次调用；改用预计算 `InfluenceSq` + `DistSquared`。
+   - 加权方向循环先用 `SizeSquared` 剔除半径外点，仅邻域内才 `Sqrt`（绝大多数点被无开方跳过）。
+   - 养分消耗、桥接消耗吸引点同样改 `DistSquared`。
+3. 全部为纯加速改动，算法与视觉结果不变（优化前后截图 `Vine_LeafDense_*` 与 `Vine_LeafOpt_*` 一致，节点数 ~9067）。
+
+### 25.3 测试修复
+`ProceduralVine.Mesh.VertexAndLeafGeneration` 断言写死「顶点数 = 节点数 × 环数」，
+在启用 `SubdivisionSteps=4`（躯干平滑细分）后顶点数增加导致误报失败。改为「顶点数 >= 节点数 × 环数」
+的范围断言（细分/端盖会插入额外顶点），符合真实语义。
+
+### 25.4 验证
+- 编译：手动 cl/link 通过（DLL 436224B）。
+- 自动化测试：`UnrealEditor-Cmd -ExecCmds="Automation RunTests ProceduralVine"` 4/4 Success
+  （Attach.SphereTraceHitsSurface / Mesh.VertexAndLeafGeneration / Bake.GeneratesStaticMesh / Bake.ExpandsLeaves）。
+- 场景：DIM-2 9082 节点、截图视觉与优化前一致、无断裂/穿模/叶片异常。
+- 生成耗时（改 seed 重建，含 MCP 轮询开销）：优化后均值 ~2.86s（3 次：2.84/2.85/2.88）。

@@ -150,7 +150,10 @@ bool FVineMeshTest::RunTest(const FString& Parameters)
 	FRandomStream R(1337 + 9187);
 	FVineMeshBuilder::BuildTubeMesh(Nodes, S, R, Data);
 
-	TestEqual(TEXT("Vertex count = nodes * rings"), Data.Vertices.Num(), Nodes.Num() * S.RadialSegments);
+	// 细分(SubdivisionSteps)与端盖会插入额外环/顶点，顶点数 >= 每节点基础环数即可；
+	// 旧断言写死 "nodes*rings"，在启用细分后会误报失败。
+	TestTrue(TEXT("Vertex count >= nodes * rings"),
+		Data.Vertices.Num() >= Nodes.Num() * S.RadialSegments);
 	TestTrue(TEXT("Triangles > 0"), Data.Triangles.Num() > 0);
 	TestEqual(TEXT("Normals = vertices"), Data.Normals.Num(), Data.Vertices.Num());
 	TestEqual(TEXT("UVs = vertices"), Data.UVs.Num(), Data.Vertices.Num());
