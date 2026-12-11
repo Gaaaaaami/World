@@ -246,7 +246,7 @@ struct PROCEDURALVINE_API FVineGrowthSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.0"))
 	float LeafSurfaceOffsetCm = 1.f;
 
-	/** 叶片贴面修正：把叶片射线吸附到真实宿主表面，并在超出轮廓/拐角悬空时缩小或剔除 */
+	/** 叶片贴面修正：叶片落点固定在藤蔓躯干上，仅在拐角/轮廓处顺模型表面转向并适度收缩；不移动叶片、不剔除 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf")
 	bool bConformLeavesToSurface = true;
 
@@ -266,7 +266,7 @@ struct PROCEDURALVINE_API FVineGrowthSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.1", ClampMax = "0.99"))
 	float LeafConformShrinkStep = 0.75f;
 
-	/** 缩小到此比例仍不贴合则直接剔除该叶片 */
+	/** 收缩下限比例（代码保证不低于 0.55，保证叶片不会被缩到看不见） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Leaf", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	float LeafConformMinScale = 0.4f;
 

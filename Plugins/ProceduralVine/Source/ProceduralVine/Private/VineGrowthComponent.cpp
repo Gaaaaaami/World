@@ -258,7 +258,8 @@ TArray<FTransform> UVineGrowthComponent::ConformLeavesToSurface(const TArray<FTr
 	FHitResult Hit;
 	for (const FTransform& WT : InWorldLeaves)
 	{
-		const FVector PosW = WT.GetLocation();
+		// 叶柄原点固定在藤蔓躯干上 —— 修正只改"朝向 + 尺寸"，绝不移动落点。
+		const FVector StemPosW = WT.GetLocation();
 		const FVector NormalW = WT.GetUnitAxis(EAxis::Z).GetSafeNormal();
 		if (NormalW.IsNearlyZero())
 		{
@@ -266,22 +267,20 @@ TArray<FTransform> UVineGrowthComponent::ConformLeavesToSurface(const TArray<FTr
 			continue;
 		}
 
-		// ---- 1) 中心吸附：从叶片几何中心上方沿 -法线 下扫，找到真实宿主表面 ----
+		// ---- 1) 探测叶片下方的宿主表面，仅用于取"转向目标法线"，不用于移动位置 ----
 		const FVector CenterW = WT.TransformPosition(LocalCenter);
 		const FVector ProbeStart = CenterW + NormalW * ProbeLift;
 		if (!SweepSurface(ProbeStart, -NormalW, 2.0f, ProbeLift + MaxDrop, Hit))
 		{
-			// 中心下方没有宿主表面（桥接藤蔓/悬空处）：保留原样，不剔除。
-			// 这类叶片贴在藤蔓上，并非"超出模型"的问题。
+			// 中心下方没有宿主表面（桥接藤蔓/悬空处）：这类叶片长在藤蔓上而非贴面，
+			// 不转向也不收缩，完整保留原变换。
 			Out.Add(WT);
 			continue;
 		}
 		const FVector SurfaceNormal = Hit.ImpactNormal.GetSafeNormal();
-		const FVector SurfacePoint = Hit.ImpactPoint;
 
-		// ---- 2) 用命中法线重新对齐叶片：Z=表面法线，切向尽量保留原 X ----
-		FVector NewX = WT.GetUnitAxis(EAxis::X);
-		NewX = FVector::VectorPlaneProject(NewX, SurfaceNormal);
+		// ---- 2) 拐角处顺表面转向：叶面 Z 对齐命中法线，切向尽量保留原 X ----
+		FVector NewX = FVector::VectorPlaneProject(WT.GetUnitAxis(EAxis::X), SurfaceNormal);
 		if (NewX.IsNearlyZero())
 		{
 			NewX = FVector::VectorPlaneProject(FVector::ForwardVector, SurfaceNormal);
@@ -292,27 +291,29 @@ TArray<FTransform> UVineGrowthComponent::ConformLeavesToSurface(const TArray<FTr
 
 		FMatrix Basis;
 		Basis.SetAxes(&NewX, &NewY, &SurfaceNormal);
-		const FRotator NewRot = Basis.Rotator();
+		const FQuat NewRot = Basis.ToQuat();
 
 		const float RawScale = WT.GetScale3D().GetAbsMax();
 		float Scale = RawScale > KINDA_SMALL_NUMBER ? RawScale : 1.f;
 		const float FloorScale = Scale * MinScale;
 
-		// ---- 3) 四边缘采样：仅用于"适度收缩"，绝不剔除叶片 ----
-		// 写实常春藤 mesh 是一簇叶子，整块包围盒偏大；用 0.65 的有效半径采样，
-		// 避免把正常叶片误判成越界。角点越过轮廓时逐级缩小，缩到 FloorScale 即止。
+		// ---- 3) 四边缘采样：仅用于"适度收缩"，绝不剔除、绝不移动 ----
+		// 转向后的几何中心 = 叶柄原点 + 新旋转(局部中心 * Scale)。
+		// 任一角点越过轮廓（下方无表面 / 法线不一致 / 偏离过大）就逐级缩小，
+		// 缩放围绕叶柄原点进行 —— 叶片朝藤蔓躯干收拢，而不是被压到模型面上。
 		const float EffectiveRadius = 0.65f;
-		const float GenerousTol = EdgeTol * 3.f; // 允许叶片略微离开表面（叶面本就有起伏）
+		const float GenerousTol = EdgeTol * 3.f;
 		bool bFits = false;
 		while (true)
 		{
 			bFits = true;
 			const float HX = LeafHalfExtent.X * Scale * EffectiveRadius;
 			const float HY = LeafHalfExtent.Y * Scale * EffectiveRadius;
+			const FVector NewCenterW = StemPosW + NewRot.RotateVector(LocalCenter * Scale);
 
 			for (const FVector& C : Corners)
 			{
-				const FVector CornerW = SurfacePoint + NewX * (C.X * HX) + NewY * (C.Y * HY);
+				const FVector CornerW = NewCenterW + NewX * (C.X * HX) + NewY * (C.Y * HY);
 				const FVector CornerStart = CornerW + SurfaceNormal * ProbeLift;
 				FHitResult CHit;
 				if (!SweepSurface(CornerStart, -SurfaceNormal, 1.5f, ProbeLift + MaxDrop, CHit))
@@ -320,7 +321,6 @@ TArray<FTransform> UVineGrowthComponent::ConformLeavesToSurface(const TArray<FTr
 					bFits = false; // 角点下方悬空（越过轮廓/拐角）
 					break;
 				}
-				// 命中需同面（法线夹角），且角点到表面间距在放宽容差内
 				const float SignedDist = FVector::DotProduct(CornerW - CHit.ImpactPoint, SurfaceNormal);
 				if (FVector::DotProduct(CHit.ImpactNormal, SurfaceNormal) < 0.35f
 					|| SignedDist > GenerousTol)
@@ -336,14 +336,10 @@ TArray<FTransform> UVineGrowthComponent::ConformLeavesToSurface(const TArray<FTr
 			}
 			Scale = FMath::Max(FloorScale, Scale * ShrinkStep);
 		}
-		// 无论四角是否完全贴合，都保留叶片（只是尺寸可能被缩小），不再剔除。
-		// 这样既让拐角叶片贴紧宿主、又不破坏高密度覆盖效果。
+		// 无论四角是否完全贴合，都保留叶片（只是尺寸可能被缩小），不剔除。
 
-		// ---- 4) 落点反算到 mesh 原点：让几何中心贴在命中表面上方 Offset，真正"紧贴"宿主 ----
-		const FVector LocalCenterWorld = NewX * (LocalCenter.X * Scale)
-			+ NewY * (LocalCenter.Y * Scale) + SurfaceNormal * (LocalCenter.Z * Scale);
-		const FVector FinalPos = SurfacePoint + SurfaceNormal * Settings.LeafSurfaceOffsetCm - LocalCenterWorld;
-		Out.Add(FTransform(NewRot, FinalPos, FVector(Scale)));
+		// ---- 4) 落点保持在叶柄原点（躯干上），只写回转向 + 缩放 ----
+		Out.Add(FTransform(NewRot, StemPosW, FVector(Scale)));
 	}
 
 	return Out;
