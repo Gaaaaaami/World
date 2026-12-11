@@ -272,7 +272,12 @@ void UVineGenerator::CollectHostSeeds(
 		return;
 	}
 
-	const float MaxDist = FMath::Max(Settings.AttractorRadius * 2.f, 1200.f);
+	// 半径域约束：根种子宿主必须在生长球内。
+	// 旧值 max(AttractorRadius*2, 1200) 会把远在球外的宿主（如把中心点拖远后的 cube）
+	// 仍当成种子来源 → cube 上照样长出根 → 再被缝合/建桥连回主网，形成"强制绑定"。
+	// 改用 GrowthRadius，并以包围盒最近点到球心的距离判断（大地板虽中心远但覆盖球心，应保留）。
+	const float MaxDist = FMath::Max(50.f, Settings.GrowthRadius);
+	const float MaxDistSq = FMath::Square(MaxDist);
 	const float Lift = FMath::Max(Settings.SurfaceOffsetCm + Settings.AttachTraceRadius + 2.f, 8.f);
 
 	// 判断是否命中"允许宿主"：显式列表优先，否则自动发现模式接受任意 StaticMesh
@@ -317,7 +322,13 @@ void UVineGenerator::CollectHostSeeds(
 		{
 			continue;
 		}
-		if (FVector::Dist(Center, Origin) > MaxDist)
+		// 用包围盒最近点到球心的距离判断：大地板中心可能远离球心，
+		// 但只要它覆盖球心（最近点在球内）就应作为宿主；远处 cube 最近点在球外则剔除。
+		const FVector Closest(
+			FMath::Clamp(Origin.X, Center.X - Extent.X, Center.X + Extent.X),
+			FMath::Clamp(Origin.Y, Center.Y - Extent.Y, Center.Y + Extent.Y),
+			FMath::Clamp(Origin.Z, Center.Z - Extent.Z, Center.Z + Extent.Z));
+		if (FVector::DistSquared(Closest, Origin) > MaxDistSq)
 		{
 			continue;
 		}
@@ -1122,11 +1133,15 @@ void UVineGenerator::StitchComponents(
 		return;
 	}
 
-	const float MaxStitchDist = FMath::Max(Settings.GrowthRadius * 2.5f, 2400.f);
+	// 缝合必须遵守半径域：只允许连接生长球内的分量。
+	// 旧值 max(GrowthRadius*2.5, 2400) 会把远在球外的藤蔓（如拖远中心点后留在 cube 上的）
+	// 强行连回主网，形成"强制绑定"。改用 GrowthRadius 作为硬上限。
+	const float MaxStitchDist = FMath::Max(50.f, Settings.GrowthRadius);
 	const int32 MaxNewNodes = FMath::Max(600, InitialCount / 2);
 	int32 AddedNodes = 0;
 
 	const float RadiusSpan = FMath::Max(50.f, Settings.GrowthRadius);
+	const float RadiusSq = FMath::Square(RadiusSpan);
 	auto RadiusFalloff = [&](const FVector& P) -> float
 	{
 		const float T = FMath::Clamp(FVector::Dist(P, InCenter) / RadiusSpan, 0.f, 1.f);
@@ -1200,9 +1215,18 @@ void UVineGenerator::StitchComponents(
 				continue;
 			}
 			const FVector& PB = InOutNodes[OtherRoot].Position;
+			// 球外分量不缝合：中心点拖远后留在旧位置的藤蔓不应被强行连回。
+			if (FVector::DistSquared(PB, InCenter) > RadiusSq)
+			{
+				continue;
+			}
 			for (int32 i = 0; i < InOutNodes.Num(); ++i)
 			{
 				if (Find(DSU, i) != MainRep)
+				{
+					continue;
+				}
+				if (FVector::DistSquared(InOutNodes[i].Position, InCenter) > RadiusSq)
 				{
 					continue;
 				}

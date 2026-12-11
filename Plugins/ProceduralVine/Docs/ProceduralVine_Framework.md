@@ -1061,3 +1061,31 @@ UHT 已由 UBT 先行刷新（gen.cpp 时间晚于源码），属性标志含 CP
 保存后新文件仅 **79KB**；关闭编辑器，用 Clean 文件覆盖 DIM-2.umap，删除临时副本。
 重开验证：关卡路径 `/Game/Map/DIM-2` 正确、自动重建 9061 节点、写实叶片材质保留、
 截图 `Vine_RealLeaf_Verify_Clean.png` 视觉无丢失。再次 save 后仍为 79KB（不再膨胀）。
+
+---
+
+## 21. 修复"中心点拖远仍强制绑定 cube"
+
+### 21.1 现象
+把生成器 Actor（生长中心）从 cube 附近拖到 x=1440（cube 在 x=0，GrowthRadius=950），
+藤蔓仍长在 cube 上，并有一条长藤蔓把 cube 强行连回右侧生长区。
+复现截图 `Vine_BindBug_Top.png`；修复后 `Vine_BindFix_Dragged_Top.png`（cube 干净、无长藤蔓）。
+
+### 21.2 根因（两处都违反半径域约束）
+1. **根种子收集** `CollectHostSeeds`：宿主距离过滤用 `max(AttractorRadius*2, 1200)=1900cm`，
+   cube 距球心 1440cm < 1900 → 仍被当作宿主种子来源 → cube 上照样分到生长根。
+2. **拓扑缝合** `StitchComponents`：缝合距离上限 `max(GrowthRadius*2.5, 2400)=2400cm`，
+   且没有检查端点是否落在球内 → 把球外 cube 的藤蔓分量强行缝到主网。
+
+### 21.3 修复
+- `CollectHostSeeds`：宿主过滤距离改用 **GrowthRadius**，并用"包围盒最近点到球心的距离"
+  而非包围盒中心距离判断——大地板中心虽远但覆盖球心，应保留；远处 cube 最近点在球外，剔除。
+- `StitchComponents`：缝合距离上限改为 **GrowthRadius**；候选两端点用
+  `DistSquared(P, InCenter) > RadiusSq` 过滤，球外分量不参与缝合。
+- 两个入口（组件分帧 `TickGrowth` 与蓝图 `GeneratePathSync`）都复用这两个函数，自动生效。
+
+### 21.4 验证
+- 拖远到 x=1440 后重建：9002 节点，到球心最大平面距离 955cm（边界采样容差），
+  仅 4 个节点 >950cm，**无跨越 cube 的长藤蔓**；俯视图确认 cube 上藤蔓完全消失。
+- 恢复中心点到 x=150 回归：9078 节点，cube 重新被完整包裹（`Vine_BindFix_Restored.png`），
+  与修复前视觉一致。场景已保存（80KB，无膨胀）。
