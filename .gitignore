@@ -39,3 +39,11 @@ __pycache__/*
 崩溃堆栈.txt
 Saved/Crashes/
 Saved/Reports/
+
+# ProceduralVine: build artifacts, captured screenshots and backups (not source)
+/Plugins/ProceduralVine/Binaries/*
+/Plugins/ProceduralVine/Intermediate/*
+/Plugins/ProceduralVine/Docs/*.png
+/World.uproject.bak
+# unrelated one-off imported demo asset
+/Content/Imported/*
