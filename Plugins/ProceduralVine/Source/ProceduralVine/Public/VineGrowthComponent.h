@@ -63,6 +63,23 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Procedural Vine")
 	void ClearVine();
 
+	/**
+	 * 把当前生成的枝干 + 叶片烘焙成 StaticMesh 资产（编辑器按钮调用）。
+	 * @param AssetName   资产名（如 SM_VineBaked）
+	 * @param Folder      包目录（如 /Game/VineBaked）
+	 * @param bIncludeLeaves 是否把叶片实例一起展开烘焙
+	 * @param bSpawnActor    烘焙后是否在生成器位置生成一个显示用的 StaticMeshActor
+	 * @return 生成的 StaticMesh；失败返回 nullptr
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Procedural Vine|Bake")
+	UStaticMesh* BakeToStaticMesh(const FString& AssetName, const FString& Folder, bool bIncludeLeaves, bool bSpawnActor);
+
+	/** 读取当前 PMC 数据（世界坐标），供烘焙使用 */
+	void CollectBakeGeometry(TArray<FVector>& OutVerts, TArray<int32>& OutTris, TArray<FVector>& OutNormals, TArray<FVector2D>& OutUVs, TArray<FLinearColor>& OutColors) const;
+
+	/** 读取当前 HISM 的全部叶片世界变换，供烘焙使用 */
+	void CollectLeafTransforms(TArray<FTransform>& OutXforms) const;
+
 	UFUNCTION(BlueprintPure, Category = "Procedural Vine")
 	const TArray<FVineNode>& GetGeneratedNodes() const { return GeneratedNodes; }
 

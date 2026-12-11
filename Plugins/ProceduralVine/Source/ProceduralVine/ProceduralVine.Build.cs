@@ -13,11 +13,25 @@ public class ProceduralVine : ModuleRules
         // Engine      : 射线检测 (SweepSingleByChannel)、UHierarchicalInstancedStaticMeshComponent、
         //               UStaticMesh / UMaterialInterface / FTSTicker
         // ProceduralMeshComponent : UProceduralMeshComponent 管状网格写入
+        // MeshConversion / StaticMeshDescription / MeshDescription : 烘焙 StaticMesh (FMeshDescriptionBuilder / FStaticMeshAttributes)
         PublicDependencyModuleNames.AddRange(new string[] {
             "Core",
             "CoreUObject",
             "Engine",
-            "ProceduralMeshComponent"
+            "ProceduralMeshComponent",
+            "MeshConversion",
+            "StaticMeshDescription",
+            "MeshDescription"
         });
+
+        // 烘焙（CallInEditor）与资产保存仅编辑器需要
+        if (Target.bBuildEditor)
+        {
+            PrivateDependencyModuleNames.AddRange(new string[] {
+                "AssetRegistry",
+                "EditorScriptingUtilities",
+                "UnrealEd"
+            });
+        }
     }
 }

@@ -1089,3 +1089,62 @@ UHT 已由 UBT 先行刷新（gen.cpp 时间晚于源码），属性标志含 CP
   仅 4 个节点 >950cm，**无跨越 cube 的长藤蔓**；俯视图确认 cube 上藤蔓完全消失。
 - 恢复中心点到 x=150 回归：9078 节点，cube 重新被完整包裹（`Vine_BindFix_Restored.png`），
   与修复前视觉一致。场景已保存（80KB，无膨胀）。
+
+---
+
+## 22. 烘焙：把程序化藤蔓固化为 StaticMesh
+
+### 22.1 用途
+程序化藤蔓依赖生成器 Actor 实时采样/生长/构建网格（高密度场景可达上万节点、上百万三角形），
+运行期开销与编辑器重建时间都较大。烘焙功能把当前生成结果一次性固化为普通 `UStaticMesh` 资产，
+此后可像普通静态网格一样使用（摆放、合批、Nanite、Lightmap、打包发布），无需保留生成器。
+
+### 22.2 使用方式（编辑器按钮）
+选中场景里的 `VineGeneratorActor`，在 Details 面板 **`Vine|Bake`** 分类下设置：
+
+| 设置项 | 默认 | 说明 |
+|---|---|---|
+| `Bake Asset Name` | `SM_VineBaked` | 生成的 StaticMesh 资产名 |
+| `Bake Folder` | `/Game/VineBaked` | 资产保存目录（Content 下） |
+| `Bake Include Leaves` | `true` | 是否把 HISM 叶片实例展开并一起写入网格 |
+| `Bake Spawn Actor` | `true` | 烘焙后是否在生成器位置生成一个显示用 `StaticMeshActor` |
+
+点击 **[Bake To Static Mesh]** 按钮（`UFUNCTION(CallInEditor)`）即执行。
+也可在蓝图 / Python 调用 `UVineGrowthComponent::BakeToStaticMesh(...)`。
+
+### 22.3 实现（`FVineBaker`，VineBaker.h/.cpp）
+纯 C++ 烘焙器，输入为已生成的几何（世界坐标），输出 StaticMesh 资产：
+1. **枝干**：从 `UProceduralMeshComponent` 的 Section 读出顶点/三角形/法线/UV0/顶点色，
+   顶点减 Pivot（生成器位置）转局部坐标；逐三角形角创建 VertexInstance 保留 UV/法线接缝，
+   并写入正交切线避免 MikkTSpace 退化切线警告。
+2. **叶片**：读 `LeafMesh` 的 LOD0 `FMeshDescription`，按三角形角展开成扁平角数组，
+   对每个 HISM 实例的世界变换做仿射变换（位置/法线/切线）后追加，顶点不共享以避免实例缩放导致 UV 错乱。
+3. **双材质槽**：PolygonGroup 0 = `VineStem`（枝干材质），1 = `VineLeaves`（叶片材质），
+   与 `VineMaterial` / `LeafMaterial` 一一对应，写实叶片贴图/透光/投影完整保留。
+4. **资产构建**：`SetNumSourceModels(1)` → `CreateMeshDescription(0)` → `CommitMeshDescription(0)`
+   → `Build()` → `FAssetRegistryModule::AssetCreated` → `EditorAssetLibrary::SaveAsset`。
+   - **关键坑**：新建 `UStaticMesh` 的 SourceModels 为空，必须先 `SetNumSourceModels(1)`，
+     否则 `CreateMeshDescription(0, MD)` 返回 nullptr、`CommitMeshDescription` 断言
+     `IsSourceModelValid(LodIndex)` 崩溃；且应直接用 `CreateMeshDescription(0)` 返回的指针填充 MD。
+   - UE5.8 `FString::TrimStart` 不接受参数、`TArray::SetNum(n, value)` 第二参不是填充值、
+     `FMeshDescriptionBuilder` 无 `ReserveNewVertexInstances/ReserveNewPolygons`（在 `FMeshDescription` 上）。
+
+### 22.4 模块依赖
+Build.cs 新增 `MeshConversion` / `StaticMeshDescription` / `MeshDescription`（Runtime，网格构建）；
+Editor-only 依赖 `AssetRegistry` / `EditorScriptingUtilities` / `UnrealEd`（资产创建与保存），
+烘焙实现整体包在 `#if WITH_EDITOR` 内，Game target 提供空实现桩。
+
+### 22.5 验证
+- Automation 测试（commandlet，`-nullrhi`）：
+  - `ProceduralVine.Bake.GeneratesStaticMesh`：合成网格 → 1928 三角形 StaticMesh、双材质槽、LOD0 渲染数据，Success。
+  - `ProceduralVine.Bake.ExpandsLeaves`：Plane 叶片源 + 5 实例 → 叶片被展开进网格，Success。
+- **端到端**（真实编辑器 + DIM-2 场景，Python `gen.bake_to_static_mesh()` 触发按钮）：
+  9061 节点 → `/Game/VineBaked/SM_VineBaked`（约 26MB），**1,307,916 枝干三角形 + 1,401 叶片实例**，
+  场景生成 `SM_VineBaked_Baked` StaticMeshActor；截图 `Vine_Baked_StaticMesh.png` 确认树皮枝干 +
+  写实常春藤叶完整保留、无灰块/丢材质。
+- 注意：高密度场景烘焙后三角形数达百万级、资产数十 MB，属预期；如不需要叶片可关闭
+  `Bake Include Leaves` 大幅减小资产。
+
+### 22.6 与 Transient 的关系
+生成数据（GeneratedNodes / VineMesh / LeafHISM）仍是 Transient、不写入关卡；烘焙是把它们的
+"快照"写入独立 StaticMesh 资产，二者互不冲突：关卡保持 79KB 轻量，烘焙资产按需生成。

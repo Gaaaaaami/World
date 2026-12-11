@@ -3,10 +3,13 @@
 #include "Misc/AutomationTest.h"
 #include "VineGenerator.h"
 #include "VineMeshBuilder.h"
+#include "VineBaker.h"
 #include "Engine/World.h"
 #include "Engine/StaticMeshActor.h"
 #include "EngineUtils.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "EditorAssetLibrary.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -154,5 +157,105 @@ bool FVineMeshTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Leaf instances > 0"), Data.LeafTransforms.Num() > 0);
 	return true;
 }
+
+#if WITH_EDITOR
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FVineBakeTest,
+	"ProceduralVine.Bake.GeneratesStaticMesh",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FVineBakeTest::RunTest(const FString& Parameters)
+{
+	// 用合成网格数据验证 FVineBaker::Bake 能产出合法 StaticMesh（不依赖碰撞世界）。
+	FVineGrowthSettings Settings;
+	Settings.RandomSeed = 7;
+	Settings.bRandomizeSeed = false;
+	Settings.MaxNodes = 40;
+	Settings.SegmentLength = 12.f;
+	Settings.AttractorCount = 30;
+	Settings.AttractorRadius = 120.f;
+	Settings.InfluenceRadius = 200.f;
+	Settings.RadialSegments = 8;
+	Settings.SubdivisionSteps = 2;
+
+	// 直接构造一条直线节点路径（世界坐标远离关卡内容），确保有足够几何
+	TArray<FVineNode> Nodes;
+	FRandomStream Rng(7);
+	for (int32 i = 0; i < Settings.MaxNodes; ++i)
+	{
+		FVineNode N;
+		N.Position = FVector(100000, 100000, 30) + FVector(0, i * Settings.SegmentLength, 0);
+		N.SurfaceNormal = FVector::UpVector;
+		N.ParentIndex = i > 0 ? i - 1 : INDEX_NONE;
+		Nodes.Add(N);
+	}
+
+	FVineMeshData Data;
+	FVineMeshBuilder::BuildTubeMesh(Nodes, Settings, Rng, Data);
+	TestTrue(TEXT("Source mesh has triangles"), Data.Triangles.Num() >= 3);
+
+	const FString TestAssetPath = TEXT("/Game/VineBaked/SM_VineBakeAutomation");
+	FString Error;
+	UStaticMesh* Baked = FVineBaker::Bake(
+		Data.Vertices, Data.Triangles, Data.Normals, Data.UVs, Data.Colors,
+		nullptr, TArray<FTransform>(), nullptr, nullptr, false,
+		TEXT("SM_VineBakeAutomation"), TEXT("/Game/VineBaked"), FVector(100000, 100000, 30), Error);
+
+	TestNotNull(TEXT("Bake returned a StaticMesh"), Baked);
+	if (Baked)
+	{
+		TestTrue(TEXT("Baked mesh has LOD0 render data"), Baked->GetRenderData() && Baked->GetRenderData()->LODResources.Num() > 0);
+		TestTrue(TEXT("Baked mesh has 2 material slots"), Baked->GetStaticMaterials().Num() == 2);
+		// 清理测试资产
+		UEditorAssetLibrary::DeleteAsset(TestAssetPath);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FVineBakeLeavesTest,
+	"ProceduralVine.Bake.ExpandsLeaves",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FVineBakeLeavesTest::RunTest(const FString& Parameters)
+{
+	// 构造最小枝干 + 若干叶片变换，验证叶片被展开进烘焙结果。
+	const FVector Pivot(100000, 100000, 0);
+	TArray<FVector> Verts = { Pivot, Pivot + FVector(100, 0, 0), Pivot + FVector(100, 100, 0), Pivot + FVector(0, 100, 0) };
+	TArray<int32> Tris = { 0, 1, 2, 0, 2, 3 };
+	TArray<FVector> Normals = { FVector::UpVector, FVector::UpVector, FVector::UpVector, FVector::UpVector };
+	TArray<FVector2D> UVs = { FVector2D::ZeroVector, FVector2D(1, 0), FVector2D(1, 1), FVector2D(0, 1) };
+	TArray<FLinearColor> Colors;
+	Colors.Init(FLinearColor::White, 4);
+
+	UStaticMesh* PlaneMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane"));
+	TestNotNull(TEXT("Plane mesh loaded"), PlaneMesh);
+	if (!PlaneMesh) return false;
+
+	TArray<FTransform> LeafXforms;
+	for (int32 i = 0; i < 5; ++i)
+	{
+		LeafXforms.Add(FTransform(FRotator(0, i * 30.f, 0), Pivot + FVector(i * 20.f, 0, 10)));
+	}
+
+	const FString TestAssetPath = TEXT("/Game/VineBaked/SM_VineBakeLeavesTest");
+	FString Error;
+	UStaticMesh* Baked = FVineBaker::Bake(
+		Verts, Tris, Normals, UVs, Colors,
+		PlaneMesh, LeafXforms, nullptr, nullptr, true,
+		TEXT("SM_VineBakeLeavesTest"), TEXT("/Game/VineBaked"), Pivot, Error);
+
+	TestNotNull(TEXT("Bake with leaves returned a StaticMesh"), Baked);
+	if (Baked)
+	{
+		const int32 LOD0Tris = Baked->GetRenderData()->LODResources[0].GetNumTriangles();
+		// 枝干 2 三角形 + 每片叶子（Plane=2 三角形）× 5 = 至少 12
+		TestTrue(FString::Printf(TEXT("Baked triangles include expanded leaves (got %d)"), LOD0Tris), LOD0Tris > 2);
+		TestTrue(TEXT("Two material slots"), Baked->GetStaticMaterials().Num() == 2);
+		UEditorAssetLibrary::DeleteAsset(TestAssetPath);
+	}
+	return true;
+}
+#endif // WITH_EDITOR
 
 #endif // WITH_DEV_AUTOMATION_TESTS

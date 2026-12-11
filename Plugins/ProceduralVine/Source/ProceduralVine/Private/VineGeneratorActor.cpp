@@ -67,3 +67,11 @@ void AVineGeneratorActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	}
 	Super::EndPlay(EndPlayReason);
 }
+
+void AVineGeneratorActor::BakeToStaticMesh()
+{
+	if (VineGrowth)
+	{
+		VineGrowth->BakeToStaticMesh(BakeAssetName, BakeFolder, bBakeIncludeLeaves, bBakeSpawnActor);
+	}
+}

@@ -24,6 +24,27 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine")
 	bool bRegenerateOnConstruction = false;
 
+	// ---- 烘焙为 StaticMesh（Details 面板按钮） --------------------------
+	/** 烘焙生成的 StaticMesh 资产名 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Bake")
+	FString BakeAssetName = TEXT("SM_VineBaked");
+
+	/** 烘焙资产的 Content 目录 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Bake")
+	FString BakeFolder = TEXT("/Game/VineBaked");
+
+	/** 是否把叶片实例一起展开烘焙进 StaticMesh */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Bake")
+	bool bBakeIncludeLeaves = true;
+
+	/** 烘焙后是否在生成器位置生成一个显示用的 StaticMeshActor */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Bake")
+	bool bBakeSpawnActor = true;
+
+	/** 【烘焙按钮】把当前藤蔓烘焙成 StaticMesh 资产 */
+	UFUNCTION(CallInEditor, BlueprintCallable, Category = "Vine|Bake")
+	void BakeToStaticMesh();
+
 protected:
 	virtual void OnConstruction(const FTransform& Transform) override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;

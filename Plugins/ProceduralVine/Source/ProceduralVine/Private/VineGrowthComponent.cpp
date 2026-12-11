@@ -3,9 +3,17 @@
 #include "VineGrowthComponent.h"
 #include "VineGenerator.h"
 #include "VineMeshBuilder.h"
+#include "VineBaker.h"
 #include "ProceduralMeshComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Async/Async.h"
+
+#if WITH_EDITOR
+#include "Engine/StaticMeshActor.h"
+#include "AssetRegistry/AssetRegistryModule.h"
+#endif
+
+DEFINE_LOG_CATEGORY_STATIC(LogVineGrowthBake, Log, All);
 
 UVineGrowthComponent::UVineGrowthComponent()
 {
@@ -255,4 +263,136 @@ void UVineGrowthComponent::ApplyMeshData(const FVineMeshData& Data)
 			LeafHISM->AddInstances(LocalLeaves, false);
 		}
 	}
+}
+
+void UVineGrowthComponent::CollectBakeGeometry(
+	TArray<FVector>& OutVerts,
+	TArray<int32>& OutTris,
+	TArray<FVector>& OutNormals,
+	TArray<FVector2D>& OutUVs,
+	TArray<FLinearColor>& OutColors) const
+{
+	OutVerts.Reset();
+	OutTris.Reset();
+	OutNormals.Reset();
+	OutUVs.Reset();
+	OutColors.Reset();
+
+	if (!VineMesh)
+	{
+		return;
+	}
+
+	// PMC 里存的是组件局部坐标；烘焙需要世界坐标（组件在世界原点，变换通常为单位，但一律转换以稳妥）
+	const FTransform& CompXform = VineMesh->GetComponentTransform();
+	const FProcMeshSection* Section = VineMesh->GetProcMeshSection(0);
+	if (!Section)
+	{
+		return;
+	}
+
+	OutVerts.Reserve(Section->ProcVertexBuffer.Num());
+	OutNormals.Reserve(Section->ProcVertexBuffer.Num());
+	OutUVs.Reserve(Section->ProcVertexBuffer.Num());
+	OutColors.Reserve(Section->ProcVertexBuffer.Num());
+	for (const FProcMeshVertex& V : Section->ProcVertexBuffer)
+	{
+		OutVerts.Add(CompXform.TransformPosition(V.Position));
+		OutNormals.Add(CompXform.TransformVectorNoScale(V.Normal).GetSafeNormal());
+		OutUVs.Add(V.UV0);
+		OutColors.Add(FLinearColor(V.Color));
+	}
+	OutTris.Reserve(Section->ProcIndexBuffer.Num());
+	for (int32 Idx : Section->ProcIndexBuffer)
+	{
+		OutTris.Add(Idx);
+	}
+}
+
+void UVineGrowthComponent::CollectLeafTransforms(TArray<FTransform>& OutXforms) const
+{
+	OutXforms.Reset();
+	if (!LeafHISM)
+	{
+		return;
+	}
+	const FTransform& CompXform = LeafHISM->GetComponentTransform();
+	const int32 Count = LeafHISM->GetInstanceCount();
+	OutXforms.Reserve(Count);
+	for (int32 i = 0; i < Count; ++i)
+	{
+		FTransform Xform;
+		if (LeafHISM->GetInstanceTransform(i, Xform, /*bWorldSpace=*/false))
+		{
+			// 实例是组件局部坐标，转成世界坐标供烘焙使用
+			OutXforms.Add(Xform * CompXform);
+		}
+	}
+}
+
+UStaticMesh* UVineGrowthComponent::BakeToStaticMesh(
+	const FString& AssetName,
+	const FString& Folder,
+	bool bIncludeLeaves,
+	bool bSpawnActor)
+{
+#if WITH_EDITOR
+	TArray<FVector> Verts, Normals;
+	TArray<int32> Tris;
+	TArray<FVector2D> UVs;
+	TArray<FLinearColor> Colors;
+	CollectBakeGeometry(Verts, Tris, Normals, UVs, Colors);
+
+	if (Verts.Num() < 3 || Tris.Num() < 3)
+	{
+		UE_LOG(LogVineGrowthBake, Error, TEXT("烘焙失败：没有可烘焙的藤蔓网格，请先生成藤蔓（GeneratedNodeCount=%d）"), GeneratedNodeCount);
+		return nullptr;
+	}
+
+	TArray<FTransform> LeafXforms;
+	if (bIncludeLeaves)
+	{
+		CollectLeafTransforms(LeafXforms);
+	}
+
+	// 以生成器 Actor 位置为资产原点（Pivot），使 StaticMeshActor 放到原位置后藤蔓保持原位
+	const FVector Pivot = GetOwner() ? GetOwner()->GetActorLocation() : FVector::ZeroVector;
+	UStaticMesh* LeafSource = (bIncludeLeaves && LeafHISM) ? LeafHISM->GetStaticMesh() : nullptr;
+
+	FString Error;
+	UStaticMesh* Baked = FVineBaker::Bake(
+		Verts, Tris, Normals, UVs, Colors,
+		LeafSource, LeafXforms,
+		VineMaterial, LeafMaterial,
+		bIncludeLeaves,
+		AssetName, Folder,
+		Pivot, Error);
+
+	if (!Baked)
+	{
+		UE_LOG(LogVineGrowthBake, Error, TEXT("烘焙失败：%s"), *Error);
+		return nullptr;
+	}
+
+	UE_LOG(LogVineGrowthBake, Display, TEXT("%s"), *Error);
+
+	if (bSpawnActor && GetWorld())
+	{
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		AStaticMeshActor* Actor = GetWorld()->SpawnActor<AStaticMeshActor>(AStaticMeshActor::StaticClass(), Pivot, FRotator::ZeroRotator, Params);
+		if (Actor)
+		{
+			Actor->SetActorLabel(AssetName + TEXT("_Baked"));
+			UStaticMeshComponent* SMC = Actor->GetStaticMeshComponent();
+			SMC->SetStaticMesh(Baked);
+			// 静态网格资产自带两个材质槽（枝干/叶片），无需再逐槽设置
+		}
+	}
+
+	return Baked;
+#else
+	UE_LOG(LogVineGrowthBake, Warning, TEXT("BakeToStaticMesh 仅在编辑器中可用"));
+	return nullptr;
+#endif
 }
