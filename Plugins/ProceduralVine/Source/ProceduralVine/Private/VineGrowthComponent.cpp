@@ -107,6 +107,10 @@ void UVineGrowthComponent::RegenerateVine()
 	UVineGenerator::GenerateRootTransforms(GetWorld(), Settings, StartLocation, StartNormal, GetOwner(), RandomStream, RootPositions, RootNormals,
 		Seeds.Num() > 0 ? &Seeds : nullptr, Seeds.Num() > 0 ? &SeedNormals : nullptr);
 
+	// 层层缠绕：把根循环分配到不同高度层。相邻藤蔓抬升不同高度，
+	// 在同一宿主表面上方分层交织；层数为 1 时全部贴表面（旧行为）。
+	const int32 Layers = FMath::Max(1, Settings.StemLayers);
+	const float LayerGap = Settings.StemLayerSpacing;
 	for (int32 r = 0; r < RootPositions.Num(); ++r)
 	{
 		FVineNode Root;
@@ -117,6 +121,7 @@ void UVineGrowthComponent::RegenerateVine()
 
 		FVineTip MainTip;
 		MainTip.NodeIndex = GeneratedNodes.Num() - 1;
+		MainTip.SurfaceLift = float(r % Layers) * LayerGap;
 		Tips.Add(MainTip);
 	}
 

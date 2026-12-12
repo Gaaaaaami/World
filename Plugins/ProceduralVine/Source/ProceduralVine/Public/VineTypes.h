@@ -85,6 +85,14 @@ struct PROCEDURALVINE_API FVineTip
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vine|Tip")
 	int32 BridgeTotalSteps = 0;
+
+	/**
+	 * 贴面高度层：该尖端的藤蔓在宿主表面上方多高的位置贴面生长（cm）。
+	 * 不同根分配不同层，使多条藤蔓在同一表面上方分层交织，形成"一层层缠绕包裹"。
+	 * 吸附时目标高度 = SurfaceOffsetCm + SurfaceLift；侧枝继承父尖端。
+	 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Vine|Tip")
+	float SurfaceLift = 0.f;
 };
 
 /**
@@ -278,13 +286,35 @@ struct PROCEDURALVINE_API FVineGrowthSettings
 	/**
 	 * 躯干密度（0-1）：控制生成多少条藤蔓（与叶子密度相互独立）。
 	 * 实际根数 = Lerp(1, MaxVineRoots, VineDensity)；默认高密度（1.0 = 满根数）。
+	 * 设为 1 时根数达到 MaxVineRoots，配合足够高的 MaxNodes / AttractorCount
+	 * 可让藤蔓在半径域内层层交叠、爬满无明显空隙。
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Density", meta = (ClampMin = "0.0", ClampMax = "1.0"))
 	float VineDensity = 1.f;
 
-	/** 躯干密度为 1 时的最大藤蔓条数 */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Density", meta = (ClampMin = "1", ClampMax = "24"))
-	int32 MaxVineRoots = 12;
+	/**
+	 * 躯干密度为 1 时的最大藤蔓条数。
+	 * 上限提高到 128：高密度铺满需要几十条藤蔓同时生长（旧上限 24 太少）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Density", meta = (ClampMin = "1", ClampMax = "128"))
+	int32 MaxVineRoots = 64;
+
+	/**
+	 * 躯干缠绕层数（1 = 单层贴面）。
+	 * 大于 1 时，吸引点会沿表面法线分层铺开，藤蔓在不同高度/切向偏移间交叉生长，
+	 * 形成"一层层缠绕包裹"的观感。每层是一个独立的高度带，层间距见 StemLayerSpacing。
+	 * 层数越多越密，但也需要同步提高 MaxNodes / AttractorCount。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Density", meta = (ClampMin = "1", ClampMax = "8"))
+	int32 StemLayers = 3;
+
+	/**
+	 * 缠绕层间距（cm）：相邻层沿表面法线抬升的距离。
+	 * 保持较小值（默认 6）让多条藤蔓紧贴表面分层交织；过大会让藤蔓悬空成粗绳、失去贴面缠绕感。
+	 * 层的错落主要靠不同根的路径交织实现，而非大幅抬高。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Density", meta = (ClampMin = "1.0", ClampMax = "120.0"))
+	float StemLayerSpacing = 6.f;
 
 	// ---- 多宿主 Mesh ---------------------------------------------------
 	/** 开启后自动把生长半径内所有可碰撞 Mesh 当作宿主，藤蔓可在多块 Mesh 间蔓延 */
@@ -331,6 +361,15 @@ struct PROCEDURALVINE_API FVineGrowthSettings
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Volume", meta = (ClampMin = "0.0"))
 	float BridgeSag = 12.f;
+
+	/**
+	 * 最大攀爬高度（cm，相对 Actor Location 的 Z）。
+	 * 0 = 不限制（旧行为）；>0 时藤蔓节点的世界高度不会超过 ActorLocation.Z + 该值。
+	 * 生效范围覆盖：吸引点采样、根部、逐节点生长、跨 Mesh 建桥、缝合。
+	 * 达到上限后该生长尖端停止向上，不会生成越界节点。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Vine|Volume", meta = (ClampMin = "0.0"))
+	float MaxClimbHeight = 0.f;
 
 	/**
 	 * 粗细衰减方向：

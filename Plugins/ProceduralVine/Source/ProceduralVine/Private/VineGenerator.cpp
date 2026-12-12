@@ -36,6 +36,18 @@ namespace VineLocal
 		OutU = FVector::VectorPlaneProject(Ref, N).GetSafeNormal();
 		OutV = FVector::CrossProduct(N, OutU).GetSafeNormal();
 	}
+
+	/** 攀爬高度上限：以原点(Actor Location)为基准，<=0 表示不限制。返回世界 Z 上限。 */
+	static float ClimbCeilingZ(const FVineGrowthSettings& Settings, const FVector& Origin)
+	{
+		return Settings.MaxClimbHeight > 0.f ? Origin.Z + Settings.MaxClimbHeight : TNumericLimits<float>::Max();
+	}
+
+	/** 世界坐标 P 是否越过攀爬高度上限 */
+	static bool AboveCeiling(const FVector& P, float CeilingZ)
+	{
+		return P.Z > CeilingZ;
+	}
 }
 
 bool UVineGenerator::TraceSurface(
@@ -66,13 +78,19 @@ void UVineGenerator::GenerateAttractors(const FVineGrowthSettings& Settings, con
 {
 	OutAttractors.Reset();
 	OutAttractors.Reserve(Settings.AttractorCount);
+	const float CeilingZ = VineLocal::ClimbCeilingZ(Settings, Center);
 
 	for (int32 i = 0; i < Settings.AttractorCount; ++i)
 	{
 		// 球内均匀分布：半径取立方根，避免吸引点堆积在球心
 		const FVector UnitDir = Random.VRand();
 		const float Radius = Settings.AttractorRadius * FMath::Pow(Random.FRand(), 1.f / 3.f);
-		OutAttractors.Add(Center + UnitDir * Radius);
+		FVector P = Center + UnitDir * Radius;
+		if (Settings.MaxClimbHeight > 0.f && P.Z > CeilingZ)
+		{
+			P.Z = CeilingZ;
+		}
+		OutAttractors.Add(P);
 	}
 }
 
@@ -101,6 +119,8 @@ void UVineGenerator::GenerateVolumeAttractors(
 	const float MinDistSq = FMath::Square(Spacing * 0.78f);
 	const float Lift = FMath::Max(Settings.SurfaceOffsetCm + Settings.AttachTraceRadius + 2.f, 8.f);
 	const int32 MaxPoints = FMath::Max(200, Settings.AttractorCount);
+	// 高度限制：攀爬上限之上的表面不铺吸引点，藤蔓自然不会长上去
+	const float CeilingZ = VineLocal::ClimbCeilingZ(Settings, Center);
 
 	// 允许的宿主判定：显式列表优先，否则自动发现模式接受任意 Static/Skeletal Mesh。
 	auto IsAllowedHost = [&](const AActor* Actor) -> bool
@@ -144,6 +164,11 @@ void UVineGenerator::GenerateVolumeAttractors(
 		}
 		// 半径域裁剪：只接受落在生长球内的表面点
 		if (FVector::DistSquared(SurfacePoint, Center) > RadiusSq)
+		{
+			return;
+		}
+		// 攀爬高度限制：高于上限的表面点不铺吸引点
+		if (VineLocal::AboveCeiling(SurfacePoint, CeilingZ))
 		{
 			return;
 		}
@@ -416,7 +441,7 @@ void UVineGenerator::CollectHostSeeds(
 
 int32 UVineGenerator::GetVineRootCount(const FVineGrowthSettings& Settings)
 {
-	const int32 MaxRoots = FMath::Clamp(Settings.MaxVineRoots, 1, 24);
+	const int32 MaxRoots = FMath::Clamp(Settings.MaxVineRoots, 1, 128);
 	const float Density = FMath::Clamp(Settings.VineDensity, 0.f, 1.f);
 	return FMath::Clamp(FMath::RoundToInt(FMath::Lerp(1.f, float(MaxRoots), Density)), 1, MaxRoots);
 }
@@ -441,6 +466,7 @@ void UVineGenerator::GenerateRootTransforms(
 
 	const FVector N = OriginNormal.GetSafeNormal();
 	const float Lift = FMath::Max(Settings.SurfaceOffsetCm + Settings.AttachTraceRadius + 2.f, 8.f);
+	const float CeilingZ = VineLocal::ClimbCeilingZ(Settings, Origin);
 
 	// 第 0 根始终在 Origin，保证多次生成可复现，也为单宿主场景保留旧行为。
 	OutPositions.Add(Origin + N * Settings.SurfaceOffsetCm);
@@ -548,7 +574,12 @@ void UVineGenerator::GenerateRootTransforms(
 				Normal = Hit.ImpactNormal.GetSafeNormal();
 			}
 
-			OutPositions.Add(Pos + Normal * Settings.SurfaceOffsetCm);
+			FVector RootPos = Pos + Normal * Settings.SurfaceOffsetCm;
+			if (Settings.MaxClimbHeight > 0.f && RootPos.Z > CeilingZ)
+			{
+				RootPos.Z = CeilingZ;
+			}
+			OutPositions.Add(RootPos);
 			OutNormals.Add(Normal);
 		}
 		return;
@@ -572,7 +603,12 @@ void UVineGenerator::GenerateRootTransforms(
 			Pos = Hit.ImpactPoint;
 			Normal = Hit.ImpactNormal.GetSafeNormal();
 		}
-		OutPositions.Add(Pos + Normal * Settings.SurfaceOffsetCm);
+		FVector RootPos = Pos + Normal * Settings.SurfaceOffsetCm;
+		if (Settings.MaxClimbHeight > 0.f && RootPos.Z > CeilingZ)
+		{
+			RootPos.Z = CeilingZ;
+		}
+		OutPositions.Add(RootPos);
 		OutNormals.Add(Normal);
 	}
 }
@@ -599,6 +635,7 @@ void UVineGenerator::GenerateSurfaceAttractors(
 	const float Spacing = FMath::Max(10.f, Settings.SurfaceSampleSpacing);
 	const float MinDistSq = FMath::Square(Spacing * 0.7f);
 	const float Lift = FMath::Max(Settings.SurfaceOffsetCm + Settings.AttachTraceRadius + 2.f, 8.f);
+	const float CeilingZ = VineLocal::ClimbCeilingZ(Settings, StartLocation);
 
 	struct FSurfaceSample
 	{
@@ -708,6 +745,11 @@ void UVineGenerator::GenerateSurfaceAttractors(
 
 			const FVector SurfacePoint = Hit.ImpactPoint;
 			const FVector SurfaceNormal = Hit.ImpactNormal.GetSafeNormal();
+			// 攀爬高度限制：高于上限的表面点不铺吸引点
+			if (VineLocal::AboveCeiling(SurfacePoint, CeilingZ))
+			{
+				continue;
+			}
 			// 朝下的底面 attractor 会让藤蔓钻到地板背面，画面里看不见
 			if (SurfaceNormal.Z < -0.5f)
 			{
@@ -791,6 +833,10 @@ bool UVineGenerator::AdvanceGrowth(
 	// 去掉 sqrt 是数量级收益（比较逻辑完全等价）。
 	const float InfluenceSq = FMath::Square(Settings.InfluenceRadius);
 	const float KillDistSq = FMath::Square(Settings.KillDistance);
+
+	// 攀爬高度上限（以生长球心/Actor Location 为基准）
+	const float CeilingZ = VineLocal::ClimbCeilingZ(Settings, InCenter);
+	const bool bHasCeiling = Settings.MaxClimbHeight > 0.f;
 
 	// 距离衰减：按节点到生长球心的距离把半径从 1 衰减到 EdgeRadiusScale。
 	const float RadiusSpan = FMath::Max(50.f, Settings.GrowthRadius);
@@ -892,6 +938,10 @@ bool UVineGenerator::AdvanceGrowth(
 		if (Settings.BridgeSag > 0.f)
 		{
 			BridgePos.Z -= Settings.BridgeSag * FMath::Sin(PI * T);
+		}
+		if (bHasCeiling && BridgePos.Z > CeilingZ)
+		{
+			BridgePos.Z = CeilingZ;
 		}
 
 		FVineNode BridgeNode;
@@ -1011,6 +1061,38 @@ bool UVineGenerator::AdvanceGrowth(
 		}
 	}
 
+	// 5a) 攀爬高度限制：接近上限时逐步压平向上的生长趋势，让藤蔓沿水平蔓延
+	//     而不是继续爬升；超过上限则强制去掉正 Z 分量。
+	if (bHasCeiling)
+	{
+		const float Headroom = CeilingZ - Last.Position.Z;
+		if (Headroom <= Settings.SegmentLength)
+		{
+			// 剩余空间不足一步：把方向投影到水平面（保留极小的水平分量）
+			FVector Flat = FVector(Direction.X, Direction.Y, 0.f);
+			if (Flat.IsNearlyZero())
+			{
+				FVector BasisU, BasisV;
+				VineLocal::BuildTangentBasis(Last.SurfaceNormal, BasisU, BasisV);
+				Flat = FVector(BasisU.X, BasisU.Y, 0.f);
+			}
+			if (!Flat.IsNearlyZero())
+			{
+				Direction = Flat.GetSafeNormal();
+			}
+			else if (Direction.Z > 0.f)
+			{
+				Direction = -Direction;
+			}
+		}
+		else if (Direction.Z > 0.f)
+		{
+			// 朝上生长且有余量：按余量比例收敛 Z，越接近顶部越平
+			const float Zenith = FMath::Clamp(Headroom / FMath::Max(1.f, Settings.SegmentLength * 6.f), 0.f, 1.f);
+			Direction = FVector(Direction.X, Direction.Y, Direction.Z * Zenith).GetSafeNormal();
+		}
+	}
+
 	Direction = VineLocal::PerturbByPerlin(Direction, Last.Position, Settings, NoiseOffset);
 
 	// 5b) 方向惯性：与上一实际步混合，抑制噪声/缠绕叠加造成的锯齿和回头，
@@ -1033,6 +1115,10 @@ bool UVineGenerator::AdvanceGrowth(
 	NewNode.ParentIndex = Tip.NodeIndex;
 	NewNode.Energy = FMath::Max(0.1f, Last.Energy * 0.985f);
 	NewNode.Position = Candidate;
+	if (bHasCeiling && NewNode.Position.Z > CeilingZ)
+	{
+		NewNode.Position.Z = CeilingZ;
+	}
 	// 距离衰减：越靠近半径边界越细（或反向），叠加自然抖动
 	NewNode.RadiusScale = RadiusFalloff(Candidate) * (1.f + Random.FRandRange(-0.12f, 0.12f));
 	NewNode.SurfaceNormal = Last.SurfaceNormal;
@@ -1053,11 +1139,13 @@ bool UVineGenerator::AdvanceGrowth(
 		const float MinStep = Settings.SegmentLength * 0.55f;
 		bool bDidSnap = false;
 
+		// 层层缠绕：吸附高度 = 基础偏移 + 该藤蔓所属高度层
+		const float LayerOffset = Settings.SurfaceOffsetCm + Tip.SurfaceLift;
 		if (TraceSurface(World, DownStart, -DownNormal, Settings.AttachTraceRadius,
-			DownLift + 80.f, Settings.AttachChannel, IgnoreActor, Hit)
-			&& FVector::Dist(Hit.ImpactPoint, Candidate) <= Settings.AttachDistance)
+			DownLift + Tip.SurfaceLift + 80.f, Settings.AttachChannel, IgnoreActor, Hit)
+			&& FVector::Dist(Hit.ImpactPoint, Candidate) <= Settings.AttachDistance + Tip.SurfaceLift)
 		{
-			const FVector Snapped = Hit.ImpactPoint + Hit.ImpactNormal * Settings.SurfaceOffsetCm;
+			const FVector Snapped = Hit.ImpactPoint + Hit.ImpactNormal * LayerOffset;
 			// 吸附点若离上一节点过近，会让相邻截面互相穿插而折叠；此时放弃吸附，
 			// 保留切向 Candidate 维持均匀步距（下一节点仍会重新捕获表面）。
 			if (FVector::Dist(Snapped, Last.Position) >= MinStep)
@@ -1066,6 +1154,11 @@ bool UVineGenerator::AdvanceGrowth(
 				NewNode.SurfaceNormal = Hit.ImpactNormal;
 				NewNode.bAttachedToSurface = true;
 				NewNode.ArcLength = Last.ArcLength + FVector::Dist(Last.Position, NewNode.Position);
+				// 攀爬高度限制：吸附点若越过上限，钳制到上限高度
+				if (bHasCeiling && NewNode.Position.Z > CeilingZ)
+				{
+					NewNode.Position.Z = CeilingZ;
+				}
 				bDidSnap = true;
 			}
 		}
@@ -1077,18 +1170,22 @@ bool UVineGenerator::AdvanceGrowth(
 		{
 			const FVector SweepStart = Last.Position + Direction * (Settings.SegmentLength * 0.30f)
 				+ Last.SurfaceNormal * (Settings.AttachTraceRadius * 0.6f);
-			const float SweepLen = Settings.SegmentLength + Settings.AttachDistance;
+			const float SweepLen = Settings.SegmentLength + Settings.AttachDistance + Tip.SurfaceLift;
 			if (TraceSurface(World, SweepStart, Direction, Settings.AttachTraceRadius,
 				SweepLen, Settings.AttachChannel, IgnoreActor, Hit))
 			{
-				const FVector Snapped = Hit.ImpactPoint + Hit.ImpactNormal * Settings.SurfaceOffsetCm;
+				const FVector Snapped = Hit.ImpactPoint + Hit.ImpactNormal * LayerOffset;
 				const float Step = FVector::Dist(Snapped, Last.Position);
-				if (Step >= MinStep && Step <= SweepLen + Settings.SurfaceOffsetCm)
+				if (Step >= MinStep && Step <= SweepLen + LayerOffset)
 				{
 					NewNode.Position = Snapped;
 					NewNode.SurfaceNormal = Hit.ImpactNormal.GetSafeNormal();
 					NewNode.bAttachedToSurface = true;
 					NewNode.ArcLength = Last.ArcLength + Step;
+					if (bHasCeiling && NewNode.Position.Z > CeilingZ)
+					{
+						NewNode.Position.Z = CeilingZ;
+					}
 				}
 			}
 		}
@@ -1134,6 +1231,7 @@ bool UVineGenerator::AdvanceGrowth(
 			BranchTip.Depth = Tip.Depth + 1;
 			BranchTip.LengthSinceFork = 0.f;
 			BranchTip.PreferredDir = BestDir;
+			BranchTip.SurfaceLift = Tip.SurfaceLift; // 侧枝继承父藤蔓的高度层
 			InOutTips.Add(BranchTip);
 		}
 	}
@@ -1176,6 +1274,8 @@ void UVineGenerator::StitchComponents(
 
 	const float RadiusSpan = FMath::Max(50.f, Settings.GrowthRadius);
 	const float RadiusSq = FMath::Square(RadiusSpan);
+	const float CeilingZ = VineLocal::ClimbCeilingZ(Settings, InCenter);
+	const bool bHasCeiling = Settings.MaxClimbHeight > 0.f;
 	auto RadiusFalloff = [&](const FVector& P) -> float
 	{
 		const float T = FMath::Clamp(FVector::Dist(P, InCenter) / RadiusSpan, 0.f, 1.f);
@@ -1315,6 +1415,10 @@ void UVineGenerator::StitchComponents(
 			if (!bAttached && Settings.BridgeSag > 0.f)
 			{
 				Pos.Z -= Settings.BridgeSag * FMath::Sin(PI * T) * 0.4f;
+			}
+			if (bHasCeiling && Pos.Z > CeilingZ)
+			{
+				Pos.Z = CeilingZ;
 			}
 
 			FVineNode Stitch;

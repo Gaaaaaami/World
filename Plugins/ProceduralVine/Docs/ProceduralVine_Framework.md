@@ -1249,3 +1249,37 @@ Editor-only 依赖 `AssetRegistry` / `EditorScriptingUtilities` / `UnrealEd`（�
   （Attach.SphereTraceHitsSurface / Mesh.VertexAndLeafGeneration / Bake.GeneratesStaticMesh / Bake.ExpandsLeaves）。
 - 场景：DIM-2 9082 节点、截图视觉与优化前一致、无断裂/穿模/叶片异常。
 - 生成耗时（改 seed 重建，含 MCP 轮询开销）：优化后均值 ~2.86s（3 次：2.84/2.85/2.88）。
+
+## 26. 躯干高密度缠绕 + 攀爬高度限制（2026-12-12）
+
+### 26.1 需求
+1. 叶子高密度已满意，但藤蔓躯干太少、缺少"一层层缠绕包裹"的感觉；要求 VineDensity=1 时半径域内躯干爬满、无明显空隙。
+2. 新增功能：限制藤蔓能爬多高，以 Actor Location 为原点（相对 Z 高度上限）。
+
+### 26.2 根因与改动
+**躯干条数受限**：`GetVineRootCount()` 把根数 clamp 到 24（场景此前设 20），`MaxVineRoots` 默认仅 12。
+- clamp 上限 24→128、默认值 12→64；场景设 `vineDensity=1, maxVineRoots=64`。
+- 覆盖预算同步提高：`maxNodes=26000`、`attractorCount=7000`、`surfaceSampleSpacing=16`。
+
+**层层缠绕**：新增 `StemLayers`(默认3) + `StemLayerSpacing`(默认6cm)，给每个生长尖端 `FVineTip.SurfaceLift` 字段，
+根按 `r % Layers` 循环分配到不同贴面高度层，侧枝继承父层；吸附高度 = SurfaceOffsetCm + SurfaceLift。
+- 关键教训：初版层间距 22cm 导致藤蔓中心离表面约 47cm，加粗半径后变成悬空粗绳（见 StemsOnly_Pillar.png）。
+  层间距降到 6cm 后藤蔓紧贴表面分层交织；"缠绕感"主要来自多根路径交织，而非大幅抬高。
+- 枝条粗细：场景 `rootRadius 14→5, tipRadius 1.5`，细藤更易形成密织网（Stems_Thin_* / Vine_Thin_Leaf_Pillar.png 验证，柱面几乎全绿）。
+
+**攀爬高度限制**：新增 `MaxClimbHeight`(默认0=不限制)，统一工具 `VineLocal::ClimbCeilingZ/AboveCeiling`，以原点(Actor Location).Z + 值为世界 Z 上限。贯穿：
+- 吸引点采样（GenerateVolumeAttractors / GenerateSurfaceAttractors / GenerateAttractors 退化球形）超高表面不铺点；
+- 根位置（GenerateRootTransforms 两处分支）超高钳制；
+- 逐节点生长（AdvanceGrowth）：接近上限时按余量压平向上方向、超上限则投影到水平面；Candidate/两处吸附点/桥段节点全部钳制到 CeilingZ；
+- 缝合（StitchComponents）节点同样钳制。
+
+### 26.3 验证
+- 编译：UBT 曾假失败(OtherCompilationError)，手动 cl/link 通过（DLL 441344B）。
+- 高度限制**精确验证**（读取 GeneratedNodes 最大 Z，Actor Z=30）：
+  - 无限制 maxZ=432.8；
+  - MaxClimbHeight=180（上限 z=210）→ 实测 maxZ=210.0 ✓；
+  - MaxClimbHeight=60（上限 z=90）→ 实测 maxZ=90.0 ✓；节点数基本不变（压平后水平蔓延而非消失）。
+- 视觉：细藤带叶柱面层层包裹、几乎全绿、无悬空穿模（Vine_Thin_Leaf_Pillar.png）。
+- 自动化测试：`UnrealEditor-Cmd -ExecCmds="Automation RunTests ProceduralVine"` 4/4 Success。
+- 场景 DIM-2 已保存（约 26k 节点）。
+- 文档：可搜索 HTML 75 项（新增 MaxClimbHeight/StemLayers/StemLayerSpacing）。
